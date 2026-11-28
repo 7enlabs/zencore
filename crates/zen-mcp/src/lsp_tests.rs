@@ -1345,7 +1345,7 @@ async fn server_request_is_answered_not_misrouted_as_response() {
         "got: {result}"
     );
 
-    client.kill();
+    client.kill().await;
 
     let messages = logged_messages(&log);
     // The colliding server request (same id as the pending initialize)
@@ -1865,6 +1865,7 @@ async fn diagnostics_publish_are_captured() {
     let cached = setup
         .manager
         .cached_diagnostics(&setup.main_rs)
+        .await
         .expect("connection must exist after diagnostics_after_edit");
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].message, "mock error one");
@@ -1883,7 +1884,11 @@ async fn diagnostics_empty_publish_clears_previous() {
     rewrite_moved(&setup.main_rs, "fn main() {\n    let x = 1;\n}\n");
     let diags = setup.manager.diagnostics_after_edit(&setup.main_rs).await;
     assert!(diags.is_empty(), "got: {diags:?}");
-    let cached = setup.manager.cached_diagnostics(&setup.main_rs).unwrap();
+    let cached = setup
+        .manager
+        .cached_diagnostics(&setup.main_rs)
+        .await
+        .unwrap();
     assert!(
         cached.is_empty(),
         "an empty publish must clear the map: {cached:?}"
@@ -2042,7 +2047,7 @@ async fn diagnostics_after_edit_unsupported_extension_returns_empty_without_spaw
     let diags = mgr.diagnostics_after_edit(&f).await;
     assert!(diags.is_empty());
     assert!(
-        mgr.cached_diagnostics(&f).is_none(),
+        mgr.cached_diagnostics(&f).await.is_none(),
         "no server must be spawned for an unsupported extension"
     );
 }
@@ -2180,7 +2185,7 @@ async fn diagnostics_tool_reports_no_server_without_spawning() {
         out.content
     );
     assert!(
-        mgr.cached_diagnostics(&tmp.join("main.rs")).is_none(),
+        mgr.cached_diagnostics(&tmp.join("main.rs")).await.is_none(),
         "the diagnostics tool must not spawn a server"
     );
 }
@@ -2367,7 +2372,12 @@ async fn cached_diagnostics_reports_no_server_after_death() {
         .unwrap();
     let start = Instant::now();
     loop {
-        if setup.manager.cached_diagnostics(&setup.main_rs).is_none() {
+        if setup
+            .manager
+            .cached_diagnostics(&setup.main_rs)
+            .await
+            .is_none()
+        {
             return;
         }
         assert!(
@@ -2606,7 +2616,7 @@ async fn evict_ignores_stale_failure_after_respawn() {
     // A stale failure for the first connection arrives now: it must not
     // touch the live second server.
     let key = server_key(&setup.main_rs).unwrap();
-    setup.manager.evict(&key, &first);
+    setup.manager.evict(&key, &first).await;
     let second = setup.manager.connection_for(&setup.main_rs).await.unwrap();
     assert!(
         !std::sync::Arc::ptr_eq(&first, &second),
@@ -2640,7 +2650,7 @@ async fn evict_kills_the_evicted_child() {
     let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
     assert!(conn.is_alive(), "the server must be alive before evict");
     let key = server_key(&setup.main_rs).unwrap();
-    setup.manager.evict(&key, &conn);
+    setup.manager.evict(&key, &conn).await;
     let start = Instant::now();
     loop {
         if !conn.is_alive() {
@@ -2667,7 +2677,7 @@ async fn kill_terminates_the_child_process() {
     };
     let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
     assert!(conn.is_alive(), "the server must be alive before kill");
-    conn.kill();
+    conn.kill().await;
     let start = Instant::now();
     loop {
         if !conn.is_alive() {
@@ -2676,6 +2686,195 @@ async fn kill_terminates_the_child_process() {
         assert!(
             start.elapsed() < Duration::from_secs(5),
             "kill must terminate the child process"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Process state from /proc/<pid>/stat: None once the pid is gone
+/// (reaped), Some('Z') while it is a zombie, Some('R'/'S'/...) while
+/// it is still alive. Unix only; the #409 tests are gated on it.
+#[cfg(unix)]
+fn proc_state(pid: u32) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    after_comm.split_whitespace().next()?.chars().next()
+}
+
+/// Mock server that spawns a `sleep 60` grandchild in its own process
+/// group and records the grandchild pid in argv[3] (#409): killing
+/// only the server must not leave the grandchild behind.
+const MOCK_SERVER_GRANDCHILD: &str = r##"#!/usr/bin/env python3
+import sys, json, subprocess
+
+log_path, target_uri, gc_path = sys.argv[1], sys.argv[2], sys.argv[3]
+gc = subprocess.Popen(["sleep", "60"])
+with open(gc_path, "w") as f:
+    f.write(str(gc.pid))
+
+def log(method):
+    with open(log_path, "a") as f:
+        f.write(method + "\n")
+
+def read_msg():
+    headers = {}
+    while True:
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            return None
+        line = raw.decode("utf-8", "replace")
+        if line in ("\r\n", "\n", ""):
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    if n <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method, mid = msg.get("method", ""), msg.get("id")
+    log(method)
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "capabilities": {"textDocumentSync": 2, "definitionProvider": True,
+                             "hoverProvider": True, "referencesProvider": True}}})
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"##;
+
+fn mock_grandchild_setup() -> Option<(MockSetup, PathBuf)> {
+    let py = find_binary("python3")?;
+    let tmp = unique_tmpdir("mock-grandchild");
+    let main_rs = tmp.join("main.rs");
+    write_file(
+        &main_rs,
+        "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+    );
+    let target_rs = tmp.join("target.rs");
+    write_file(&target_rs, "pub fn target_fn() {}\n");
+    let script = tmp.join("mock_gc_lsp.py");
+    write_file(&script, MOCK_SERVER_GRANDCHILD);
+    let log = tmp.join("methods.log");
+    write_file(&log, "");
+    let gc_pid_file = tmp.join("grandchild.pid");
+
+    let manager = LspManager::new();
+    manager.set_server_command(
+        LspLanguage::Rust,
+        py.to_string_lossy().into_owned(),
+        vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            path_to_uri(&target_rs),
+            gc_pid_file.to_string_lossy().into_owned(),
+        ],
+    );
+    Some((
+        MockSetup {
+            manager,
+            _tmp: tmp,
+            main_rs,
+            target_rs,
+            log,
+        },
+        gc_pid_file,
+    ))
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[cfg(unix)]
+async fn kill_reaps_the_child_process() {
+    // Issue #409: kill() only called start_kill() and never waited on
+    // the child, so the killed server stayed a zombie (defunct) until
+    // the zen process exited. After kill returns, the pid must be gone
+    // from /proc - reaped - not lingering as 'Z'. The check reads
+    // /proc directly: is_alive() would reap a zombie itself through
+    // try_wait and hide the bug. The test runs on a current-thread
+    // runtime on purpose: on a multi-thread runtime tokio's orphan
+    // queue reaps the dropped child on another worker while kill()
+    // blocks spawning the `kill` binary, which would hide the bug.
+    let Some(setup) = mock_setup() else {
+        eprintln!("SKIP: python3 not found");
+        return;
+    };
+    let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
+    assert!(conn.is_alive(), "the server must be alive before kill");
+    let pid = conn.child_pid().expect("child pid must be known");
+    assert_ne!(
+        proc_state(pid),
+        Some('Z'),
+        "server must not be a zombie before kill"
+    );
+    conn.kill().await;
+    let start = Instant::now();
+    loop {
+        match proc_state(pid) {
+            None => return,
+            Some('Z') => panic!("killed LSP child {pid} is a zombie (never reaped)"),
+            Some(_) => {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "killed LSP child {pid} is still running"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn kill_kills_the_child_process_group() {
+    // Issue #409, mutant killer for `kill_process_group` replaced
+    // with (): killing the connection must also kill the server's
+    // process group, so a grandchild the server spawned does not
+    // survive as an orphan. start_kill alone only kills the direct
+    // child.
+    let Some((setup, gc_pid_file)) = mock_grandchild_setup() else {
+        eprintln!("SKIP: python3 not found");
+        return;
+    };
+    let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
+    assert!(conn.is_alive(), "the server must be alive before kill");
+    let pid = conn.child_pid().expect("child pid must be known");
+    let gc_pid: u32 = {
+        let start = Instant::now();
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&gc_pid_file)
+                && let Ok(p) = text.trim().parse()
+            {
+                break p;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "mock server must record its grandchild pid"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    conn.kill().await;
+    let start = Instant::now();
+    loop {
+        let server_gone = proc_state(pid).is_none();
+        let grandchild_gone = proc_state(gc_pid).is_none();
+        if server_gone && grandchild_gone {
+            return;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "server gone: {server_gone}, grandchild {gc_pid} gone: {grandchild_gone}"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

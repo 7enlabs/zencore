@@ -599,17 +599,38 @@ impl LspClient {
         Ok(())
     }
 
+    /// PID of the child server process, if it has not been killed yet
+    /// (#409): lets tests observe the child in /proc directly.
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.child_pid.lock().ok().and_then(|g| *g)
+    }
+
     /// Kill the child server process (and its process group). Called
     /// when the manager evicts a dead connection (#387) so no orphan
     /// survives the cache removal.
-    pub(crate) fn kill(&self) {
+    pub(crate) async fn kill(&self) {
         let pid = self.child_pid.lock().ok().and_then(|mut g| g.take());
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
+        // Take the child out of the mutex first: the guard must not
+        // be held across the wait() await below.
+        let child = match self.child.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_) => None,
+        };
+        if let Some(mut child) = child {
             let _ = child.start_kill();
+            kill_process_group(pid);
+            // Reap the child (#409): without wait() the killed server
+            // stays a zombie (defunct) until this process exits, and
+            // repeated restarts accumulate zombies. Dropping the
+            // handle would hand the child to tokio's background
+            // orphan queue instead, which only reaps while the
+            // runtime's signal driver runs - kill must reap it
+            // itself before returning.
+            let _ = child.wait().await;
+        } else {
+            kill_process_group(pid);
         }
-        kill_process_group(pid);
     }
 }
 
@@ -670,8 +691,15 @@ impl LspConnection {
 
     /// Kill the child server process (and its process group). Used
     /// when the manager evicts this connection (#387).
-    pub(crate) fn kill(&self) {
-        self.client.kill();
+    pub(crate) async fn kill(&self) {
+        self.client.kill().await;
+    }
+
+    /// PID of the child server process, if it has not been killed yet
+    /// (#409): lets tests observe the child in /proc directly.
+    #[cfg(test)]
+    pub(crate) fn child_pid(&self) -> Option<u32> {
+        self.client.child_pid()
     }
 
     async fn ensure_open(&self, path: &Path) -> anyhow::Result<String> {
@@ -1156,7 +1184,7 @@ impl LspManager {
     /// is killed so no orphan survives the cache removal.
     // pub(crate) so the mutant-killer tests in lsp_tests can evict a
     // specific (possibly stale) connection directly (#387, PR #521).
-    pub(crate) fn evict(&self, key: &ServerKey, dead: &Arc<LspConnection>) {
+    pub(crate) async fn evict(&self, key: &ServerKey, dead: &Arc<LspConnection>) {
         let removed = {
             let mut servers = lock_or_recover(&self.servers, "servers");
             match servers.get(key) {
@@ -1168,7 +1196,7 @@ impl LspManager {
             }
         };
         if removed {
-            dead.kill();
+            dead.kill().await;
         }
     }
 
@@ -1261,7 +1289,7 @@ impl LspManager {
                 if is_lsp_transport_error(&e)
                     && let Some(key) = &key
                 {
-                    self.evict(key, &conn);
+                    self.evict(key, &conn).await;
                     self.record_dead_server(key);
                 }
                 Vec::new()
@@ -1275,14 +1303,14 @@ impl LspManager {
     /// None when no language server is running for the file's
     /// language/project (the `diagnostics` tool reports that instead
     /// of starting a server for a read-only query).
-    pub fn cached_diagnostics(&self, path: &Path) -> Option<Vec<LspDiagnostic>> {
+    pub async fn cached_diagnostics(&self, path: &Path) -> Option<Vec<LspDiagnostic>> {
         let key = server_key(path).ok()?;
         let conn = self.servers.lock().ok()?.get(&key).cloned()?;
         if !conn.is_alive() {
             // A dead server's diagnostics were already cleared by its
             // reader task; drop the corpse so the `diagnostics` tool
             // reports "no server" instead of an empty cache (#387).
-            self.evict(&key, &conn);
+            self.evict(&key, &conn).await;
             self.record_dead_server(&key);
             return None;
         }
@@ -1317,7 +1345,7 @@ impl LspManager {
             }
             // Dead server: evict it so the fresh start below replaces
             // it instead of serving calls from the corpse (#387).
-            self.evict(&key, &conn);
+            self.evict(&key, &conn).await;
             self.record_dead_server(&key);
         }
         self.check_respawn_backoff(&key)?;
@@ -1364,7 +1392,7 @@ impl LspManager {
                 // (#387; same shape as `Transport::call_tool_resilient`
                 // in `transport.rs` #375).
                 let first = e.to_string();
-                self.evict(&key, &conn);
+                self.evict(&key, &conn).await;
                 self.record_dead_server(&key);
                 let fresh = self.connection_for(path).await.map_err(|e| {
                     anyhow::anyhow!("LSP server died ({first}); restart failed: {e}")
@@ -1403,7 +1431,7 @@ impl LspManager {
                 // (#387; same shape as `Transport::call_tool_resilient`
                 // in `transport.rs` #375).
                 let first = e.to_string();
-                self.evict(&key, &conn);
+                self.evict(&key, &conn).await;
                 self.record_dead_server(&key);
                 let fresh = self.connection_for(path).await.map_err(|e| {
                     anyhow::anyhow!("LSP server died ({first}); restart failed: {e}")
@@ -1448,7 +1476,7 @@ impl LspManager {
                 // (#387; same shape as `Transport::call_tool_resilient`
                 // in `transport.rs` #375).
                 let first = e.to_string();
-                self.evict(&key, &conn);
+                self.evict(&key, &conn).await;
                 self.record_dead_server(&key);
                 let fresh = self.connection_for(path).await.map_err(|e| {
                     anyhow::anyhow!("LSP server died ({first}); restart failed: {e}")
