@@ -16,11 +16,10 @@ use chrono::Utc;
 use crate::cli::{OutputFormat, SecretArgs, SecretSubcommand};
 use crate::{coded_error, exit_code};
 use zen_core::secret::{
-    CheckOutcome, RegisterInput, RegistryEntry, RequestInput, RequestState, SecretClass,
-    SecretRequest, SecretStatus, SecretStore, UseOutcome, approve_secret, check_use, deny_secret,
-    deregister_secret, issue_secret, list_requests, preview_approve_secret,
-    preview_register_secret, record_use, register_secret, request_secret, revoke_secret,
-    rotate_secret, secret_status, withdraw_secret,
+    RegisterInput, RegistryEntry, RequestInput, RequestState, SecretClass, SecretRequest,
+    SecretStatus, SecretStore, approve_secret, deny_secret, deregister_secret, issue_secret,
+    list_requests, preview_approve_secret, preview_register_secret, register_secret,
+    request_secret, revoke_secret, rotate_secret, secret_status, withdraw_secret,
 };
 
 fn print_json(value: &serde_json::Value, raw: bool) -> Result<()> {
@@ -402,29 +401,6 @@ pub fn run_secret(
             Ok(0)
         }
     }
-}
-
-/// The check that gates a use, exposed for the engine's callers (the
-/// DS-5 cross-check seam): a probe that never consumes a one-shot
-/// issuance and never writes.
-pub fn check_secret_use(
-    store: &SecretStore,
-    request_id: &str,
-    seat: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<CheckOutcome> {
-    check_use(store, request_id, seat, now).map_err(map_err)
-}
-
-/// Record a real use of an issued secret: the first use moves `issued`
-/// to `active`, and consumes a one-shot issuance.
-pub fn use_secret(
-    store: &SecretStore,
-    request_id: &str,
-    seat: &str,
-    now: chrono::DateTime<Utc>,
-) -> Result<UseOutcome> {
-    record_use(store, request_id, seat, now).map_err(map_err)
 }
 
 #[cfg(test)]

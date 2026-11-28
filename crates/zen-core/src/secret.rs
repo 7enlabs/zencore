@@ -1994,26 +1994,6 @@ pub fn redact_text(text: &str, pairs: &[(&str, &str)]) -> String {
     out
 }
 
-/// Redact `text` using the values currently in the process environment
-/// for the named secrets (the issued values sit in the runtime
-/// environment, never in a DS-7 file). Names with no value set are
-/// skipped. The caller passes the live issuance names for its seat.
-pub fn redact_with_env(text: &str, names: &[String]) -> String {
-    let mut owned: Vec<(String, String)> = Vec::new();
-    for name in names {
-        if let Ok(value) = std::env::var(name)
-            && !value.is_empty()
-        {
-            owned.push((name.clone(), value));
-        }
-    }
-    let refs: Vec<(&str, &str)> = owned
-        .iter()
-        .map(|(n, v)| (n.as_str(), v.as_str()))
-        .collect();
-    redact_text(text, &refs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

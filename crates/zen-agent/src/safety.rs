@@ -433,27 +433,6 @@ fn registry_path() -> PathBuf {
     base.join(".zen").join("session-registry.json")
 }
 
-pub fn log_risk_acknowledgement(session_dir: &std::path::Path, reason: &str) {
-    let entry = serde_json::json!({
-        "event": "risk_acknowledged",
-        "flag": "--i-understand-the-risks",
-        "reason": reason,
-        "timestamp_unix": now_unix(),
-    });
-    let path = session_dir.join("risk-acknowledgements.jsonl");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{}", entry);
-    }
-}
-
 pub fn auth_login_warning(provider: &str) -> String {
     format!(
         "API key saved for {provider}.\n\

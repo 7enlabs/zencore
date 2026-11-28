@@ -1896,8 +1896,6 @@ pub fn denied_result(session_id: &str, model: &str, denials: Vec<PermissionDenia
     }
 }
 
-pub fn emit_notice(_ev: AgentEvent) {}
-
 const VERIFY_TIMEOUT_SECS: u64 = 300;
 
 const VERIFY_OUTPUT_CAP: usize = 6000;

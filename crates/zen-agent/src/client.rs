@@ -304,11 +304,6 @@ impl OpenAiClient {
         self.timeouts
     }
 
-    pub fn with_provider_name(mut self, name: impl Into<String>) -> Self {
-        self.provider_name = name.into();
-        self
-    }
-
     pub fn recent_429_count(&self) -> usize {
         let mut v = lock_or_recover(&self.recent_429s, "recent_429s");
         let cutoff = Instant::now() - Duration::from_secs(5 * 60);
