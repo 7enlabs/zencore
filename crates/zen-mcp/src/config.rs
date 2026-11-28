@@ -1,3 +1,4 @@
+use anyhow::Context;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -220,18 +221,21 @@ pub fn mcp_remove(scope_path: &Path, name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn mcp_get(scope_path: &Path, name: &str) -> Option<McpServerConfig> {
-    match load_mcp_config_file(scope_path) {
-        Ok(configs) => configs.get(name).cloned(),
-        Err(_) => None,
-    }
+pub fn mcp_get(scope_path: &Path, name: &str) -> anyhow::Result<Option<McpServerConfig>> {
+    // Issue #402: a corrupt config must not look like "no such server".
+    // `load_mcp_config_file` already returns Ok(empty) for a missing file,
+    // so only a real read/parse failure reaches the error below.
+    let configs = load_mcp_config_file(scope_path)
+        .with_context(|| format!("cannot read MCP config '{}'", scope_path.display()))?;
+    Ok(configs.get(name).cloned())
 }
 
-pub fn mcp_list(scope_path: &Path) -> Vec<(String, McpServerConfig)> {
-    match load_mcp_config_file(scope_path) {
-        Ok(configs) => configs.into_iter().collect(),
-        Err(_) => Vec::new(),
-    }
+pub fn mcp_list(scope_path: &Path) -> anyhow::Result<Vec<(String, McpServerConfig)>> {
+    // Issue #402: a corrupt config must not look like an empty config.
+    // See `mcp_get`: a missing file is Ok(empty), a broken file is Err.
+    let configs = load_mcp_config_file(scope_path)
+        .with_context(|| format!("cannot read MCP config '{}'", scope_path.display()))?;
+    Ok(configs.into_iter().collect())
 }
 
 fn merge_file_with_skips(

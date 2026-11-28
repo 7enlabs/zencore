@@ -2981,3 +2981,50 @@ async fn transport_stdio_concurrent_failures_keep_fresh_session() {
     tr.kill();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_get_and_list_report_corrupt_config() {
+    // Issue #402: a corrupt config must not look like an empty config.
+    // `mcp_get` used to swallow every load error into `None` and
+    // `mcp_list` into an empty vec.
+    let dir = tmpdir("cfg402_corrupt");
+    let p = dir.join("mcp.json");
+    std::fs::write(&p, "{oops").unwrap();
+    let err = mcp_get(&p, "probe").unwrap_err();
+    assert!(err.to_string().contains("cannot read MCP config"), "{err}");
+    assert!(err.to_string().contains(&p.display().to_string()), "{err}");
+    let err = mcp_list(&p).unwrap_err();
+    assert!(err.to_string().contains("cannot read MCP config"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_get_and_list_missing_file_is_empty() {
+    // A missing file is still an empty config, not an error — this is
+    // what makes "corrupt" distinguishable from "empty" after #402.
+    let dir = tmpdir("cfg402_missing");
+    let p = dir.join("mcp.json");
+    assert_eq!(mcp_get(&p, "probe").unwrap(), None);
+    assert!(mcp_list(&p).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_get_and_list_roundtrip_valid_config() {
+    let dir = tmpdir("cfg402_valid");
+    let p = dir.join("mcp.json");
+    std::fs::write(
+        &p,
+        r#"{"mcpServers":{"probe":{"command":"echo","args":["hi"]}}}"#,
+    )
+    .unwrap();
+    let got = mcp_get(&p, "probe").unwrap().expect("server present");
+    assert_eq!(got.command.as_deref(), Some("echo"));
+    assert_eq!(got.args, vec!["hi".to_string()]);
+    assert_eq!(mcp_get(&p, "nope").unwrap(), None);
+    let listed = mcp_list(&p).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "probe");
+    assert_eq!(listed[0].1.command.as_deref(), Some("echo"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
