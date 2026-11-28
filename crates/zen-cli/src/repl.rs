@@ -5359,6 +5359,8 @@ mod pr208_mutant_tests {
     use super::*;
     use crate::settings::{ENV_LOCK, EnvGuard};
     use clap::Parser;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(prefix: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
@@ -5575,7 +5577,12 @@ mod pr208_mutant_tests {
             .env(env_key, env_val);
         let out = match stdin_data {
             Some(data) => {
+                // Pipe stdout/stderr too: without this the child
+                // inherits the parent's stdio and wait_with_output
+                // returns empty output, so callers see nothing.
                 cmd.stdin(std::process::Stdio::piped());
+                cmd.stdout(std::process::Stdio::piped());
+                cmd.stderr(std::process::Stdio::piped());
                 let mut child = cmd.spawn().unwrap();
                 child.stdin.take().unwrap().write_all(data).unwrap();
                 // Dropping the stdin handle closes the pipe, so the
@@ -5929,6 +5936,8 @@ mod pr208_mutant_tests {
         drop(_env);
         let line = if op == "rm" {
             format!("/worktree rm {name}")
+        } else if op == "rm-bare" {
+            "/worktree rm".to_string()
         } else if op == "list" {
             "/worktree".to_string()
         } else {
@@ -6772,6 +6781,1812 @@ mod pr208_mutant_tests {
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&home).ok();
         }
+    }
+
+    // ---- Issue #595: kill the mutants CI reported in the `slash_*`
+    // handlers split out of `handle_slash` by #593. Probes run as
+    // subprocesses (see `run_probe`) so the parent can assert on the
+    // `println!` / `eprintln!` output; handlers whose effect is
+    // visible in `ReplState` / `Agent` state are tested in-process.
+
+    fn git_ok(args: &[&str], dir: &Path) {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {} failed in {}", args.join(" "), dir.display());
+    }
+
+    fn git_output(args: &[&str], dir: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Init a repo at `dir` with one committed `file.txt` ("line1"),
+    /// then modify it in the working tree. Local user config is set
+    /// so `stage_and_commit` (plain `git commit`, no `-c` flags) works.
+    fn setup_diff_repo(dir: &Path) {
+        git_ok(&["init", "-q", "-b", "main"], dir);
+        git_ok(&["config", "user.email", "t@t"], dir);
+        git_ok(&["config", "user.name", "t"], dir);
+        std::fs::write(dir.join("file.txt"), "line1\n").unwrap();
+        git_ok(&["add", "file.txt"], dir);
+        git_ok(&["commit", "-q", "-m", "init"], dir);
+        std::fs::write(dir.join("file.txt"), "line1\nline2 changed\n").unwrap();
+    }
+
+    /// Probe for the `/diff` mutants (#595), run as a subprocess so
+    /// the parent can assert on the printed diff. Without
+    /// `PR595_DIFF_JSON` it is a no-op. The JSON carries
+    /// `{"scenario": ..., "cwd": ...}`.
+    #[tokio::test]
+    async fn __pr595_probe_diff() {
+        let Ok(json) = std::env::var("PR595_DIFF_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let scenario = v["scenario"].as_str().unwrap();
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        match scenario {
+            "working" | "staged" | "stat" => {
+                setup_diff_repo(&cwd);
+                std::fs::write(cwd.join("new.txt"), "untracked\n").unwrap();
+                if scenario == "staged" {
+                    git_ok(&["add", "file.txt"], &cwd);
+                }
+            }
+            "unknown" | "turn-empty" | "clean" => {
+                setup_diff_repo(&cwd);
+                if scenario == "clean" {
+                    git_ok(&["checkout", "--", "file.txt"], &cwd);
+                }
+            }
+            "turn" | "last" => {
+                setup_diff_repo(&cwd);
+                // The checkpoint turn itself is recorded after
+                // `make_repl`, below.
+            }
+            "not-repo" => {}
+            _ => panic!("unknown PR595 diff scenario: {scenario}"),
+        }
+        // Colors on: the color mutants only differ when colors are
+        // enabled, so force a color-capable terminal setting.
+        unsafe {
+            std::env::remove_var("NO_COLOR");
+            std::env::set_var("TERM", "xterm-256color");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        if scenario == "turn" || scenario == "last" {
+            use zen_core::FileCheckpoints;
+            let file = cwd.join("file.txt");
+            repl.checkpoints.start_turn("probe turn");
+            repl.checkpoints.before_write(&file);
+            std::fs::write(&file, "line1\nline2 changed\nline3 turned\n").unwrap();
+            repl.checkpoints
+                .after_write(&file, b"line1\nline2 changed\nline3 turned\n");
+        }
+        drop(_env);
+        let args = match scenario {
+            "staged" => "--staged",
+            "stat" => "--stat",
+            "unknown" => "--bogus",
+            "turn" | "turn-empty" => "--turn",
+            "last" => "--last",
+            _ => "",
+        };
+        let line = if args.is_empty() {
+            "/diff".to_string()
+        } else {
+            format!("/diff {args}")
+        };
+        let action = handle_slash(&line, &cli, &cwd, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+    }
+
+    fn diff_probe_output(scenario: &str, dir: &Path) -> String {
+        let json = serde_json::json!({
+            "scenario": scenario,
+            "cwd": dir.display().to_string(),
+        });
+        run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_diff",
+            "PR595_DIFF_JSON",
+            &json.to_string(),
+        )
+    }
+
+    // Mutants in `slash_diff` (repl.rs:2213-2215, 2248, 2252, 2254):
+    // each flag arm, each diff/untracked guard, and the empty-diff
+    // fallback must be reached by a case that separates it.
+    #[test]
+    fn diff_working_tree_shows_diff_and_untracked_without_color() {
+        let dir = temp_dir("zen_pr595_diff_working");
+        let out = diff_probe_output("working", &dir);
+        assert!(
+            out.contains("+line2 changed"),
+            "working diff must show the change, got:\n{out}"
+        );
+        assert!(
+            out.contains("Untracked files (1):"),
+            "working diff must list the untracked file, got:\n{out}"
+        );
+        assert!(out.contains("new.txt"), "untracked name, got:\n{out}");
+        assert!(
+            !out.contains("\u{1b}["),
+            "piped stdout is not a terminal, so no ANSI color, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_staged_shows_staged_change_only() {
+        let dir = temp_dir("zen_pr595_diff_staged");
+        let out = diff_probe_output("staged", &dir);
+        assert!(
+            out.contains("+line2 changed"),
+            "staged diff must show the staged change, got:\n{out}"
+        );
+        assert!(
+            !out.contains("unknown flag"),
+            "--staged must be a known flag, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "staged diff hides the untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_stat_shows_stat_without_hunks_or_untracked() {
+        let dir = temp_dir("zen_pr595_diff_stat");
+        let out = diff_probe_output("stat", &dir);
+        assert!(
+            out.contains("file.txt"),
+            "stat must name the file, got:\n{out}"
+        );
+        assert!(
+            out.contains('|'),
+            "stat output must have the | column, got:\n{out}"
+        );
+        assert!(
+            !out.contains("+line2 changed"),
+            "stat must not show hunks, got:\n{out}"
+        );
+        assert!(
+            !out.contains("unknown flag"),
+            "--stat must be a known flag, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "stat diff hides the untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_unknown_flag_is_reported() {
+        let dir = temp_dir("zen_pr595_diff_unknown");
+        let out = diff_probe_output("unknown", &dir);
+        assert!(
+            out.contains("unknown flag '--bogus'"),
+            "unknown flag must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_turn_shows_last_turn_diff() {
+        let dir = temp_dir("zen_pr595_diff_turn");
+        let out = diff_probe_output("turn", &dir);
+        assert!(
+            out.contains("Turn 1"),
+            "--turn must show the last turn, got:\n{out}"
+        );
+        assert!(
+            out.contains("+line3 turned"),
+            "turn diff must show the turn's change, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_last_alias_shows_last_turn_diff() {
+        let dir = temp_dir("zen_pr595_diff_last");
+        let out = diff_probe_output("last", &dir);
+        assert!(
+            out.contains("Turn 1"),
+            "--last must show the last turn, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_turn_without_turns_reports_empty() {
+        let dir = temp_dir("zen_pr595_diff_turn_empty");
+        let out = diff_probe_output("turn-empty", &dir);
+        assert!(
+            out.contains("(no turn has changed files"),
+            "no turns yet must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_outside_repo_reports_not_a_repo() {
+        let dir = temp_dir("zen_pr595_diff_notrepo");
+        let out = diff_probe_output("not-repo", &dir);
+        assert!(
+            out.contains("not a git repository"),
+            "outside a repo must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_clean_repo_reports_no_changes() {
+        let dir = temp_dir("zen_pr595_diff_clean");
+        let out = diff_probe_output("clean", &dir);
+        assert!(
+            out.contains("(no changes)"),
+            "clean repo must report no changes, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "clean repo has no untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Probe for the `/commit` mutants (#595), run as a subprocess
+    /// so the parent can assert on the printed message. Without
+    /// `PR595_COMMIT_JSON` it is a no-op. The JSON carries
+    /// `{"scenario": ..., "cwd": ...}`; stdin is null (EOF) unless
+    /// the parent feeds an answer.
+    #[tokio::test]
+    async fn __pr595_probe_commit() {
+        let Ok(json) = std::env::var("PR595_COMMIT_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let scenario = v["scenario"].as_str().unwrap();
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        setup_diff_repo(&cwd);
+        if scenario == "clean" {
+            git_ok(&["checkout", "--", "file.txt"], &cwd);
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        drop(_env);
+        let line = match scenario {
+            "msg" => "/commit -m \"test msg\"",
+            "y" => "/commit -y",
+            "decline" | "accept" | "clean" => "/commit",
+            _ => panic!("unknown PR595 commit scenario: {scenario}"),
+        };
+        let action = handle_slash(line, &cli, &cwd, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        let log = git_output(&["log", "--oneline"], &cwd);
+        let status = git_output(&["status", "--porcelain"], &cwd);
+        match scenario {
+            "msg" => {
+                assert!(
+                    log.contains("test msg"),
+                    "msg commit must land, log:\n{log}"
+                );
+                assert!(
+                    status.trim().is_empty(),
+                    "msg commit must leave a clean tree, status:\n{status}"
+                );
+            }
+            "y" => {
+                assert_eq!(
+                    log.lines().count(),
+                    2,
+                    "-y must add one commit on top of init, log:\n{log}"
+                );
+                assert!(
+                    status.trim().is_empty(),
+                    "-y must leave a clean tree, status:\n{status}"
+                );
+            }
+            "decline" => {
+                assert!(
+                    status.contains("file.txt"),
+                    "declined commit must leave the change, status:\n{status}"
+                );
+            }
+            "accept" => {
+                assert!(
+                    status.trim().is_empty(),
+                    "accepted commit must land, status:\n{status}"
+                );
+            }
+            "clean" => {}
+            _ => unreachable!(),
+        }
+    }
+
+    fn commit_probe_output(scenario: &str, dir: &Path, stdin_data: Option<&[u8]>) -> String {
+        let json = serde_json::json!({
+            "scenario": scenario,
+            "cwd": dir.display().to_string(),
+        });
+        match stdin_data {
+            Some(data) => run_probe_with_stdin(
+                "repl::pr208_mutant_tests::__pr595_probe_commit",
+                "PR595_COMMIT_JSON",
+                &json.to_string(),
+                Some(data),
+            ),
+            None => run_probe(
+                "repl::pr208_mutant_tests::__pr595_probe_commit",
+                "PR595_COMMIT_JSON",
+                &json.to_string(),
+            ),
+        }
+    }
+
+    // Mutants in `slash_commit` (repl.rs:2013, 2022): `-m` commits
+    // without asking, `-y` commits with the suggested message, and
+    // a bare `/commit` asks first. Each case runs with stdin at EOF,
+    // so only the no-prompt paths may commit.
+    #[test]
+    fn commit_with_message_commits_without_prompt() {
+        let dir = temp_dir("zen_pr595_commit_msg");
+        let out = commit_probe_output("msg", &dir, None);
+        assert!(
+            out.contains("Message: test msg"),
+            "-m must print the given message, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_yes_commits_with_suggested_message() {
+        let dir = temp_dir("zen_pr595_commit_y");
+        let out = commit_probe_output("y", &dir, None);
+        assert!(
+            out.contains("Message: "),
+            "-y must print the suggested message, got:\n{out}"
+        );
+        assert!(
+            !out.contains("commit cancelled"),
+            "-y must not ask, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_without_answer_cancels() {
+        let dir = temp_dir("zen_pr595_commit_decline");
+        let out = commit_probe_output("decline", &dir, None);
+        assert!(
+            out.contains("commit cancelled"),
+            "EOF on the prompt must cancel, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_with_yes_answer_commits() {
+        let dir = temp_dir("zen_pr595_commit_accept");
+        let out = commit_probe_output("accept", &dir, Some(b"y\n"));
+        assert!(
+            out.contains("Message: "),
+            "answering yes must commit, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_clean_tree_reports_nothing_to_commit() {
+        let dir = temp_dir("zen_pr595_commit_clean");
+        let out = commit_probe_output("clean", &dir, None);
+        assert!(
+            out.contains("nothing to commit"),
+            "clean tree must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Backend whose chat always fails, so a turn ends as an error
+    /// result with a non-empty message.
+    struct FailingBackend;
+
+    #[async_trait::async_trait]
+    impl zen_core::LlmBackend for FailingBackend {
+        async fn chat(
+            &self,
+            _req: zen_core::ChatRequest,
+        ) -> anyhow::Result<zen_core::ChatResponse> {
+            Err(anyhow::anyhow!("synth boom"))
+        }
+    }
+
+    /// A `Task` tool that answers every researcher prompt with canned
+    /// text, so fan-out finishes without sub-agents.
+    struct FakeTaskTool {
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::Tool for FakeTaskTool {
+        fn name(&self) -> &str {
+            "Task"
+        }
+
+        fn description(&self) -> &str {
+            "fake researcher for tests"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &zen_core::ToolContext,
+        ) -> zen_core::ToolOutput {
+            zen_core::ToolOutput::ok(self.reply.clone())
+        }
+    }
+
+    fn test_agent_with_task_tool<L>(
+        llm: std::sync::Arc<L>,
+        hooks: std::sync::Arc<dyn zen_core::HookRunner>,
+    ) -> zen_agent::Agent
+    where
+        L: zen_core::LlmBackend + 'static,
+    {
+        let dir = temp_dir("zen_pr595_task_ctx");
+        let ctx = zen_core::ToolContext::new(dir, "test-session");
+        let config = zen_agent::AgentConfig {
+            model: "google/gemini-4-argon:free".to_string(),
+            ..Default::default()
+        };
+        let mut registry = zen_core::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(FakeTaskTool {
+            reply: "canned finding".into(),
+        }));
+        zen_agent::Agent::new(
+            llm,
+            registry,
+            std::sync::Arc::new(AllowAll),
+            None,
+            hooks,
+            std::sync::Arc::new(zen_core::NullSink),
+            ctx,
+            config,
+        )
+    }
+
+    /// Probe for the `/deep-research` synthesis-guard mutants (#595).
+    /// Without `PR595_DEEP_RESEARCH_JSON` it is a no-op. The JSON
+    /// carries `{"mode": "good" | "error"}`: a good synthesis turn
+    /// renders the report, a failing one renders the fallback.
+    #[tokio::test]
+    async fn __pr595_probe_deep_research() {
+        let Ok(json) = std::env::var("PR595_DEEP_RESEARCH_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mode = v["mode"].as_str().unwrap();
+        unsafe {
+            std::env::remove_var("ZEN_MAX_BUDGET_USD");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut agent = match mode {
+            "good" => test_agent_with_task_tool(
+                std::sync::Arc::new(RecordingBackend {
+                    models: std::sync::Mutex::new(vec![]),
+                }),
+                std::sync::Arc::new(zen_core::NoHooks),
+            ),
+            "error" => test_agent_with_task_tool(
+                std::sync::Arc::new(FailingBackend),
+                std::sync::Arc::new(zen_core::NoHooks),
+            ),
+            _ => panic!("unknown PR595 deep-research mode: {mode}"),
+        };
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_deep");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/deep-research test topic --max-subagents 1",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_deep_research` (repl.rs:2645): the synthesis
+    // guard `!r.is_error && !r.result.trim().is_empty()`. The good
+    // case separates the guard forced false and both `!` deletions;
+    // the error case separates the guard forced true and the `&&`
+    // flipped to `||`.
+    #[test]
+    fn deep_research_good_synthesis_renders_report() {
+        let json = serde_json::json!({"mode": "good"});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_deep_research",
+            "PR595_DEEP_RESEARCH_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("# Deep Research: test topic"),
+            "good synthesis must render the report, got:\n{out}"
+        );
+        assert!(
+            out.contains("1/1 researchers finished ok"),
+            "the one researcher must finish ok, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Automated synthesis unavailable"),
+            "good synthesis must not fall back, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn deep_research_failed_synthesis_renders_fallback() {
+        let json = serde_json::json!({"mode": "error"});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_deep_research",
+            "PR595_DEEP_RESEARCH_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("Automated synthesis unavailable (synthesis turn failed: synth boom)"),
+            "failed synthesis must fall back with the reason, got:\n{out}"
+        );
+    }
+
+    /// Fake `gh` for `/pr_comments`: answers the four calls
+    /// `fetch_pr_comments` makes from fixture files in
+    /// `$PR595_GH_DIR`. Same shape as the fake in `github.rs` tests.
+    #[cfg(unix)]
+    fn write_fake_gh_pr595(bindir: &Path) {
+        std::fs::create_dir_all(bindir).unwrap();
+        let script = bindir.join("gh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *'repo view'*) printf '{"nameWithOwner":"7enlabs/zencore"}\n'; exit 0 ;;
+  *'pulls/42/comments'*) cat "$PR595_GH_DIR/review.json"; exit 0 ;;
+  *'issues/42/comments'*) cat "$PR595_GH_DIR/issue.json"; exit 0 ;;
+  *'pulls/42'*) printf '{"number":42,"title":"Fix thing","url":"https://github.com/7enlabs/zencore/pull/42"}\n'; exit 0 ;;
+  *'auth status'*) exit 0 ;;
+  *) echo "unexpected gh call: $args" >&2; exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Probe for the `/pr_comments` mutants (#595). Without
+    /// `PR595_PR_COMMENTS_JSON` it is a no-op. The JSON carries
+    /// `{"review": n, "issue": n, "cwd": ...}`: the fake gh answers
+    /// with that many review/issue comments. Stdin answers the fix
+    /// offer, so the probe can tell whether a fix turn ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn __pr595_probe_pr_comments() {
+        let Ok(json) = std::env::var("PR595_PR_COMMENTS_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let review_n = v["review"].as_u64().unwrap() as usize;
+        let issue_n = v["issue"].as_u64().unwrap() as usize;
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        let bindir = cwd.join("fakebin");
+        write_fake_gh_pr595(&bindir);
+        let fixture = cwd.join("fixtures");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let reviews: Vec<serde_json::Value> = (0..review_n)
+            .map(|i| {
+                serde_json::json!({"id": i + 1, "body": "security issue here", "path": "src/a.rs", "line": 10, "diff_hunk": "@@", "created_at": "2026-01-01", "html_url": "https://example/r1", "user": {"login": "alice"}})
+            })
+            .collect();
+        std::fs::write(
+            fixture.join("review.json"),
+            serde_json::to_string(&reviews).unwrap(),
+        )
+        .unwrap();
+        let issues: Vec<serde_json::Value> = (0..issue_n)
+            .map(|i| {
+                serde_json::json!({"id": 100 + i, "body": "general note", "created_at": "", "html_url": "", "user": {"login": "bob"}})
+            })
+            .collect();
+        std::fs::write(
+            fixture.join("issue.json"),
+            serde_json::to_string(&issues).unwrap(),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("PR595_GH_DIR", fixture.as_os_str());
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{}", bindir.display(), old_path));
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prompts = std::sync::Arc::new(PromptRecordingBackend {
+            prompts: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent =
+            test_agent_with_hooks(prompts.clone(), std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        drop(_env);
+        let action = handle_slash(
+            "/pr_comments 42",
+            &cli,
+            &cwd,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        let recorded = prompts.prompts.lock().unwrap().clone();
+        let total = review_n + issue_n;
+        if total > 0 {
+            assert!(
+                !recorded.is_empty(),
+                "a fix turn must run for {total} comment(s)"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|p| p.contains("security issue here") || p.contains("general note")),
+                "fix prompt must carry the comment text, recorded: {recorded:?}"
+            );
+        } else {
+            assert!(
+                recorded.is_empty(),
+                "no fix turn may run for zero comments, recorded: {recorded:?}"
+            );
+        }
+    }
+
+    fn pr_comments_probe_output(review: usize, issue: usize, dir: &Path) -> String {
+        let json = serde_json::json!({
+            "review": review,
+            "issue": issue,
+            "cwd": dir.display().to_string(),
+        });
+        run_probe_with_stdin(
+            "repl::pr208_mutant_tests::__pr595_probe_pr_comments",
+            "PR595_PR_COMMENTS_JSON",
+            &json.to_string(),
+            Some(b"y\n"),
+        )
+    }
+
+    // Mutants in `slash_pr_comments` (repl.rs:2679): the fix turn is
+    // offered exactly when `fetched.total() > 0`. Two comments
+    // separate `>` from `==` and `<`; zero comments separate it
+    // from `>=`. Both cases answer the offer with "y".
+    #[cfg(unix)]
+    #[test]
+    fn pr_comments_with_comments_offers_fix_turn() {
+        let dir = temp_dir("zen_pr595_prc2");
+        let out = pr_comments_probe_output(2, 0, &dir);
+        assert!(
+            out.contains("PR #42: Fix thing"),
+            "comments must print, got:\n{out}"
+        );
+        assert!(
+            out.contains("2 comment(s):"),
+            "two comments must be counted, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_comments_without_comments_offers_no_fix_turn() {
+        let dir = temp_dir("zen_pr595_prc0");
+        let out = pr_comments_probe_output(0, 0, &dir);
+        assert!(
+            out.contains("No review comments."),
+            "zero comments must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Probe for the `/help` mutants (#595). Without `PR595_HELP` it
+    /// is a no-op; the parent asserts on the printed catalog.
+    #[tokio::test]
+    async fn __pr595_probe_help() {
+        if std::env::var("PR595_HELP").is_err() {
+            return;
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_help");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/help", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_help` (repl.rs:1688, 1695): each command
+    // prints exactly once, under its own group, and an empty custom
+    // list prints no custom section.
+    #[test]
+    fn help_lists_each_command_once_under_its_group() {
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_help",
+            "PR595_HELP",
+            "1",
+        );
+        assert!(
+            out.contains("Built-in commands:"),
+            "help must print the catalog, got:\n{out}"
+        );
+        for name in ["/diff", "/commit"] {
+            let rows = out
+                .lines()
+                .filter(|l| l.starts_with(&format!("  {name} ")))
+                .count();
+            assert_eq!(rows, 1, "{name} must appear exactly once, got:\n{out}");
+        }
+        assert!(
+            !out.contains("Custom commands"),
+            "no custom commands in an empty dir, got:\n{out}"
+        );
+    }
+
+    /// Probe for the `/theme` mutants (#595). Without
+    /// `PR595_THEME_JSON` it is a no-op. The JSON carries
+    /// `{"theme": "dark" | "none", "no_color": bool}`.
+    #[tokio::test]
+    async fn __pr595_probe_theme() {
+        let Ok(json) = std::env::var("PR595_THEME_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let theme = v["theme"].as_str().unwrap();
+        let no_color = v["no_color"].as_bool().unwrap();
+        unsafe {
+            if no_color {
+                std::env::set_var("NO_COLOR", "1");
+            } else {
+                std::env::remove_var("NO_COLOR");
+            }
+            std::env::set_var("TERM", "xterm-256color");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_theme");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            &format!("/theme {theme}"),
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn theme_probe_output(theme: &str, no_color: bool) -> String {
+        let json = serde_json::json!({"theme": theme, "no_color": no_color});
+        run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_theme",
+            "PR595_THEME_JSON",
+            &json.to_string(),
+        )
+    }
+
+    // Mutants in `slash_theme` (repl.rs:2499): the NO_COLOR note
+    // prints exactly when colors are disabled and the new theme is
+    // not `none`.
+    #[test]
+    fn theme_set_without_no_color_prints_plain_confirmation() {
+        let out = theme_probe_output("dark", false);
+        assert!(
+            out.contains("theme set to dark"),
+            "dark theme must be confirmed, got:\n{out}"
+        );
+        assert!(
+            !out.contains("NO_COLOR"),
+            "no NO_COLOR note without NO_COLOR set, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn theme_none_with_no_color_prints_plain_confirmation() {
+        let out = theme_probe_output("none", true);
+        assert!(
+            out.contains("theme set to none"),
+            "none theme must be confirmed, got:\n{out}"
+        );
+        assert!(
+            !out.contains("note: NO_COLOR"),
+            "none theme needs no NO_COLOR note, got:\n{out}"
+        );
+    }
+
+    /// Probe for the `/todos` mutant (#595). Without
+    /// `PR595_TODOS_JSON` it is a no-op. The JSON carries
+    /// `{"todos": [[content, status], ...]}`.
+    #[tokio::test]
+    async fn __pr595_probe_todos() {
+        let Ok(json) = std::env::var("PR595_TODOS_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        {
+            let mut todos = agent.ctx.todos.lock().unwrap();
+            for t in v["todos"].as_array().unwrap() {
+                todos.push(zen_core::TodoItem {
+                    content: t[0].as_str().unwrap().to_string(),
+                    status: t[1].as_str().unwrap().to_string(),
+                    active_form: None,
+                });
+            }
+        }
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_todos");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/todos", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_todos` (repl.rs:2842): a completed todo gets
+    // the checked box, an open one the empty box.
+    #[test]
+    fn todos_show_completed_with_checked_box() {
+        let json =
+            serde_json::json!({"todos": [["done thing", "completed"], ["open thing", "pending"]]});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_todos",
+            "PR595_TODOS_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("☑ done thing"),
+            "completed todo must be checked, got:\n{out}"
+        );
+        assert!(
+            out.contains("□ open thing"),
+            "open todo must be unchecked, got:\n{out}"
+        );
+    }
+
+    fn slash_test_setup(
+        dir_prefix: &str,
+    ) -> (
+        crate::settings::ResolvedConfig,
+        zen_agent::Agent,
+        String,
+        crate::session::TranscriptWriter,
+        std::path::PathBuf,
+        crate::cli::Cli,
+    ) {
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let cfg = test_cfg();
+        let dir = temp_dir(dir_prefix);
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let session_id = crate::session::new_session_id();
+        let writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let session_id = writer.session_id.clone();
+        (cfg, agent, session_id, writer, dir, cli)
+    }
+
+    // Mutants in `slash_clear` (repl.rs:1720-1721): clearing with a
+    // non-empty conversation drops the messages and starts a new
+    // session. With piped stdin the prompt is skipped, so the `||`
+    // mutants (which take the "kept" branch on non-empty messages)
+    // leave the messages in place.
+    #[tokio::test]
+    async fn clear_with_messages_clears_conversation_and_starts_new_session() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_clear");
+        agent.set_messages(vec![zen_core::ChatMessage::user("hello".to_string())]);
+        let before = session_id.clone();
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        repl.goal = Some("keep me".into());
+        drop(_env);
+        let action = handle_slash("/clear", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            agent.messages().is_empty(),
+            "clear must drop the conversation"
+        );
+        assert_ne!(*repl.session_id, before, "clear must start a new session");
+        assert!(repl.goal.is_none(), "clear must drop the session goal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_scope` (repl.rs:2348): `/scope clear` empties
+    // the declared scope.
+    #[tokio::test]
+    async fn scope_clear_empties_declared_scope() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_scope");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/scope src/**",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(repl.scope.declared, vec!["src/**".to_string()]);
+        assert_eq!(agent.config.done_scope, vec!["src/**".to_string()]);
+        let action = handle_slash(
+            "/scope clear",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            repl.scope.declared.is_empty(),
+            "clear must empty the scope, got: {:?}",
+            repl.scope.declared
+        );
+        assert!(
+            agent.config.done_scope.is_empty(),
+            "clear must empty the done scope"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_goal` (repl.rs:2446): `/goal clear` drops the
+    // session goal.
+    #[tokio::test]
+    async fn goal_clear_drops_session_goal() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_goal");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/goal ship it",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(repl.goal.as_deref(), Some("ship it"));
+        let action = handle_slash(
+            "/goal clear",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            repl.goal.is_none(),
+            "clear must drop the goal, got: {:?}",
+            repl.goal
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_vim` (repl.rs:2478): `/vim` toggles vim mode.
+    #[tokio::test]
+    async fn vim_toggles_vim_mode() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_vim");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        assert!(!repl.vim_mode);
+        let action = handle_slash("/vim", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(repl.vim_mode, "/vim must turn vim mode on");
+        let action = handle_slash("/vim", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(!repl.vim_mode, "/vim again must turn vim mode off");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_plan` (repl.rs:2749): `/plan` turns plan mode
+    // on from the default mode, and off again.
+    #[tokio::test]
+    async fn plan_toggles_plan_mode() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_plan");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Default
+        );
+        let action = handle_slash("/plan", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Plan,
+            "/plan must turn plan mode on"
+        );
+        let action = handle_slash("/plan", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Default,
+            "/plan again must turn plan mode off"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_add_dir` (repl.rs:2285-2286): a file is not a
+    // directory, and adding the same directory twice keeps one entry.
+    #[tokio::test]
+    async fn add_dir_rejects_non_directory() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_adddir_file");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            &format!("/add-dir {}", file.display()),
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            agent.ctx.extra_dirs.is_empty(),
+            "a file must not be added as a working directory: {:?}",
+            agent.ctx.extra_dirs
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn add_dir_twice_keeps_single_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_adddir_twice");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let new_dir = dir.join("newdir");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        drop(_env);
+        for _ in 0..2 {
+            let action = handle_slash(
+                &format!("/add-dir {}", new_dir.display()),
+                &cli,
+                &dir,
+                None,
+                &mut cfg,
+                &mut repl,
+                &mut agent,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(action, LineAction::Continue));
+        }
+        let canonical = new_dir.canonicalize().unwrap();
+        assert_eq!(
+            agent
+                .ctx
+                .extra_dirs
+                .iter()
+                .filter(|d| **d == canonical)
+                .count(),
+            1,
+            "adding the same dir twice must not duplicate it: {:?}",
+            agent.ctx.extra_dirs
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn record_checkpoint_turn(repl: &mut ReplState<'_>, file: &Path, after: &str) {
+        use zen_core::FileCheckpoints;
+        repl.checkpoints.start_turn("probe turn");
+        repl.checkpoints.before_write(file);
+        std::fs::write(file, after).unwrap();
+        repl.checkpoints.after_write(file, after.as_bytes());
+    }
+
+    // Mutants in `slash_undo` (repl.rs:2200): `/undo` restores the
+    // last turn's files, and `/undo --force` restores them even when
+    // they changed again after the turn.
+    #[tokio::test]
+    async fn undo_restores_last_turn_files() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_undo");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        record_checkpoint_turn(&mut repl, &file, "v2\n");
+        drop(_env);
+        let action = handle_slash("/undo", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "v1\n",
+            "undo must restore the file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn undo_force_restores_files_modified_after_turn() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_undo_force");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        record_checkpoint_turn(&mut repl, &file, "v2\n");
+        std::fs::write(&file, "v3\n").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            "/undo --force",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "v1\n",
+            "--force must restore even a file changed after the turn"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_custom_command` (repl.rs:3005): a `model:
+    // inherit` pin is not a switch, so the turn runs on the startup
+    // model and no automatic `PostModelSwitch` fires.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: ENV_LOCK held across await on purpose, env must not change mid-test
+    async fn slash_command_model_inherit_pin_does_not_switch() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hooks = ScriptedHooks::new(|event, _, payload| match event {
+            zen_core::HookEvent::PostModelSwitch
+                if payload.get("source").and_then(|s| s.as_str()) == Some("auto") =>
+            {
+                zen_core::HookOutcome {
+                    feedback: Some("auto-restore ctx".into()),
+                    ..Default::default()
+                }
+            }
+            _ => zen_core::HookOutcome::default(),
+        });
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend.clone(), hooks);
+        let mut cfg = test_cfg();
+        // Issue #330: the probe is a project command, so it only
+        // loads (and its model pin only fires) in a trusted folder.
+        cfg.folder_trusted = true;
+        let dir = temp_dir("zen_pr595_pin_inherit");
+        write_probe_command(&dir, "inherit");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        // The env lock stays held across the await: the switch reads
+        // config from the env during the await, and a sibling test
+        // changing it mid-await flakes this test (see the allow).
+        let action = handle_slash(
+            "/probe hi",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            backend.models.lock().unwrap().len(),
+            1,
+            "the turn must run once"
+        );
+        assert_eq!(agent.config.model, "google/gemini-4-argon:free");
+        assert!(
+            agent.pending_hook_context.is_empty(),
+            "an inherit pin must not switch, so no auto Post hook may fire: {:?}",
+            agent.pending_hook_context
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A mutating test tool for the `/probe` allow-list mutant
+    /// (#595). It counts its calls so the test can tell whether the
+    /// turn really ran it.
+    struct FakeMutTool {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::Tool for FakeMutTool {
+        fn name(&self) -> &str {
+            "MutTool"
+        }
+
+        fn description(&self) -> &str {
+            "fake mutating tool for tests"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &zen_core::ToolContext,
+        ) -> zen_core::ToolOutput {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            zen_core::ToolOutput::ok("mutated".to_string())
+        }
+    }
+
+    /// Backend for the allow-list mutant test: the first turn asks
+    /// for one `MutTool` call, later turns answer plain text, so a
+    /// denied call ends the turn after one follow-up.
+    struct ToolCallBackend {
+        chats: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::LlmBackend for ToolCallBackend {
+        async fn chat(
+            &self,
+            _req: zen_core::ChatRequest,
+        ) -> anyhow::Result<zen_core::ChatResponse> {
+            let n = self.chats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(zen_core::ChatResponse {
+                    message: zen_core::ChatMessage::assistant(
+                        None,
+                        Some(vec![zen_core::ToolCall {
+                            id: "call_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: zen_core::FunctionCall {
+                                name: "MutTool".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        }]),
+                    ),
+                    usage: zen_core::Usage::default(),
+                    finish_reason: None,
+                })
+            } else {
+                Ok(zen_core::ChatResponse {
+                    message: zen_core::ChatMessage::assistant(Some("ok".into()), None),
+                    usage: zen_core::Usage::default(),
+                    finish_reason: None,
+                })
+            }
+        }
+    }
+
+    fn test_agent_with_mut_tool<L>(
+        llm: std::sync::Arc<L>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> zen_agent::Agent
+    where
+        L: zen_core::LlmBackend + 'static,
+    {
+        let dir = temp_dir("zen_pr595_mut_ctx");
+        let ctx = zen_core::ToolContext::new(dir, "test-session");
+        let config = zen_agent::AgentConfig {
+            model: "google/gemini-4-argon:free".to_string(),
+            ..Default::default()
+        };
+        let mut registry = zen_core::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(FakeMutTool { calls }));
+        zen_agent::Agent::new(
+            llm,
+            registry,
+            std::sync::Arc::new(AllowAll),
+            None,
+            std::sync::Arc::new(zen_core::NoHooks),
+            std::sync::Arc::new(zen_core::NullSink),
+            ctx,
+            config,
+        )
+    }
+
+    // Mutant in `slash_custom_command` (repl.rs:3026): a command
+    // that declares `allowed-tools` rebuilds the agent permissions
+    // for its turn, so a tool outside the list is denied. Skipping
+    // the rebuild keeps the startup checker and the tool runs.
+    #[tokio::test]
+    async fn slash_command_allowed_tools_rebuild_denies_unlisted_tool() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chats = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = std::sync::Arc::new(ToolCallBackend {
+            chats: chats.clone(),
+        });
+        let mut agent = test_agent_with_mut_tool(backend, calls.clone());
+        let mut cfg = test_cfg();
+        // Issue #330: the probe is a project command, so it only
+        // loads (and its allow-list only fires) in a trusted folder.
+        cfg.folder_trusted = true;
+        let dir = temp_dir("zen_pr595_allow_tools");
+        let cmd_dir = dir.join(".zen").join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("probe.md"),
+            "---\nallowed-tools: Read\n---\nSay hi.\n",
+        )
+        .unwrap();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/probe hi",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            chats.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the turn must run"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "MutTool is outside the command allow-list, so the turn must not run it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_resume_continue` (repl.rs:2923): `/resume`
+    // finds a session by its title.
+    #[tokio::test]
+    async fn resume_finds_session_by_title() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_resume");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let home = temp_dir("zen_pr595_resume_home");
+        let proj = crate::session::project_dir(&home, &crate::session::encode_cwd(&dir));
+        std::fs::create_dir_all(&proj).unwrap();
+        let prev = proj.join("sess-abc.jsonl");
+        let _prev_writer = crate::session::TranscriptWriter::new(prev.clone(), "sess-abc", &dir);
+        crate::session::append_title(&prev, "sess-abc", "my title").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            "/resume my title",
+            &cli,
+            &dir,
+            Some(&home),
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            *repl.session_id, "sess-abc",
+            "resume by title must switch to the titled session"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    // Mutants in `slash_worktree` (repl.rs:2058, 2090): an invalid
+    // worktree name prints usage and never reaches the hook or git
+    // path; a bare `/worktree rm` prints usage and never creates a
+    // worktree literally named "rm".
+    #[test]
+    fn worktree_remove_invalid_name_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbad_rm");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "rm",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "bad!",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "invalid rm name must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("removed worktree"),
+            "invalid rm name must not remove anything, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "bad!");
+    }
+
+    #[test]
+    fn worktree_create_invalid_name_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbad_create");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "create",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "bad!",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "invalid create name must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("created worktree"),
+            "invalid create name must not create anything, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "bad!");
+    }
+
+    #[test]
+    fn worktree_bare_rm_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbare_rm");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "rm-bare",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "feat1",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "bare /worktree rm must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("created worktree"),
+            "bare /worktree rm must not create a worktree named rm, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "feat1");
+    }
+
+    /// Like `run_probe`, but the child runs under `script(1)` so its
+    /// stdin/stdout are a terminal: `/clear` and `/diff` only take
+    /// the terminal path (`prompt_yes_no`, `is_terminal`) when stdin
+    /// / stdout really is one. Unix-only: `script` has no stable
+    /// Windows equivalent.
+    #[cfg(unix)]
+    fn run_probe_pty(test_path: &str, env_key: &str, env_val: &str, stdin_data: &[u8]) -> String {
+        use std::io::Write;
+        let exe = std::env::current_exe().unwrap();
+        let cmd = format!("\"{}\" {test_path} --exact --nocapture", exe.display());
+        let mut child = std::process::Command::new("script")
+            .args(["-qec", &cmd, "/dev/null"])
+            .env(env_key, env_val)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stdin_data).unwrap();
+        // Keep stdin open until the child exits: closing `script`'s
+        // stdin forwards EOF to the pty, which would SIGHUP the child
+        // before it finishes reading its answer.
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        assert!(
+            out.status.success(),
+            "probe {test_path} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+        combined
+    }
+
+    /// Probe for the `/clear` terminal-guard mutants (#595). Without
+    /// `PR595_CLEAR_JSON` it is a no-op. The JSON carries
+    /// `{"expect": "kept" | "cleared"}`: with a non-empty conversation
+    /// on a terminal, declining keeps it and accepting clears it. The
+    /// parent runs this probe under a pty (see `run_probe_pty`) and
+    /// feeds the answer on stdin.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn __pr595_probe_clear() {
+        let Ok(json) = std::env::var("PR595_CLEAR_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let expect = v["expect"].as_str().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        agent.set_messages(vec![zen_core::ChatMessage::user("hello".to_string())]);
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_clearpty");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let before = session_id.clone();
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/clear", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        match expect {
+            "kept" => {
+                assert!(
+                    !agent.messages().is_empty(),
+                    "declining the clear prompt must keep the conversation"
+                );
+                assert_eq!(*repl.session_id, before, "declining must keep the session");
+            }
+            "cleared" => {
+                assert!(
+                    agent.messages().is_empty(),
+                    "accepting the clear prompt must drop the conversation"
+                );
+                assert_ne!(
+                    *repl.session_id, before,
+                    "accepting must start a new session"
+                );
+            }
+            _ => panic!("unknown PR595 clear expectation: {expect}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_clear` (repl.rs:1719, 1721): on a terminal,
+    // `/clear` asks first, and the answer decides. Declining keeps
+    // the conversation; accepting clears it.
+    #[cfg(unix)]
+    #[test]
+    fn clear_on_terminal_decline_keeps_conversation() {
+        let json = serde_json::json!({"expect": "kept"});
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_clear",
+            "PR595_CLEAR_JSON",
+            &json.to_string(),
+            b"n\n",
+        );
+        assert!(
+            out.contains("Kept the current conversation."),
+            "decline must report keeping, got:\n{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_on_terminal_accept_clears_conversation() {
+        let json = serde_json::json!({"expect": "cleared"});
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_clear",
+            "PR595_CLEAR_JSON",
+            &json.to_string(),
+            b"y\n",
+        );
+        assert!(
+            out.contains("context cleared, new session:"),
+            "accept must report clearing, got:\n{out}"
+        );
+    }
+
+    // Mutant in `slash_diff` (repl.rs:2246): on a terminal, the diff
+    // is colored. The piped-stdout test above separates the `&&`
+    // flipped to `||`; this one separates the deleted `!` in
+    // `!colors_disabled()`, which only differs when stdout is a
+    // terminal and colors are enabled.
+    /// Strip ANSI escape sequences (`ESC [ ... <letter>`) so tests
+    /// can assert on colored output without the codes splitting the
+    /// text they look for.
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diff_on_terminal_uses_color() {
+        let dir = temp_dir("zen_pr595_diff_pty");
+        let json = serde_json::json!({
+            "scenario": "working",
+            "cwd": dir.display().to_string(),
+        });
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_diff",
+            "PR595_DIFF_JSON",
+            &json.to_string(),
+            b"",
+        );
+        let plain = strip_ansi(&out);
+        assert!(
+            plain.contains("+line2 changed"),
+            "terminal diff must show the change, got:\n{out}"
+        );
+        assert!(
+            out.contains("\u{1b}["),
+            "terminal stdout must get a colored diff, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
