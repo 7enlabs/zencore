@@ -114,7 +114,10 @@ impl RateGate {
     }
 
     fn gated_limit(&self, provider: &str, model: &str) -> Option<u64> {
-        if !model.ends_with(":free") {
+        // Issue #358: match the budget's free check (`budget::price_per_1m`
+        // lowercases before testing `:free`), so `x:FREE` is gated exactly
+        // like `x:free` instead of dodging the daily quota.
+        if !model.trim().to_ascii_lowercase().ends_with(":free") {
             return None;
         }
         if self.settings.limits.contains_key(provider) || provider == "openrouter.ai" {
@@ -519,6 +522,24 @@ mod tests {
             },
             Some(store),
         )
+    }
+
+    #[tokio::test]
+    async fn uppercase_free_suffix_is_gated_like_budget() {
+        // Issue #358: budget prices `x:FREE` at $0 (it lowercases before
+        // checking `:free`), but the rategate checked the raw suffix, so
+        // an uppercase free model dodged the daily quota entirely.
+        let store = tmp_store("free-upper");
+        let inner = ScriptBackend::ok();
+        let g = gate(inner.clone(), "https://openrouter.ai/api/v1", 1, store);
+        assert!(g.chat(req_for("vendor/m:FREE")).await.is_ok());
+        let err = g
+            .chat(req_for("vendor/m:Free"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("daily quota exhausted"), "err was: {err}");
+        assert_eq!(inner.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
