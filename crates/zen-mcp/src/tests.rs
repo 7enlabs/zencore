@@ -688,6 +688,27 @@ async fn mcp_cycling_server_lands_in_failed() {
 }
 
 #[tokio::test]
+async fn panicked_mcp_server_task_is_recorded_as_failed() {
+    // A start task that panics must not make the server vanish: it is
+    // recorded as failed, with its name in statuses and failures (#399).
+    let handle: tokio::task::JoinHandle<crate::manager::StartOutcome> =
+        tokio::spawn(async move { panic!("boom in start") });
+    let (statuses, tools, transports, failed, skipped) =
+        McpManager::collect_starts(vec![("ghost".to_string(), handle)], Vec::new()).await;
+    assert_eq!(statuses, vec![("ghost".to_string(), "failed".to_string())]);
+    assert!(tools.is_empty());
+    assert!(transports.is_empty());
+    assert!(skipped.is_empty());
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].0, "ghost");
+    assert!(
+        failed[0].1.contains("boom in start"),
+        "panic payload should be kept, got: {}",
+        failed[0].1
+    );
+}
+
+#[tokio::test]
 async fn mcp_server_that_fails_to_start() {
     let mut configs = BTreeMap::new();
     configs.insert(
