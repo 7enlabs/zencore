@@ -2308,6 +2308,120 @@ fn parse_publish_diagnostics_rejects_bad_shapes() {
     assert!(diags.is_empty());
 }
 
+#[test]
+fn parse_publish_diagnostics_rejects_out_of_range_numbers_406() {
+    // Issue #406: server-controlled numbers were silently truncated by
+    // `as` casts. A diagnostic whose numbers do not fit must be
+    // skipped, not shown at a wrapped/truncated position.
+    let diag = |range: Value, severity: Value| {
+        json!({
+            "params": {
+                "uri": "file:///nonexistent/a.rs",
+                "diagnostics": [
+                    {"range": range, "severity": severity, "message": "bad numbers"}
+                ]
+            }
+        })
+    };
+    let range = |sl: Value, sc: Value, el: Value, ec: Value| {
+        json!({"start": {"line": sl, "character": sc},
+               "end": {"line": el, "character": ec}})
+    };
+    // Severity 256 does not fit u8: pre-fix it truncated to 0.
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(json!(0), json!(0), json!(0), json!(5)),
+        json!(256),
+    ))
+    .expect("must parse");
+    assert!(diags.is_empty(), "severity 256 must be skipped: {diags:?}");
+    // Severity 5 is outside the LSP 1..=4 range.
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(json!(0), json!(0), json!(0), json!(5)),
+        json!(5),
+    ))
+    .expect("must parse");
+    assert!(diags.is_empty(), "severity 5 must be skipped: {diags:?}");
+    // Severity 0 is outside the LSP 1..=4 range.
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(json!(0), json!(0), json!(0), json!(5)),
+        json!(0),
+    ))
+    .expect("must parse");
+    assert!(diags.is_empty(), "severity 0 must be skipped: {diags:?}");
+    // Character u32::MAX + 1 does not fit u32: pre-fix it truncated to 0.
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(json!(0), json!(4294967296u64), json!(0), json!(5)),
+        json!(1),
+    ))
+    .expect("must parse");
+    assert!(
+        diags.is_empty(),
+        "character past u32::MAX must be skipped: {diags:?}"
+    );
+    // Line u64::MAX: pre-fix `line0 + 1` wrapped (release) or panicked
+    // (debug) instead of skipping the item.
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(
+            json!(18446744073709551615u64),
+            json!(0),
+            json!(18446744073709551615u64),
+            json!(5),
+        ),
+        json!(1),
+    ))
+    .expect("must parse");
+    assert!(diags.is_empty(), "line u64::MAX must be skipped: {diags:?}");
+    // Boundary values that do fit are still accepted: severity 4 and
+    // character u32::MAX (fallback col saturates, it cannot wrap to 0).
+    let (_, diags) = parse_publish_diagnostics(&diag(
+        range(json!(0), json!(4294967295u64), json!(0), json!(5)),
+        json!(4),
+    ))
+    .expect("must parse");
+    assert_eq!(diags.len(), 1, "u32::MAX character must be kept: {diags:?}");
+    assert_eq!(diags[0].severity, 4);
+}
+
+#[test]
+fn parse_publish_diagnostics_saturates_max_utf16_fallback_406() {
+    // Issue #406: `(utf16 + 1) as usize` wrapped u32::MAX to 0
+    // (release) or panicked (debug) on the no-file fallback path.
+    let val = json!({
+        "params": {
+            "uri": "untitled:Untitled-1",
+            "diagnostics": [
+                {"range": {"start": {"line": 1, "character": 4294967295u64},
+                           "end": {"line": 1, "character": 4294967295u64}},
+                 "severity": 1, "message": "max col"}
+            ]
+        }
+    });
+    let (_uri, diags) = parse_publish_diagnostics(&val).expect("must parse");
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].col, (u32::MAX as usize).saturating_add(1));
+    assert_eq!(diags[0].end_col, (u32::MAX as usize).saturating_add(1));
+}
+
+#[test]
+fn parse_locations_rejects_out_of_range_numbers_406() {
+    // Issue #406: `range_pos` truncated 64-bit positions with `as`.
+    assert!(
+        parse_locations(&loc_result("file:///nonexistent/a.rs", 0, 4294967296, 0, 5)).is_empty(),
+        "character past u32::MAX must be skipped"
+    );
+    assert!(
+        parse_locations(&json!({"uri": "file:///nonexistent/a.rs",
+            "range": {"start": {"line": 18446744073709551615u64, "character": 0},
+                      "end": {"line": 18446744073709551615u64, "character": 5}}}))
+        .is_empty(),
+        "line u64::MAX must be skipped, not wrapped to line 1"
+    );
+    // Boundary values that fit are still accepted.
+    let locs = parse_locations(&loc_result("file:///nonexistent/a.rs", 0, 4294967295, 0, 5));
+    assert_eq!(locs.len(), 1);
+    assert_eq!(locs[0].col, (u32::MAX as usize).saturating_add(1));
+}
+
 #[tokio::test]
 async fn dead_server_is_evicted_and_next_call_respawns() {
     // Issue #387: a dead LSP server used to stay cached forever, so
