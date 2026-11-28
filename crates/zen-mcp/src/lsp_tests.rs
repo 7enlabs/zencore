@@ -2723,3 +2723,46 @@ async fn success_clears_the_failure_streak() {
         );
     }
 }
+
+#[tokio::test]
+async fn concurrent_connection_for_starts_one_server() {
+    // Issue #408: concurrent `connection_for` calls for the same key
+    // must share one server start instead of spawning one server per
+    // caller. The cache check and the insert were separated by the
+    // async start, so every caller missed the cache, each spawned its
+    // own server, and the loser's connection leaked. Eight callers
+    // released at once must all receive the same connection and the
+    // mock must see exactly one `initialize`.
+    let Some(setup) = mock_setup() else {
+        eprintln!("SKIP: python3 not found");
+        return;
+    };
+    let manager = std::sync::Arc::new(setup.manager);
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        let manager = manager.clone();
+        let barrier = barrier.clone();
+        let path = setup.main_rs.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            manager.connection_for(&path).await
+        }));
+    }
+    let mut conns = Vec::new();
+    for task in tasks {
+        conns.push(task.await.unwrap().unwrap());
+    }
+    for conn in &conns[1..] {
+        assert!(
+            std::sync::Arc::ptr_eq(&conns[0], conn),
+            "concurrent callers must share one connection"
+        );
+    }
+    let methods = logged_methods(&setup.log);
+    assert_eq!(
+        count(&methods, "initialize"),
+        1,
+        "only one server must start, got methods: {methods:?}"
+    );
+}
