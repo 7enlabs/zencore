@@ -62,8 +62,17 @@ pub fn resolve_url_template(url: &str) -> Option<String> {
     }
     let account_id = std::env::var("CLOUDFLARE_ACCOUNT_ID")
         .ok()
-        .filter(|v| !v.is_empty())?;
+        .filter(|v| is_valid_account_id(v))?;
     Some(url.replace("{ACCOUNT_ID}", &account_id))
+}
+
+/// A Cloudflare account ID is 32 hex characters. Anything else must
+/// never be substituted into a URL path: a value containing `/`, `?`,
+/// `#` or whitespace would escape the `accounts/{id}` segment and send
+/// the request to a different path (or inject a query/fragment).
+/// Issue #360.
+fn is_valid_account_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn provider_registry() -> Vec<ProviderInfo> {
@@ -332,7 +341,7 @@ fn resolution_error(info: &ProviderInfo, anthropic_available: bool) -> String {
         )
     } else {
         format!(
-            "provider '{}' cannot resolve its endpoint URL: CLOUDFLARE_ACCOUNT_ID is not set or empty",
+            "provider '{}' cannot resolve its endpoint URL: CLOUDFLARE_ACCOUNT_ID is not set, empty, or not a valid 32-character hex account ID",
             info.key
         )
     }
@@ -706,13 +715,13 @@ mod tests {
 
     #[test]
     fn cloudflare_template_resolves_with_account_id() {
-        with_account_id_env(Some("test-acct-123"), || {
+        with_account_id_env(Some("0123456789abcdef0123456789abcdef"), || {
             let p = find_provider("cloudflare").unwrap();
             let (std, url) = p.endpoint_resolved(false).expect("must resolve");
             assert_eq!(std, ApiStandard::OpenAi);
             assert_eq!(
                 url,
-                "https://api.cloudflare.com/client/v4/accounts/test-acct-123/ai/v1"
+                "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
             );
 
             let s = ModelSpec::parse(
@@ -725,7 +734,7 @@ mod tests {
             assert_eq!(s.model, "@cf/meta/llama-3.1-8b-instruct");
             assert_eq!(
                 s.base_url,
-                "https://api.cloudflare.com/client/v4/accounts/test-acct-123/ai/v1"
+                "https://api.cloudflare.com/client/v4/accounts/0123456789abcdef0123456789abcdef/ai/v1"
             );
             assert_eq!(s.api_key_env.as_deref(), Some("CLOUDFLARE_API_TOKEN"));
         });
@@ -768,6 +777,40 @@ mod tests {
         assert_eq!(s.api_standard, ApiStandard::Anthropic);
         assert_eq!(s.base_url, "https://api.anthropic.com");
         assert_eq!(s.api_key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
+    fn resolve_url_template_rejects_unverified_account_id() {
+        // Issue #360: the raw CLOUDFLARE_ACCOUNT_ID was substituted into
+        // the URL path without any check, so a value containing `/`, `?`,
+        // `#` or whitespace could escape the accounts path segment (or
+        // inject a query/fragment) and send the request somewhere else.
+        // Only a real Cloudflare account id (32 hex chars) may be used.
+        for bad in [
+            "../escape",
+            "abc/def",
+            "x?y=1",
+            "x#frag",
+            "a b",
+            "test-acct-123",
+            "0123456789abcdef0123456789abcde",   // 31 chars
+            "0123456789abcdef0123456789abcdef0", // 33 chars
+            "z123456789abcdef0123456789abcdef",  // non-hex char
+        ] {
+            with_account_id_env(Some(bad), || {
+                assert_eq!(
+                    resolve_url_template("https://x/{ACCOUNT_ID}/y"),
+                    None,
+                    "account id {bad:?} must not be substituted into the URL"
+                );
+            });
+        }
+        with_account_id_env(Some("0123456789abcdef0123456789abcdef"), || {
+            assert_eq!(
+                resolve_url_template("https://x/{ACCOUNT_ID}/y"),
+                Some("https://x/0123456789abcdef0123456789abcdef/y".to_string())
+            );
+        });
     }
 
     #[test]
