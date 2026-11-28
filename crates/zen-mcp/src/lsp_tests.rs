@@ -1,4 +1,5 @@
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,8 +10,9 @@ use zen_core::{DiagnosticsProvider, Tool, ToolContext};
 use crate::lsp::LspClient;
 use crate::lsp::{
     LspConnection, LspLanguage, LspManager, col_to_utf16, detect_language, find_binary,
-    find_project_root, is_lsp_transport_error, parse_locations, parse_publish_diagnostics,
-    path_to_uri, render_hover, server_key, server_spec, uri_to_path, utf16_to_col,
+    find_project_root, is_lsp_transport_error, parse_locations, parse_locations_with_cached,
+    parse_publish_diagnostics, parse_publish_diagnostics_with_text, path_to_uri, render_hover,
+    server_key, server_spec, uri_to_path, utf16_to_col,
 };
 use crate::lsp::{MAX_FRAME_BYTES, MAX_HEADER_BYTES, read_frame, write_frame};
 use crate::lsp_tools::{DiagnosticsTool, FindReferencesTool, GotoDefinitionTool, HoverTool};
@@ -196,6 +198,74 @@ while True:
             "capabilities": {"textDocumentSync": 2}}})
     elif method == "textDocument/didOpen":
         td = msg["params"]["textDocument"]
+        send(diagnostics_for(td["text"], td["uri"]))
+    elif method == "textDocument/didChange":
+        td = msg["params"]["textDocument"]
+        text = msg["params"]["contentChanges"][0]["text"]
+        send(diagnostics_for(text, td["uri"]))
+    elif method == "shutdown":
+        send({"jsonrpc": "2.0", "id": mid, "result": None})
+    elif method == "exit":
+        break
+"##;
+
+/// Same as `MOCK_SERVER_DIAG`, but the `publishDiagnostics` for a
+/// `didOpen` is delayed by 1 s, so a test can rewrite the file on disk
+/// after the server has seen the opened text and before the reader
+/// task parses the batch (#407).
+const MOCK_SERVER_DIAG_DELAYED: &str = r##"#!/usr/bin/env python3
+import sys, json, time
+
+log_path, target_uri = sys.argv[1], sys.argv[2]
+
+def log(method):
+    with open(log_path, "a") as f:
+        f.write(method + "\n")
+
+def read_msg():
+    headers = {}
+    while True:
+        raw = sys.stdin.buffer.readline()
+        if not raw:
+            return None
+        line = raw.decode("utf-8", "replace")
+        if line in ("\r\n", "\n", ""):
+            break
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    n = int(headers.get("content-length", "0"))
+    if n <= 0:
+        return None
+    return json.loads(sys.stdin.buffer.read(n).decode("utf-8"))
+
+def send(obj):
+    data = json.dumps(obj).encode("utf-8")
+    sys.stdout.buffer.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+    sys.stdout.buffer.flush()
+
+def diagnostics_for(text, uri):
+    diags = []
+    for i, line in enumerate(text.split("\n")):
+        if "ERROR_ONE" in line:
+            diags.append({"range": {"start": {"line": i, "character": 4},
+                                    "end": {"line": i, "character": 9}},
+                          "severity": 1, "message": "mock error one", "source": "mock"})
+    return {"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+            "params": {"uri": uri, "diagnostics": diags}}
+
+while True:
+    msg = read_msg()
+    if msg is None:
+        break
+    method, mid = msg.get("method", ""), msg.get("id")
+    log(method)
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "capabilities": {"textDocumentSync": 2}}})
+    elif method == "textDocument/didOpen":
+        td = msg["params"]["textDocument"]
+        time.sleep(1.0)
         send(diagnostics_for(td["text"], td["uri"]))
     elif method == "textDocument/didChange":
         td = msg["params"]["textDocument"]
@@ -571,6 +641,41 @@ fn mock_diag_setup() -> Option<MockSetup> {
     );
     // Short timings so the wait tests run fast: cap 500ms, debounce 50ms.
     manager.set_diagnostics_timing(Duration::from_millis(500), Duration::from_millis(50));
+    Some(MockSetup {
+        manager,
+        _tmp: tmp,
+        main_rs,
+        target_rs,
+        log,
+    })
+}
+
+/// Same as `mock_diag_setup`, but the server delays its `didOpen`
+/// diagnostics by 1 s, and the wait cap is long enough to cover the
+/// delay (#407).
+fn delayed_diag_setup() -> Option<MockSetup> {
+    let py = find_binary("python3")?;
+    let tmp = unique_tmpdir("mock-diag-delayed");
+    let main_rs = tmp.join("main.rs");
+    write_file(&main_rs, "fn main() {\n    let x = 1;\n}\n");
+    let target_rs = tmp.join("target.rs");
+    write_file(&target_rs, "pub fn target_fn() {}\n");
+    let script = tmp.join("mock_delayed_diag_lsp.py");
+    write_file(&script, MOCK_SERVER_DIAG_DELAYED);
+    let log = tmp.join("methods.log");
+    write_file(&log, "");
+
+    let manager = LspManager::new();
+    manager.set_server_command(
+        LspLanguage::Rust,
+        py.to_string_lossy().into_owned(),
+        vec![
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            path_to_uri(&target_rs),
+        ],
+    );
+    manager.set_diagnostics_timing(Duration::from_secs(5), Duration::from_millis(100));
     Some(MockSetup {
         manager,
         _tmp: tmp,
@@ -1872,6 +1977,106 @@ async fn diagnostics_publish_are_captured() {
 }
 
 #[tokio::test]
+async fn connection_cached_texts_snapshot_407() {
+    // Issue #407: `LspConnection::cached_texts` is the snapshot the
+    // location parsers consult. It must hold the text `ensure_open`
+    // sent to the server, keyed by the opened path.
+    let Some(py) = find_binary("python3") else {
+        eprintln!("SKIP: python3 not found");
+        return;
+    };
+    let tmp = unique_tmpdir("cached-texts");
+    let main_rs = tmp.join("main.rs");
+    let content = "fn main() {\n    let x = 1;\n}\n";
+    write_file(&main_rs, content);
+    let target_rs = tmp.join("target.rs");
+    write_file(&target_rs, "pub fn target_fn() {}\n");
+    let script = tmp.join("mock_lsp.py");
+    write_file(&script, MOCK_SERVER);
+    let log = tmp.join("methods.log");
+    write_file(&log, "");
+    let conn = LspConnection::start(
+        LspLanguage::Rust,
+        py.to_str().unwrap(),
+        &[
+            script.to_string_lossy().into_owned(),
+            log.to_string_lossy().into_owned(),
+            path_to_uri(&target_rs),
+        ],
+        tmp.as_path(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        conn.cached_texts().is_empty(),
+        "nothing is open before the first call"
+    );
+    let value = conn.definition(&main_rs, 1, 5).await.unwrap();
+    let locs = parse_locations(&value);
+    assert_eq!(locs.len(), 1, "mock definition must answer: {locs:?}");
+    let cached = conn.cached_texts();
+    assert_eq!(
+        cached.get(&main_rs).map(String::as_str),
+        Some(content),
+        "the opened file's sent text must be cached: {cached:?}"
+    );
+}
+
+#[tokio::test]
+async fn diagnostics_after_edit_uses_cached_doc_not_disk_407() {
+    // Issue #407: `display_col` re-read the whole file from disk for
+    // every diagnostic, so a publish parsed after the file changed on
+    // disk reported columns for the NEW disk content instead of the
+    // opened document the server actually diagnosed.
+    let Some(setup) = delayed_diag_setup() else {
+        eprintln!("SKIP: python3 not found");
+        return;
+    };
+    // Opened text: two emoji (2 UTF-16 units each) before ERROR_ONE,
+    // so UTF-16 character 4 lands on display column 3, end 9 on 8.
+    write_file(
+        &setup.main_rs,
+        "fn main() {\n\u{1f600}\u{1f600} ERROR_ONE\n}\n",
+    );
+    let mut fut = Box::pin(setup.manager.diagnostics_after_edit(&setup.main_rs));
+    let mut rewritten = false;
+    let start = Instant::now();
+    let diags = loop {
+        tokio::select! {
+            d = fut.as_mut() => break d,
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                if !rewritten
+                    && logged_methods(&setup.log)
+                        .iter()
+                        .any(|m| m == "textDocument/didOpen")
+                {
+                    // The server has the opened (emoji) text cached;
+                    // rewrite the file on disk before the delayed
+                    // publish arrives. Same marker, ASCII only: if the
+                    // parse re-reads disk, character 4 lands on
+                    // display column 5 (end 9 on 10) instead of 3 (8).
+                    write_file(&setup.main_rs, "fn main() {\nxx ERROR_ONE\n}\n");
+                    rewritten = true;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "diagnostics wait ran past its cap"
+                );
+            }
+        }
+    };
+    assert!(rewritten, "the disk rewrite never happened");
+    assert_eq!(diags.len(), 1, "got: {diags:?}");
+    assert_eq!(diags[0].message, "mock error one");
+    assert_eq!(
+        (diags[0].line, diags[0].col),
+        (2, 3),
+        "column must come from the cached opened text (emoji line), not the rewritten disk file: {diags:?}"
+    );
+    assert_eq!((diags[0].end_line, diags[0].end_col), (2, 8));
+}
+
+#[tokio::test]
 async fn diagnostics_empty_publish_clears_previous() {
     let Some(setup) = mock_diag_setup() else {
         eprintln!("SKIP: python3 not found");
@@ -2425,6 +2630,63 @@ fn parse_locations_rejects_out_of_range_numbers_406() {
     let locs = parse_locations(&loc_result("file:///nonexistent/a.rs", 0, 4294967295, 0, 5));
     assert_eq!(locs.len(), 1);
     assert_eq!(locs[0].col, (u32::MAX as usize).saturating_add(1));
+}
+
+#[test]
+fn parse_publish_diagnostics_uses_cached_text_407() {
+    // Issue #407: with cached (opened) text the columns must come
+    // from the cache even when the file on disk says otherwise.
+    let tmp = unique_tmpdir("diag-cached");
+    let target = tmp.join("a.rs");
+    write_file(&target, "fn main() {\nxx ERROR_ONE\n}\n");
+    let uri = path_to_uri(&target);
+    let val = json!({"params": {"uri": uri, "diagnostics": [
+        {"range": {"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}},
+         "severity": 1, "message": "cached"}
+    ]}});
+    let cached = "fn main() {\n\u{1f600}\u{1f600} ERROR_ONE\n}\n";
+    let (_, diags) = parse_publish_diagnostics_with_text(&val, Some(cached)).expect("must parse");
+    assert_eq!(diags.len(), 1);
+    assert_eq!((diags[0].line, diags[0].col), (2, 3));
+    assert_eq!((diags[0].end_line, diags[0].end_col), (2, 8));
+    // No cached text: the disk file is read, as before.
+    let (_, diags) = parse_publish_diagnostics_with_text(&val, None).expect("must parse");
+    assert_eq!((diags[0].line, diags[0].col), (2, 5));
+    // A cached text without that line falls back to UTF-16 + 1.
+    let (_, diags) =
+        parse_publish_diagnostics_with_text(&val, Some("only one line\n")).expect("must parse");
+    assert_eq!((diags[0].line, diags[0].col), (2, 5));
+    // A deleted file still parses from the cache: no disk read at all.
+    std::fs::remove_file(&target).unwrap();
+    let (_, diags) = parse_publish_diagnostics_with_text(&val, Some(cached)).expect("must parse");
+    assert_eq!((diags[0].line, diags[0].col), (2, 3));
+}
+
+#[test]
+fn parse_locations_use_cached_texts_407() {
+    // Issue #407: a location whose file is open uses the cached text;
+    // a file absent from the cache still reads from disk.
+    let tmp = unique_tmpdir("loc-cached");
+    let target = tmp.join("u.rs");
+    write_file(&target, "fn x() {}\nxx y = 1;\n");
+    let uri = path_to_uri(&target);
+    let mut cached = HashMap::new();
+    cached.insert(
+        target.clone(),
+        "fn x() {}\n\u{1f600}\u{1f600} y = 1;\n".to_string(),
+    );
+    let locs = parse_locations_with_cached(&loc_result(&uri, 1, 4, 1, 9), &cached);
+    assert_eq!(locs.len(), 1);
+    assert_eq!((locs[0].line, locs[0].col), (2, 3));
+    assert_eq!((locs[0].end_line, locs[0].end_col), (2, 8));
+    let locs = parse_locations_with_cached(&loc_result(&uri, 1, 4, 1, 9), &HashMap::new());
+    assert_eq!(locs.len(), 1);
+    assert_eq!((locs[0].line, locs[0].col), (2, 5));
+    // A cached path whose file no longer exists still parses.
+    std::fs::remove_file(&target).unwrap();
+    let locs = parse_locations_with_cached(&loc_result(&uri, 1, 4, 1, 9), &cached);
+    assert_eq!(locs.len(), 1);
+    assert_eq!((locs[0].line, locs[0].col), (2, 3));
 }
 
 #[tokio::test]

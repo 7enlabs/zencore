@@ -369,6 +369,10 @@ pub(crate) struct LspClient {
     child_pid: Mutex<Option<u32>>,
     diagnostics: DiagnosticsMap,
     diagnostics_notify: Arc<tokio::sync::Notify>,
+    /// Open documents, shared with `LspConnection` (#407): the reader
+    /// task parses `publishDiagnostics` against the text the server
+    /// was sent, not whatever is on disk when the batch arrives.
+    docs: Arc<Mutex<HashMap<PathBuf, OpenDoc>>>,
 }
 
 impl LspClient {
@@ -417,6 +421,8 @@ impl LspClient {
         let reader_diagnostics = diagnostics.clone();
         let diagnostics_notify = Arc::new(tokio::sync::Notify::new());
         let reader_notify = diagnostics_notify.clone();
+        let docs: Arc<Mutex<HashMap<PathBuf, OpenDoc>>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_docs = docs.clone();
         tokio::spawn(async move {
             let mut reader = BufReader::new(stdout);
             while let Ok(val) = read_frame(&mut reader).await {
@@ -441,11 +447,31 @@ impl LspClient {
                 // silently when no waiter matched, leaving the server
                 // request unanswered (issue #386).
                 if let Some(method) = val.get("method").and_then(Value::as_str) {
-                    if method == "textDocument/publishDiagnostics"
-                        && let Some((uri, diags)) = parse_publish_diagnostics(&val)
-                    {
-                        lock_or_recover(&reader_diagnostics, "diagnostics").insert(uri, diags);
-                        reader_notify.notify_waiters();
+                    if method == "textDocument/publishDiagnostics" {
+                        // The server diagnosed the text it was sent
+                        // (the opened document), not whatever is on
+                        // disk when the batch arrives: parse against
+                        // the cached document text when the file is
+                        // open (#407). The lookup is by the
+                        // notification's own URI, so it cannot pick up
+                        // another file's text; an unopened file falls
+                        // back to reading from disk, as before.
+                        let cached_text = val
+                            .get("params")
+                            .and_then(|p| p.get("uri"))
+                            .and_then(Value::as_str)
+                            .and_then(uri_to_path)
+                            .and_then(|p| {
+                                lock_or_recover(&reader_docs, "docs")
+                                    .get(&p)
+                                    .map(|doc| doc.text.clone())
+                            });
+                        if let Some((uri, diags)) =
+                            parse_publish_diagnostics_with_text(&val, cached_text.as_deref())
+                        {
+                            lock_or_recover(&reader_diagnostics, "diagnostics").insert(uri, diags);
+                            reader_notify.notify_waiters();
+                        }
                     } else if let Some(id) = val.get("id") {
                         // A server-to-client request we do not handle:
                         // answer Method-not-found (-32601) so the server
@@ -498,7 +524,16 @@ impl LspClient {
             child_pid: Mutex::new(child_pid),
             diagnostics,
             diagnostics_notify,
+            docs,
         }))
+    }
+
+    /// Handle to the open-documents map, shared with the owning
+    /// `LspConnection` (#407): the connection populates it in
+    /// `ensure_open`, the reader task reads it when parsing
+    /// `publishDiagnostics`.
+    pub(crate) fn open_docs(&self) -> Arc<Mutex<HashMap<PathBuf, OpenDoc>>> {
+        self.docs.clone()
     }
 
     /// Latest published diagnostics for one file URI (empty when the
@@ -656,7 +691,7 @@ fn kill_process_group(pid: Option<u32>) {
     }
 }
 
-struct OpenDoc {
+pub(crate) struct OpenDoc {
     version: i32,
     mtime: SystemTime,
     text: String,
@@ -665,7 +700,9 @@ struct OpenDoc {
 pub(crate) struct LspConnection {
     client: Arc<LspClient>,
     language: LspLanguage,
-    docs: Mutex<HashMap<PathBuf, OpenDoc>>,
+    /// Open documents, shared with the `LspClient` reader task (#407)
+    /// so diagnostics are parsed against the opened text.
+    docs: Arc<Mutex<HashMap<PathBuf, OpenDoc>>>,
 }
 
 impl LspConnection {
@@ -676,12 +713,24 @@ impl LspConnection {
         root: &Path,
     ) -> anyhow::Result<Arc<Self>> {
         let client = LspClient::spawn(command, args)?;
+        let docs = client.open_docs();
         client.initialize(root).await?;
         Ok(Arc::new(Self {
             client,
             language: lang,
-            docs: Mutex::new(HashMap::new()),
+            docs,
         }))
+    }
+
+    /// Snapshot of the opened documents' text, keyed by path (#407):
+    /// locations a server returns can point at any opened file, so the
+    /// parse step looks each location's path up in this map instead of
+    /// re-reading the file from disk for every location.
+    pub(crate) fn cached_texts(&self) -> HashMap<PathBuf, String> {
+        lock_or_recover(&self.docs, "docs")
+            .iter()
+            .map(|(path, doc)| (path.clone(), doc.text.clone()))
+            .collect()
     }
 
     /// Cheap liveness probe for the child server process (#387).
@@ -928,21 +977,42 @@ pub struct LspLocation {
 /// URI and diagnostics. Returns None when the shape is wrong (missing
 /// `params.uri` or `params.diagnostics`); malformed items inside the
 /// array are skipped, an empty array is a valid "no diagnostics" batch.
+/// Disk-reading variant of `parse_publish_diagnostics_with_text`,
+/// kept for the tests: production callers pass the cached document
+/// text (#407).
+#[cfg(test)]
 pub(crate) fn parse_publish_diagnostics(val: &Value) -> Option<(String, Vec<LspDiagnostic>)> {
+    parse_publish_diagnostics_with_text(val, None)
+}
+
+/// Same as `parse_publish_diagnostics`, but diagnostics for the file
+/// are parsed against `cached_text` - the opened document's text -
+/// when given, instead of re-reading the file from disk for every
+/// diagnostic (#407). `None` keeps the old behaviour: read from disk.
+/// The cached text belongs to the notification's own URI; a line past
+/// the end of it falls back to UTF-16 + 1.
+pub(crate) fn parse_publish_diagnostics_with_text(
+    val: &Value,
+    cached_text: Option<&str>,
+) -> Option<(String, Vec<LspDiagnostic>)> {
     let params = val.get("params")?;
     let uri = params.get("uri")?.as_str()?.to_string();
     let items = params.get("diagnostics")?.as_array()?;
     let path = uri_to_path(&uri);
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        if let Some(d) = parse_diagnostic(item, path.as_deref()) {
+        if let Some(d) = parse_diagnostic(item, path.as_deref(), cached_text) {
             out.push(d);
         }
     }
     Some((uri, out))
 }
 
-fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> {
+fn parse_diagnostic(
+    item: &Value,
+    path: Option<&Path>,
+    cached_text: Option<&str>,
+) -> Option<LspDiagnostic> {
     let range = item.get("range")?;
     let (line0, col_utf16) = range_pos(range, "start")?;
     let (end_line0, end_col_utf16) = range_pos(range, "end")?;
@@ -969,8 +1039,12 @@ fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> 
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     };
-    let (col, end_col) = match path {
-        Some(p) => {
+    let (col, end_col) = match (path, cached_text) {
+        (Some(_), Some(text)) => (
+            display_col_from_text(text, line0, col_utf16),
+            display_col_from_text(text, end_line0, end_col_utf16),
+        ),
+        (Some(p), None) => {
             let s = p.to_string_lossy();
             (
                 display_col(&s, line0, col_utf16),
@@ -979,7 +1053,7 @@ fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> 
         }
         // No file to read: fall back to UTF-16 + 1, saturating so
         // u32::MAX cannot wrap to 0 (#406).
-        None => (
+        (None, _) => (
             (col_utf16 as usize).saturating_add(1),
             (end_col_utf16 as usize).saturating_add(1),
         ),
@@ -999,19 +1073,33 @@ fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> 
     })
 }
 
+/// Disk-reading variant of `parse_locations_with_cached`, kept for
+/// the tests: production callers pass the cached document texts (#407).
+#[cfg(test)]
 pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
+    parse_locations_with_cached(result, &HashMap::new())
+}
+
+/// Same as `parse_locations`, but a location whose file is open uses
+/// that file's cached document text instead of re-reading the file
+/// from disk (#407). Files absent from `cached` fall back to reading
+/// from disk, as before.
+pub fn parse_locations_with_cached(
+    result: &Value,
+    cached: &HashMap<PathBuf, String>,
+) -> Vec<LspLocation> {
     let mut out = Vec::new();
     match result {
         Value::Null => {}
         Value::Array(items) => {
             for item in items {
-                if let Some(loc) = parse_location_like(item) {
+                if let Some(loc) = parse_location_like(item, cached) {
                     out.push(loc);
                 }
             }
         }
         obj @ Value::Object(_) => {
-            if let Some(loc) = parse_location_like(obj) {
+            if let Some(loc) = parse_location_like(obj, cached) {
                 out.push(loc);
             }
         }
@@ -1020,7 +1108,7 @@ pub fn parse_locations(result: &Value) -> Vec<LspLocation> {
     out
 }
 
-fn parse_location_like(v: &Value) -> Option<LspLocation> {
+fn parse_location_like(v: &Value, cached: &HashMap<PathBuf, String>) -> Option<LspLocation> {
     let (uri, range) = if let Some(u) = v.get("targetUri").and_then(Value::as_str) {
         (u, v.get("targetRange")?)
     } else {
@@ -1028,17 +1116,23 @@ fn parse_location_like(v: &Value) -> Option<LspLocation> {
     };
     let (sl, sc) = range_pos(range, "start")?;
     let (el, ec) = range_pos(range, "end")?;
-    let path = uri_to_path(uri)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| uri.to_string());
+    let path_buf = uri_to_path(uri).unwrap_or_else(|| PathBuf::from(uri));
+    let path = path_buf.to_string_lossy().into_owned();
+    let (col, end_col) = match cached.get(&path_buf) {
+        Some(text) => (
+            display_col_from_text(text, sl, sc),
+            display_col_from_text(text, el, ec),
+        ),
+        None => (display_col(&path, sl, sc), display_col(&path, el, ec)),
+    };
     Some(LspLocation {
         uri: uri.to_string(),
-        path: path.clone(),
+        path,
         // Checked so a u64::MAX line cannot wrap to line 1 (#406).
         line: sl.checked_add(1)?,
-        col: display_col(&path, sl, sc),
+        col,
         end_line: el.checked_add(1)?,
-        end_col: display_col(&path, el, ec),
+        end_col,
     })
 }
 
@@ -1055,13 +1149,22 @@ fn range_pos(range: &Value, key: &str) -> Option<(usize, u32)> {
 }
 
 fn display_col(path: &str, line0: usize, utf16: u32) -> usize {
-    if let Ok(text) = std::fs::read_to_string(path)
-        && let Some(line) = text.lines().nth(line0)
-    {
-        return utf16_to_col(line, utf16);
+    if let Ok(text) = std::fs::read_to_string(path) {
+        return display_col_from_text(&text, line0, utf16);
     }
     // Saturating so u32::MAX cannot wrap to 0 (#406).
     (utf16 as usize).saturating_add(1)
+}
+
+/// Display column for one line of already-read text: the cached
+/// document variant of `display_col` (#407). Falls back to UTF-16 + 1
+/// when the line is past the end of the text.
+fn display_col_from_text(text: &str, line0: usize, utf16: u32) -> usize {
+    match text.lines().nth(line0) {
+        Some(line) => utf16_to_col(line, utf16),
+        // Saturating so u32::MAX cannot wrap to 0 (#406).
+        None => (utf16 as usize).saturating_add(1),
+    }
 }
 
 pub fn render_hover(result: &Value) -> String {
@@ -1428,7 +1531,7 @@ impl LspManager {
         match conn.definition(path, line, col).await {
             Ok(value) => {
                 self.record_success(&key);
-                Ok(parse_locations(&value))
+                Ok(parse_locations_with_cached(&value, &conn.cached_texts()))
             }
             Err(e) if is_lsp_transport_error(&e) => {
                 // Dead server: evict it and retry once on a fresh one
@@ -1445,7 +1548,7 @@ impl LspManager {
                     .await
                     .map(|value| {
                         self.record_success(&key);
-                        parse_locations(&value)
+                        parse_locations_with_cached(&value, &fresh.cached_texts())
                     })
                     .map_err(|retry| {
                         if is_lsp_transport_error(&retry) {
@@ -1512,7 +1615,7 @@ impl LspManager {
         match conn.references(path, line, col, include_declaration).await {
             Ok(value) => {
                 self.record_success(&key);
-                Ok(parse_locations(&value))
+                Ok(parse_locations_with_cached(&value, &conn.cached_texts()))
             }
             Err(e) if is_lsp_transport_error(&e) => {
                 // Dead server: evict it and retry once on a fresh one
@@ -1529,7 +1632,7 @@ impl LspManager {
                     .await
                     .map(|value| {
                         self.record_success(&key);
-                        parse_locations(&value)
+                        parse_locations_with_cached(&value, &fresh.cached_texts())
                     })
                     .map_err(|retry| {
                         if is_lsp_transport_error(&retry) {
