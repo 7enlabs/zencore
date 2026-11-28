@@ -338,7 +338,7 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
         Commands::Doctor => {
             let cfg = settings::resolve_config_with_home(cli, cwd, home)?;
             let store = home.map(zen_agent::RateGate::default_store_path);
-            let quota = zen_agent::rategate::quota_report_for(store.as_deref());
+            let quota = zen_agent::rategate::quota_report_for(store.as_deref(), &cfg.rate_gate);
             // Core-perfect phase 1 (A4): a missing key on a route that
             // needs one is not "all green" — warn loudly and exit AUTH
             // so scripts and first-time users notice before the first

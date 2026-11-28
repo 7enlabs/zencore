@@ -73,6 +73,17 @@ fn lock_store() -> std::sync::MutexGuard<'static, ()> {
     STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+impl RateGateSettings {
+    /// The daily limit for one provider: its per-provider entry wins,
+    /// otherwise the configured default.
+    pub fn limit_for(&self, provider: &str) -> u64 {
+        self.limits
+            .get(provider)
+            .copied()
+            .unwrap_or(self.daily_limit)
+    }
+}
+
 impl RateGate {
     pub fn new(
         inner: Arc<dyn LlmBackend>,
@@ -125,11 +136,7 @@ impl RateGate {
     }
 
     fn limit_for(&self, provider: &str) -> u64 {
-        self.settings
-            .limits
-            .get(provider)
-            .copied()
-            .unwrap_or(self.settings.daily_limit)
+        self.settings.limit_for(provider)
     }
 
     fn read_store(&self) -> GateStoreFile {
@@ -225,7 +232,7 @@ impl RateGate {
     }
 }
 
-pub fn quota_report_for(store_path: Option<&Path>) -> String {
+pub fn quota_report_for(store_path: Option<&Path>, settings: &RateGateSettings) -> String {
     let Some(path) = store_path else {
         return "RateGate: no home directory; quota tracking is memory-only for this run.".into();
     };
@@ -241,8 +248,12 @@ pub fn quota_report_for(store_path: Option<&Path>) -> String {
             .map(|(provider, &used)| QuotaStatus {
                 provider: provider.clone(),
                 used,
-
-                limit: DEFAULT_DAILY_LIMIT,
+                // Issue #363: the limit comes from the configured
+                // settings (per-provider entry, else daily_limit) -
+                // it was hardcoded to DEFAULT_DAILY_LIMIT (50) for
+                // every provider, so /quota and doctor misreported
+                // any configured limit.
+                limit: settings.limit_for(provider),
                 date: state.date.clone(),
             })
             .collect();
@@ -384,8 +395,9 @@ pub async fn quota_command_report(
     key_url: Option<&str>,
     api_key: Option<&str>,
     store_path: Option<&Path>,
+    settings: &RateGateSettings,
 ) -> String {
-    let local = quota_report_for(store_path);
+    let local = quota_report_for(store_path, settings);
     match key_url {
         None => local,
         Some(url) => match fetch_key_quota(url, api_key).await {
@@ -744,14 +756,39 @@ mod tests {
     }
 
     #[test]
+    fn quota_report_for_uses_configured_limits_not_hardcoded_50() {
+        // Issue #363: quota_report_for hardcoded DEFAULT_DAILY_LIMIT (50)
+        // for every provider, so a configured daily_limit of 100 or a
+        // per-provider limit of 7 was reported as 50.
+        let p = tmp_store("limits-report");
+        std::fs::write(
+            &p,
+            format!(
+                "{{\"date\":\"{}\",\"counts\":{{\"special.example\":3,\"other.example\":2}}}}",
+                today_utc()
+            ),
+        )
+        .unwrap();
+        let settings = RateGateSettings {
+            enabled: true,
+            daily_limit: 100,
+            limits: [("special.example".to_string(), 7)].into_iter().collect(),
+        };
+        let r = quota_report_for(Some(&p), &settings);
+        assert!(r.contains("special.example: 3/7"), "was: {r}");
+        assert!(r.contains("other.example: 2/100"), "was: {r}");
+        assert!(!r.contains("/50"), "was: {r}");
+    }
+
+    #[test]
     fn quota_report_for_empty_store() {
         let p = tmp_store("empty-report");
-        let r = quota_report_for(Some(&p));
+        let r = quota_report_for(Some(&p), &RateGateSettings::default());
         assert!(r.contains("no usage recorded"), "was: {r}");
     }
 
     #[test]
     fn quota_report_for_none_path() {
-        assert!(quota_report_for(None).contains("memory-only"));
+        assert!(quota_report_for(None, &RateGateSettings::default()).contains("memory-only"));
     }
 }
