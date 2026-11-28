@@ -241,7 +241,27 @@ pub fn find_slash_command(
         .find(|c| c.name == name)
 }
 
-pub fn split_args(args: &str) -> Vec<String> {
+/// Error parsing slash-command arguments in [`split_args`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitArgsError {
+    /// A single or double quote was opened but never closed.
+    UnterminatedQuote(char),
+    /// A backslash at the end of the input had nothing to escape.
+    TrailingBackslash,
+}
+
+impl std::fmt::Display for SplitArgsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnterminatedQuote(q) => write!(f, "unterminated {q} quote in arguments"),
+            Self::TrailingBackslash => write!(f, "trailing backslash in arguments"),
+        }
+    }
+}
+
+impl std::error::Error for SplitArgsError {}
+
+pub fn split_args(args: &str) -> Result<Vec<String>, SplitArgsError> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut has = false;
@@ -250,12 +270,13 @@ pub fn split_args(args: &str) -> Vec<String> {
     while let Some(c) = chars.next() {
         match (quote, c) {
             (Some(q), c) if c == q => quote = None,
-            (Some('"'), '\\') | (None, '\\') => {
-                if let Some(n) = chars.next() {
+            (Some('"'), '\\') | (None, '\\') => match chars.next() {
+                Some(n) => {
                     cur.push(n);
                     has = true;
                 }
-            }
+                None => return Err(SplitArgsError::TrailingBackslash),
+            },
             (Some(_), c) => cur.push(c),
             (None, '"') | (None, '\'') => {
                 quote = Some(c);
@@ -273,14 +294,17 @@ pub fn split_args(args: &str) -> Vec<String> {
             }
         }
     }
+    if let Some(q) = quote {
+        return Err(SplitArgsError::UnterminatedQuote(q));
+    }
     if has {
         out.push(cur);
     }
-    out
+    Ok(out)
 }
 
-fn substitute_args(body: &str, args: &str) -> (String, bool) {
-    let parts = split_args(args);
+fn substitute_args(body: &str, args: &str) -> Result<(String, bool), SplitArgsError> {
+    let parts = split_args(args)?;
     let nth = |i: usize| parts.get(i).cloned().unwrap_or_default();
     let mut out = String::with_capacity(body.len());
     let mut used = false;
@@ -316,7 +340,7 @@ fn substitute_args(body: &str, args: &str) -> (String, bool) {
         rest = after;
     }
     out.push_str(rest);
-    (out, used)
+    Ok((out, used))
 }
 
 fn resolve_ref(raw: &str, base: &Path) -> Option<PathBuf> {
@@ -548,7 +572,11 @@ fn run_shell_blocks(text: &str, ctx: &ExpandContext<'_>) -> String {
     out
 }
 
-pub fn expand_command(cmd: &SlashCommand, args: &str, ctx: &ExpandContext<'_>) -> String {
+pub fn expand_command(
+    cmd: &SlashCommand,
+    args: &str,
+    ctx: &ExpandContext<'_>,
+) -> Result<String, SplitArgsError> {
     let mut body = cmd.body.clone();
     if let Some(dir) = cmd.skill_dir() {
         body = body.replace("${ZEN_SKILL_DIR}", &dir.display().to_string());
@@ -556,14 +584,14 @@ pub fn expand_command(cmd: &SlashCommand, args: &str, ctx: &ExpandContext<'_>) -
     body = body
         .replace("${ZEN_PROJECT_DIR}", &ctx.project_dir.display().to_string())
         .replace("${ZEN_SESSION_ID}", &ctx.session_id);
-    let (mut body, used) = substitute_args(&body, args);
+    let (mut body, used) = substitute_args(&body, args)?;
     if !used && !args.trim().is_empty() {
         let trimmed = body.trim_end().len();
         body.truncate(trimmed);
         body.push_str(&format!("\n\nARGUMENTS: {}", args.trim()));
     }
     let body = inline_files(&body, &ctx.project_dir);
-    run_shell_blocks(&body, ctx)
+    Ok(run_shell_blocks(&body, ctx))
 }
 
 pub fn expand_slash_prompt(
@@ -572,18 +600,22 @@ pub fn expand_slash_prompt(
     home: Option<&Path>,
     trusted: bool,
     ctx: &ExpandContext<'_>,
-) -> Option<(SlashCommand, String)> {
+) -> Result<Option<(SlashCommand, String)>, SplitArgsError> {
     let trimmed = prompt.trim_start();
-    let rest = trimmed.strip_prefix('/')?;
+    let Some(rest) = trimmed.strip_prefix('/') else {
+        return Ok(None);
+    };
     let mut it = rest.splitn(2, char::is_whitespace);
     let name = it.next().unwrap_or("");
     if name.is_empty() {
-        return None;
+        return Ok(None);
     }
     let args = it.next().unwrap_or("").trim();
-    let cmd = find_slash_command(cwd, home, trusted, name)?;
-    let text = expand_command(&cmd, args, ctx);
-    Some((cmd, text))
+    let Some(cmd) = find_slash_command(cwd, home, trusted, name) else {
+        return Ok(None);
+    };
+    let text = expand_command(&cmd, args, ctx)?;
+    Ok(Some((cmd, text)))
 }
 
 #[cfg(test)]
@@ -704,19 +736,20 @@ mod tests {
             &cmd("a=$0 b=$1 c=$ARGUMENTS[2] all=$ARGUMENTS miss=$5 ten=$10 cost=$x"),
             "one \"two words\" three",
             &c,
-        );
+        )
+        .unwrap();
         assert_eq!(
             out,
             "a=one b=two words c=three all=one \"two words\" three miss= ten=$10 cost=$x"
         );
 
-        assert_eq!(expand_command(&cmd("[$0]"), "$1", &c), "[$1]");
+        assert_eq!(expand_command(&cmd("[$0]"), "$1", &c).unwrap(), "[$1]");
 
         assert_eq!(
-            expand_command(&cmd("Review this.\n"), "src/a.rs", &c),
+            expand_command(&cmd("Review this.\n"), "src/a.rs", &c).unwrap(),
             "Review this.\n\nARGUMENTS: src/a.rs"
         );
-        assert_eq!(expand_command(&cmd("Plain"), "", &c), "Plain");
+        assert_eq!(expand_command(&cmd("Plain"), "", &c).unwrap(), "Plain");
     }
 
     #[test]
@@ -730,7 +763,7 @@ mod tests {
             ),
             "",
             &c,
-        );
+        ).unwrap();
         assert_eq!(
             out,
             format!(
@@ -740,7 +773,7 @@ mod tests {
         );
 
         assert_eq!(
-            expand_command(&cmd("Fix $ARGUMENTS"), "@notes/a.txt", &c),
+            expand_command(&cmd("Fix $ARGUMENTS"), "@notes/a.txt", &c).unwrap(),
             "Fix ALPHA"
         );
     }
@@ -759,7 +792,8 @@ mod tests {
             &cmd("Files: !`ls` sid: !`echo $ZEN_SESSION_ID` arg: $0"),
             "z",
             &c,
-        );
+        )
+        .unwrap();
         assert!(
             out.starts_with(
                 "Files: f.txt sid: !`echo $ZEN_SESSION_ID` (not run: permission denied) arg: z"
@@ -774,17 +808,21 @@ mod tests {
             allow_shell: Some(&all),
         };
         assert_eq!(
-            expand_command(&cmd("sid=!`echo $ZEN_SESSION_ID`"), "", &c),
+            expand_command(&cmd("sid=!`echo $ZEN_SESSION_ID`"), "", &c).unwrap(),
             "sid=s9"
         );
-        let fail = expand_command(&cmd("!`echo oops >&2; exit 3`"), "", &c);
+        let fail = expand_command(&cmd("!`echo oops >&2; exit 3`"), "", &c).unwrap();
         assert!(
             fail.contains("oops") && fail.contains("(exit 3)"),
             "{}",
             fail
         );
 
-        assert!(expand_command(&cmd("!`echo hi`"), "", &ctx(t.path())).contains("not run"));
+        assert!(
+            expand_command(&cmd("!`echo hi`"), "", &ctx(t.path()))
+                .unwrap()
+                .contains("not run")
+        );
     }
 
     #[test]
@@ -811,7 +849,9 @@ mod tests {
             "user-invocable:false skill hides /bg (and shadows the command)"
         );
         let c = ctx(&proj);
-        let (_, text) = expand_slash_prompt("/deploy prod", &proj, Some(&home), true, &c).unwrap();
+        let (_, text) = expand_slash_prompt("/deploy prod", &proj, Some(&home), true, &c)
+            .unwrap()
+            .unwrap();
 
         let want = format!(
             "SKILL deploy prod from {}",
@@ -833,13 +873,26 @@ mod tests {
         let home = tmp.path().join("home");
         write(&proj.join(".zen/commands/greet.md"), "Hello $0 and $1!");
         let c = ctx(&proj);
-        let (cmd, text) =
-            expand_slash_prompt("  /greet Alice Bob", &proj, Some(&home), true, &c).unwrap();
+        let (cmd, text) = expand_slash_prompt("  /greet Alice Bob", &proj, Some(&home), true, &c)
+            .unwrap()
+            .unwrap();
         assert_eq!(cmd.name, "greet");
         assert_eq!(text, "Hello Alice and Bob!");
-        assert!(expand_slash_prompt("/nope x", &proj, Some(&home), true, &c).is_none());
-        assert!(expand_slash_prompt("greet x", &proj, Some(&home), true, &c).is_none());
-        assert!(expand_slash_prompt("/", &proj, Some(&home), true, &c).is_none());
+        assert!(
+            expand_slash_prompt("/nope x", &proj, Some(&home), true, &c)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            expand_slash_prompt("greet x", &proj, Some(&home), true, &c)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            expand_slash_prompt("/", &proj, Some(&home), true, &c)
+                .unwrap()
+                .is_none()
+        );
     }
 
     // Issue #330: project commands (and skill-derived commands from
@@ -886,13 +939,19 @@ mod tests {
         let c = ctx(&proj);
 
         assert!(
-            expand_slash_prompt("/greet Bob", &proj, Some(&home), false, &c).is_none(),
+            expand_slash_prompt("/greet Bob", &proj, Some(&home), false, &c)
+                .unwrap()
+                .is_none(),
             "project command must not expand in an untrusted folder"
         );
-        let (_, text) = expand_slash_prompt("/hi Bob", &proj, Some(&home), false, &c).unwrap();
+        let (_, text) = expand_slash_prompt("/hi Bob", &proj, Some(&home), false, &c)
+            .unwrap()
+            .unwrap();
         assert_eq!(text, "Hi Bob!");
         assert!(
-            expand_slash_prompt("/greet Bob", &proj, Some(&home), true, &c).is_some(),
+            expand_slash_prompt("/greet Bob", &proj, Some(&home), true, &c)
+                .unwrap()
+                .is_some(),
             "project command expands once the folder is trusted"
         );
     }
@@ -1015,7 +1074,7 @@ mod tests {
             allow_shell: Some(&allow),
         };
         // `seq 1 3000` prints ~13_893 chars, past HOOK_OUTPUT_LIMIT.
-        let out = expand_command(&cmd("!`seq 1 3000`"), "", &c);
+        let out = expand_command(&cmd("!`seq 1 3000`"), "", &c).unwrap();
         assert!(
             out.contains("truncated"),
             "over-limit shell output must report truncation, got {} chars: {:.200}",
@@ -1057,7 +1116,7 @@ mod tests {
         let big = "a".repeat(crate::HOOK_OUTPUT_LIMIT + 5_000);
         write(&t.path().join("big.txt"), &big);
         let c = ctx(t.path());
-        let out = expand_command(&cmd("see @big.txt"), "", &c);
+        let out = expand_command(&cmd("see @big.txt"), "", &c).unwrap();
         assert!(
             out.contains("truncated"),
             "over-limit inlined file must report truncation, got {} chars",
@@ -1196,5 +1255,53 @@ mod tests {
             std::time::Duration::from_secs(10),
         );
         assert_eq!(out, "out\nerr\n(exit 3)");
+    }
+
+    /// Issue #404: `split_args` must reject an unterminated quote or a
+    /// trailing backslash instead of silently accepting them.
+    #[test]
+    fn issue_404_split_args_rejects_malformed_input() {
+        assert_eq!(
+            split_args("\"unterminated"),
+            Err(SplitArgsError::UnterminatedQuote('"'))
+        );
+        assert_eq!(
+            split_args("'unterminated"),
+            Err(SplitArgsError::UnterminatedQuote('\''))
+        );
+        assert_eq!(split_args("abc\\"), Err(SplitArgsError::TrailingBackslash));
+        assert_eq!(
+            split_args("\"abc\\"),
+            Err(SplitArgsError::TrailingBackslash)
+        );
+        // A backslash inside single quotes is literal, not an escape.
+        assert_eq!(split_args("'a\\'"), Ok(vec!["a\\".to_string()]));
+    }
+
+    #[test]
+    fn issue_404_split_args_valid_input_unchanged() {
+        assert_eq!(
+            split_args("\"a b\" c"),
+            Ok(vec!["a b".to_string(), "c".to_string()])
+        );
+        assert_eq!(split_args("a\\ b"), Ok(vec!["a b".to_string()]));
+        assert_eq!(split_args("\"\""), Ok(vec!["".to_string()]));
+        assert_eq!(split_args(""), Ok(Vec::<String>::new()));
+    }
+
+    /// Issue #404: a malformed argument list must surface as an error from
+    /// `expand_slash_prompt`, never as `None` (which callers read as "not
+    /// a slash command" and would silently treat as plain text).
+    #[test]
+    fn issue_404_expand_slash_prompt_reports_malformed_args() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        let home = tmp.path().join("home");
+        write(&proj.join(".zen/commands/greet.md"), "Hello $0!");
+        let c = ctx(&proj);
+        assert!(matches!(
+            expand_slash_prompt("/greet \"oops", &proj, Some(&home), true, &c),
+            Err(SplitArgsError::UnterminatedQuote('"'))
+        ));
     }
 }
