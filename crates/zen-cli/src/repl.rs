@@ -924,7 +924,15 @@ fn maybe_auto_commit(cwd: &Path, cfg: &crate::settings::ResolvedConfig) {
     if !cfg.auto_commit {
         return;
     }
-    let files = crate::git::changed_files(cwd);
+    // #435: `None` means git status could not be probed (timeout or
+    // failure), not a clean tree. Skip the auto-commit rather than
+    // silently acting as if nothing changed.
+    let Some(files) = crate::git::changed_files(cwd) else {
+        eprintln!(
+            "warning: could not determine changed files (git status timed out or failed); auto-commit skipped"
+        );
+        return;
+    };
     if files.is_empty() {
         return;
     }
@@ -1860,7 +1868,14 @@ async fn handle_slash(
             );
         }
         "/commit" => {
-            let files = crate::git::changed_files(cwd);
+            // #435: `None` means git status could not be probed (timeout
+            // or failure). Refuse to report a clean tree we cannot verify.
+            let Some(files) = crate::git::changed_files(cwd) else {
+                println!(
+                    "could not determine changed files (git status timed out or failed); refusing to report a clean tree"
+                );
+                return Ok(LineAction::Continue);
+            };
             if files.is_empty() {
                 println!("nothing to commit (working tree clean)");
             } else {
