@@ -502,12 +502,25 @@ struct RawWorkflowRun {
     url: Option<String>,
 }
 
+/// Conclusions that count as a failed run (issue #446): `failure` plus
+/// `timed_out`, `cancelled` and `stale`. A timed-out run is a failure the
+/// user most needs to see (it is how an infra hang or a deadlocked job
+/// surfaces in CI). `success`, `skipped`, `neutral` and `action_required`
+/// are not failures, and a missing conclusion (run still in progress) is
+/// not one either.
+fn is_failing_conclusion(conclusion: Option<&str>) -> bool {
+    matches!(
+        conclusion,
+        Some("failure") | Some("timed_out") | Some("cancelled") | Some("stale")
+    )
+}
+
 pub fn parse_workflow_runs(json: &str) -> Result<Vec<FailingCheck>> {
     let raw: Vec<RawWorkflowRun> =
         serde_json::from_str(json).context("workflow runs JSON did not parse")?;
     Ok(raw
         .into_iter()
-        .filter(|r| r.conclusion.as_deref() == Some("failure"))
+        .filter(|r| is_failing_conclusion(r.conclusion.as_deref()))
         .map(|r| FailingCheck {
             run_id: r.database_id,
             name: r.name.unwrap_or_else(|| "(unnamed)".to_string()),
@@ -1001,6 +1014,34 @@ mod tests {
         assert_eq!(failing[0].run_id, 11);
         assert_eq!(failing[0].name, "test");
         assert_eq!(failing[0].log_excerpt, None);
+    }
+
+    #[test]
+    fn parse_workflow_runs_includes_timed_out_cancelled_stale() {
+        // Issue #446: timed-out, cancelled and stale runs are failures
+        // the user needs to see; success / skipped / neutral /
+        // action_required / in-progress / still-running runs are not.
+        let json = r#"[
+            {"databaseId": 21, "name": "test", "conclusion": "timed_out", "url": "https://github.com/o/r/actions/runs/21"},
+            {"databaseId": 22, "name": "lint", "conclusion": "cancelled", "url": "https://github.com/o/r/actions/runs/22"},
+            {"databaseId": 23, "name": "build", "conclusion": "stale", "url": "https://github.com/o/r/actions/runs/23"},
+            {"databaseId": 24, "name": "audit", "conclusion": "failure", "url": "https://github.com/o/r/actions/runs/24"},
+            {"databaseId": 25, "name": "ok", "conclusion": "success", "url": "https://github.com/o/r/actions/runs/25"},
+            {"databaseId": 26, "name": "skip", "conclusion": "skipped", "url": "https://github.com/o/r/actions/runs/26"},
+            {"databaseId": 27, "name": "neutral", "conclusion": "neutral", "url": "https://github.com/o/r/actions/runs/27"},
+            {"databaseId": 28, "name": "action", "conclusion": "action_required", "url": "https://github.com/o/r/actions/runs/28"},
+            {"databaseId": 29, "name": "running", "conclusion": "in_progress", "url": "https://github.com/o/r/actions/runs/29"},
+            {"databaseId": 30, "name": "queued", "conclusion": null, "url": "https://github.com/o/r/actions/runs/30"}
+        ]"#;
+        let failing = parse_workflow_runs(json).unwrap();
+        let ids: Vec<u64> = failing.iter().map(|f| f.run_id).collect();
+        assert_eq!(ids, vec![21, 22, 23, 24], "got: {ids:?}");
+        let conclusions: Vec<&str> = failing.iter().map(|f| f.conclusion.as_str()).collect();
+        assert_eq!(
+            conclusions,
+            vec!["timed_out", "cancelled", "stale", "failure"],
+            "got: {conclusions:?}"
+        );
     }
 
     #[test]
