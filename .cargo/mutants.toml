@@ -824,4 +824,20 @@ exclude_re = [
   # this mutant stops being equivalent: remove this exclusion and
   # kill it with a test.
   "mentions\\.rs:194:48: replace > with >= in expand_pattern",
+  # PR #554 (issue #444), fs.rs file_share_mode (line 317, cols 21
+  # and 40) and overlapped_open_flags (line 324, col 26): replace
+  # `|` with `^`.
+  # EQUIVALENT (verified by Developer, 2026-11-29; same shape as the
+  # sha256 ch/maj `^`/`|` waivers above): the operands are disjoint
+  # single bits (FILE_SHARE_READ 0x1, WRITE 0x2, DELETE 0x4;
+  # FILE_FLAG_OVERLAPPED 0x40000000, FILE_ATTRIBUTE_NORMAL 0x80),
+  # so OR and XOR give the same value on every input and no test can
+  # kill these mutants. The `|` -> `&` mutants on the same lines are
+  # caught by the unit tests asserting the exact flag values.
+  # EXPIRY (2027-02-28): if any flag constant changes so two operands
+  # share a bit, these mutants stop being equivalent: remove these
+  # exclusions and kill them with the flag-value unit tests.
+  "fs\\.rs:317:21: replace \\| with \\^ in file_share_mode",
+  "fs\\.rs:317:40: replace \\| with \\^ in file_share_mode",
+  "fs\\.rs:324:26: replace \\| with \\^ in overlapped_open_flags",
 ]

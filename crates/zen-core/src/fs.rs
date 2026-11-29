@@ -489,7 +489,7 @@ mod tests {
         // what kills a mutant deleting the minus in the constant.
         assert!(!handle_is_invalid(std::ptr::dangling_mut()));
         assert!(!handle_is_invalid(
-            std::ptr::dangling_mut::<u16>() as *mut u16 as *mut std::ffi::c_void
+            std::ptr::dangling_mut::<u16>() as *mut std::ffi::c_void
         ));
         let mut x = 0u8;
         assert!(!handle_is_invalid(
