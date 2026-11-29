@@ -496,8 +496,41 @@ pub fn remove_isolated_worktree(cwd: &Path, path: &Path, task: &str) -> Result<(
     remove_worktree(cwd, path)
 }
 
+/// Parse `git status --porcelain -z` output: entries are NUL-separated
+/// and never quoted, so a filename containing ` -> ` is unambiguous.
+/// A rename (or copy) entry carries its source path as the following
+/// field (`R  <new>\0<old>\0`); the source field is consumed, not
+/// reported. Returns `(status, new path)` pairs, as `changed_files` did.
+fn parse_changed_files_z(out: &str) -> Vec<(String, String)> {
+    let mut fields = out.split('\0');
+    let mut files = Vec::new();
+    while let Some(entry) = fields.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let Some(status) = entry.get(..2) else {
+            continue;
+        };
+        let Some(path) = entry.get(3..) else {
+            continue;
+        };
+        let status = status.to_string();
+        // Rename/copy: the next NUL-separated field is the source
+        // path, which is not a change of its own.
+        if status.contains('R') || status.contains('C') {
+            let _ = fields.next();
+        }
+        files.push((status, path.to_string()));
+    }
+    files
+}
+
 pub fn changed_files(cwd: &Path) -> Vec<(String, String)> {
-    let p = spawn_probe("git", cwd, &["status", "--porcelain"]);
+    // -z (NUL-terminated, unquoted) instead of line-based porcelain:
+    // splitting lines on " -> " mis-parsed a filename that itself
+    // contains " -> " (#434), truncating the new name to its last
+    // segment and leaving a stray quote on it.
+    let p = spawn_probe("git", cwd, &["status", "--porcelain", "-z"]);
     // A timed-out probe reports no changes rather than erroring: callers
     // treat this as "nothing changed", so a slow repository can silently
     // skip scope and commit-message checks that depend on this list.
@@ -505,18 +538,7 @@ pub fn changed_files(cwd: &Path) -> Vec<(String, String)> {
         Some(o) => o,
         None => return vec![],
     };
-    out.lines()
-        .filter_map(|l| {
-            if l.len() < 4 {
-                return None;
-            }
-            let status = l[..2].to_string();
-            let path = l[3..].trim().to_string();
-
-            let path = path.split(" -> ").last().unwrap_or(&path).to_string();
-            Some((status, path))
-        })
-        .collect()
+    parse_changed_files_z(&out)
 }
 
 /// Stages everything in the working tree (`git add -A`), not a file list:
@@ -731,8 +753,93 @@ mod tests {
     }
 
     #[test]
+    fn parse_changed_files_z_plain_and_untracked() {
+        let out = "M  a.txt\0?? new.txt\0";
+        assert_eq!(
+            parse_changed_files_z(out),
+            vec![
+                ("M ".to_string(), "a.txt".to_string()),
+                ("??".to_string(), "new.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_changed_files_z_rename_with_separator_in_names() {
+        // #434: -z fields are NUL-separated, so " -> " inside a name
+        // cannot split it; the rename source field is consumed.
+        let out = "R  c.txt\0a -> b.txt\0R  x -> y.txt\0plain.txt\0";
+        assert_eq!(
+            parse_changed_files_z(out),
+            vec![
+                ("R ".to_string(), "c.txt".to_string()),
+                ("R ".to_string(), "x -> y.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_changed_files_z_skips_short_and_empty_fields() {
+        let out = "\0M  a.txt\0R  \0";
+        assert_eq!(
+            parse_changed_files_z(out),
+            vec![("M ".to_string(), "a.txt".to_string())]
+        );
+    }
+
+    #[test]
     fn changed_files_no_panic_outside_repo() {
         let _ = changed_files(&std::env::temp_dir());
+    }
+
+    #[test]
+    fn changed_files_keeps_arrow_in_renamed_names() {
+        // #434: a rename whose old or new name itself contains " -> "
+        // must report the full new name. The old split(" -> ").last()
+        // truncated a new name containing the separator to its last
+        // segment (and kept the quotes on it).
+        let Some(dir) = init_repo() else { return };
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        std::fs::write(dir.join("a -> b.txt"), "x\n").unwrap();
+        assert!(git(&["add", "a -> b.txt"]));
+        assert!(git(&[
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-q",
+            "-m",
+            "add arrow",
+        ]));
+        assert!(git(&["mv", "a -> b.txt", "c.txt"]));
+        assert!(git(&["mv", "a.txt", "x -> y.txt"]));
+        let files = changed_files(&dir);
+        assert!(
+            files.iter().any(|(s, p)| s == "R " && p == "c.txt"),
+            "old name with separator: {files:?}"
+        );
+        assert!(
+            files.iter().any(|(s, p)| s == "R " && p == "x -> y.txt"),
+            "new name with separator: {files:?}"
+        );
+        // The rename source must not leak in as its own entry.
+        assert!(
+            !files
+                .iter()
+                .any(|(_, p)| p == "a -> b.txt" || p == "plain.txt"),
+            "rename source leaked: {files:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
