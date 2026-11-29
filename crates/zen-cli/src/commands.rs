@@ -1607,6 +1607,26 @@ mod tests {
         assert_eq!(read_ref("kept.txt", &tmp).as_deref(), Some("yes"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn read_ref_rejects_ignored_symlink_name() {
+        // Issue #444 (Z Tester review of PR #554): the gitignore check
+        // ran only on the resolved descriptor path, so a symlink whose
+        // own name is ignored but whose target is not leaked the target
+        // content. `.gitignore` ignores `private-link`; the link points
+        // at an unignored `public.txt`.
+        let tmp = read_ref_tmp("ignorelink");
+        fs::write(tmp.join(".gitignore"), "private-link\n").unwrap();
+        fs::write(tmp.join("public.txt"), "public-content").unwrap();
+        std::os::unix::fs::symlink(tmp.join("public.txt"), tmp.join("private-link")).unwrap();
+        assert_eq!(read_ref("private-link", &tmp), None);
+        assert_eq!(
+            read_ref("public.txt", &tmp).as_deref(),
+            Some("public-content")
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn read_ref_caps_large_file() {
         // Issue #444: the inlined size is capped like mentions.

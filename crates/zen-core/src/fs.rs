@@ -32,8 +32,10 @@ use std::path::{Path, PathBuf};
 /// `GetFinalPathNameByHandle` on Windows) and compared against the
 /// canonical `root`; the path spelling used for the open is never
 /// trusted. Containment, regular-file type and gitignore are all checked
-/// on the resolved descriptor path, after the open. Any failure to open,
-/// resolve, or verify fails closed.
+/// on the resolved descriptor path, after the open. Gitignore is also
+/// checked on the requested spelling (see `requested_path_under_root`),
+/// so a symlink whose own name is ignored cannot leak an unignored
+/// target. Any failure to open, resolve, or verify fails closed.
 ///
 /// Callers must not check containment, file type or gitignore on the
 /// path before calling this function: such a pre-open check is exactly
@@ -54,7 +56,37 @@ pub fn open_file_inside_project(path: &Path, root: &Path) -> Option<File> {
     if crate::gitignore::is_ignored(&rules, &resolved, false) {
         return None;
     }
+    // The resolved path alone is not enough: a symlink whose own name
+    // is ignored but whose target is not (`.gitignore` lists
+    // `private-link`, which points at an unignored `public.txt`) would
+    // leak the target. Check the requested spelling too, after the open
+    // and on the same descriptor: the parent is canonicalized and the
+    // final component stays lexical, so the name the caller asked for
+    // is what the gitignore rules see.
+    let requested = requested_path_under_root(path, &root)?;
+    if crate::gitignore::is_ignored(&rules, &requested, false) {
+        return None;
+    }
     Some(file)
+}
+
+/// Express the path spelling used for the open under the canonical
+/// root, for the gitignore check on the requested name. A relative
+/// spelling is read against the root; the parent is canonicalized
+/// (resolving `.`, `..` and intermediate symlinks) and the final
+/// component stays lexical, so a symlink is checked under the name the
+/// caller asked for rather than the name it points at. Any spelling
+/// that cannot be expressed fails closed.
+fn requested_path_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let name = PathBuf::from(abs.file_name()?);
+    let parent = abs.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let parent = std::fs::canonicalize(parent).ok()?;
+    Some(normalize_verbatim_prefix(parent).join(name))
 }
 
 /// Open `path` for reading without ever blocking on a FIFO.
