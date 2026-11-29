@@ -519,7 +519,10 @@ fn inline_files(text: &str, base: &Path) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_ws = true;
     let mut i = 0;
-    while i < text.len() {
+    // `i` never passes `text.len()`: it advances by whole chars or jumps
+    // to `end`, which is at most `text.len()`, so `!=` is the same test
+    // as `<` here and keeps the loop bounded.
+    while i != text.len() {
         // The loop condition guarantees `text[i..]` is non-empty.
         let Some(c) = text[i..].chars().next() else {
             break;
@@ -1276,6 +1279,73 @@ mod tests {
         );
         // A backslash inside single quotes is literal, not an escape.
         assert_eq!(split_args("'a\\'"), Ok(vec!["a\\".to_string()]));
+    }
+
+    /// Issue #404: the `SplitArgsError` message must actually name the
+    /// problem; a `Display` that writes nothing would hide it.
+    #[test]
+    fn issue_404_split_args_error_messages() {
+        assert_eq!(
+            format!("{}", SplitArgsError::UnterminatedQuote('"')),
+            "unterminated \" quote in arguments"
+        );
+        assert_eq!(
+            format!("{}", SplitArgsError::UnterminatedQuote('\'')),
+            "unterminated ' quote in arguments"
+        );
+        assert_eq!(
+            format!("{}", SplitArgsError::TrailingBackslash),
+            "trailing backslash in arguments"
+        );
+    }
+
+    /// Mutants round 7 (2026-11-29): `parse_bool` had no test at all, so
+    /// replacing it with `Some(false)` and deleting the true arm both went
+    /// unnoticed. Cover every spelling, both cases and the unknown case.
+    #[test]
+    fn mutants_parse_bool_spellings() {
+        for v in ["true", "yes", "1", "on", "TRUE", " Yes ", "ON"] {
+            assert_eq!(parse_bool(v), Some(true), "{v}");
+        }
+        for v in ["false", "no", "0", "off", "FALSE", " No "] {
+            assert_eq!(parse_bool(v), Some(false), "{v}");
+        }
+        for v in ["", "maybe", "2", "yep", "tru"] {
+            assert_eq!(parse_bool(v), None, "{v}");
+        }
+    }
+
+    /// Mutants round 7: `inline_files` computed the end of an `@ref` token
+    /// as `i + 1 + e`; either `+` replaced by `*` moves the end one char
+    /// early, so the token loses its last char and the file is no longer
+    /// found. Inlining a real file pins the exact end.
+    #[test]
+    fn mutants_inline_files_token_end() {
+        let t = TempDir::new();
+        write(&t.path().join("hello.txt"), "HELLO\n");
+        assert_eq!(
+            inline_files("say @hello.txt end", t.path()),
+            "say HELLO end"
+        );
+    }
+
+    /// Mutants round 7: an empty ``!`...` `` shell block is kept verbatim
+    /// via `&rest[pos..pos + 2 + close + 1]`; every `+` there changes the
+    /// slice. A long prefix pins the first `+` (it differs from `*` only
+    /// when `pos != 2`), and a blank (whitespace) command pins the second
+    /// `+`, since `close` is 0 for a truly empty one.
+    #[test]
+    fn mutants_run_shell_blocks_empty_command_kept() {
+        let t = TempDir::new();
+        let c = ctx(t.path());
+        assert_eq!(run_shell_blocks("prefix !`` tail", &c), "prefix !`` tail");
+    }
+
+    #[test]
+    fn mutants_run_shell_blocks_blank_command_kept() {
+        let t = TempDir::new();
+        let c = ctx(t.path());
+        assert_eq!(run_shell_blocks("a !` ` b", &c), "a !` ` b");
     }
 
     #[test]
