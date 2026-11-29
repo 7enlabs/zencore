@@ -499,6 +499,13 @@ mod tests {
         assert!(exp.warnings.is_empty());
     }
 
+    // The file-backed part of the `"` escaping check cannot run on
+    // Windows: `"` is forbidden in Windows file names, so creating
+    // `we"ird.rs` fails with Os error 123 (InvalidFilename). The
+    // escaping itself is covered on every platform by
+    // `escape_file_attr_escapes_quote_in_path` below, which needs no
+    // file on disk.
+    #[cfg(not(windows))]
     #[test]
     fn expand_escapes_path_attribute_breakout() {
         // Issue #441: a `"` in the path must not break out of the
@@ -517,6 +524,14 @@ mod tests {
             "raw quote broke out of the attribute: {}",
             exp.prompt
         );
+    }
+
+    #[test]
+    fn escape_file_attr_escapes_quote_in_path() {
+        // Issue #441: the same `"` escaping the file-backed test above
+        // checks, without touching the filesystem, so it also runs on
+        // Windows where a file named `we"ird.rs` cannot exist.
+        assert_eq!(escape_file_attr("we\"ird.rs"), "we&quot;ird.rs");
     }
 
     #[test]
