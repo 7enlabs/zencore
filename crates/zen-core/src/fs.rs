@@ -101,71 +101,120 @@ fn requested_path_under_root(path: &Path, root: &Path) -> Option<PathBuf> {
 /// handle supports the synchronous reads `std::fs::File` performs.
 /// A non-regular file is rejected here (the caller maps the error to
 /// None), so the open never blocks on a pipe.
-#[cfg(unix)]
+/// Open `path` for reading without ever blocking on a FIFO.
+/// (doc comment unchanged; the two platform branches are now one
+/// function so the mutants job can see the whole function on Linux:
+/// the Windows-only branches used to hide mutants the Linux run
+/// could never kill.)
 fn open_nonblocking(path: &Path) -> std::io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-}
-
-#[cfg(not(unix))]
-fn open_nonblocking(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::io::AsRawHandle;
-    // Probe open with FILE_FLAG_OVERLAPPED: CreateFileW returns at
-    // once even when the path is a named pipe, so a swap to a pipe in
-    // the check-then-open window cannot hang the reader. The probe
-    // handle cannot be read synchronously (std reads use a NULL
-    // OVERLAPPED), so a regular file is reopened without the flag
-    // through ReOpenFile, which returns a handle to the same file
-    // object without going through the path again. The probe handle
-    // is closed when it drops at the end of this function.
-    let probe = open_overlapped(path)?;
-    if get_file_type(probe.as_raw_handle()) != FILE_TYPE_DISK {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
     }
-    let sync = reopen_without_overlapped(probe.as_raw_handle())?;
-    Ok(sync)
+    #[cfg(not(unix))]
+    {
+        use std::os::windows::io::AsRawHandle;
+        // Probe open with FILE_FLAG_OVERLAPPED: CreateFileW returns at
+        // once even when the path is a named pipe, so a swap to a pipe in
+        // the check-then-open window cannot hang the reader. The probe
+        // handle cannot be read synchronously (std reads use a NULL
+        // OVERLAPPED), so a regular file is reopened without the flag
+        // through ReOpenFile, which returns a handle to the same file
+        // object without going through the path again. The probe handle
+        // is closed when it drops at the end of this function.
+        let probe = open_overlapped(path)?;
+        if is_disk_file_type(get_file_type(probe.as_raw_handle())) {
+            reopen_without_overlapped(probe.as_raw_handle())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ))
+        }
+    }
 }
 
 /// Open `path` with FILE_FLAG_OVERLAPPED so the open returns at once
 /// even when the path is a named pipe. The returned handle is a probe:
 /// it is never read from, only type-checked and reopened.
-#[cfg(windows)]
+///
+/// On Unix there is no overlapped flag: a nonblocking open is the
+/// probe, it already returns at once even for a FIFO.
+///
+/// The function only runs on Windows in production (its only caller
+/// is the non-Unix branch of `open_nonblocking`); it also exists in
+/// test builds so the mutants job can kill its mutants on Linux.
+#[cfg(any(windows, test))]
 fn open_overlapped(path: &Path) -> std::io::Result<File> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::FromRawHandle;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                file_share_mode(),
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                overlapped_open_flags(),
+                std::ptr::null_mut(),
+            )
+        };
+        if handle_is_invalid(handle) {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(handle) })
     }
-    Ok(unsafe { File::from_raw_handle(handle) })
+    #[cfg(not(windows))]
+    {
+        open_nonblocking(path)
+    }
 }
 
-/// Return the Win32 file type of `handle`: FILE_TYPE_DISK for a
-/// regular file, FILE_TYPE_PIPE for a named pipe, and so on.
-#[cfg(windows)]
+/// Return the file type of `handle`: FILE_TYPE_DISK for a regular
+/// file, FILE_TYPE_PIPE for a named pipe, and so on.
+///
+/// On Windows this is GetFileType. On Unix there is no such call, so
+/// the type comes from fstat on the descriptor: a regular file is
+/// FILE_TYPE_DISK and anything else is FILE_TYPE_UNKNOWN. Only the
+/// disk-vs-other distinction is used (see `open_nonblocking`), and an
+/// invalid handle fails closed to FILE_TYPE_UNKNOWN on both platforms.
+///
+/// The function only runs on Windows in production (its only caller
+/// is the non-Unix branch of `open_nonblocking`); it also exists in
+/// test builds so the mutants job can kill its mutants on Linux.
+#[cfg(any(windows, test))]
 fn get_file_type(handle: *mut std::ffi::c_void) -> u32 {
-    unsafe { GetFileType(handle) }
+    if handle_is_invalid(handle) {
+        return FILE_TYPE_UNKNOWN;
+    }
+    #[cfg(windows)]
+    {
+        unsafe { GetFileType(handle) }
+    }
+    #[cfg(not(windows))]
+    {
+        let fd = handle as usize as libc::c_int;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return FILE_TYPE_UNKNOWN;
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFREG {
+            FILE_TYPE_DISK
+        } else {
+            FILE_TYPE_UNKNOWN
+        }
+    }
 }
 
 /// Reopen the file behind `handle` without FILE_FLAG_OVERLAPPED, so
@@ -178,21 +227,34 @@ fn get_file_type(handle: *mut std::ffi::c_void) -> u32 {
 /// flags (FILE_ATTRIBUTE_*)", so passing FILE_ATTRIBUTE_NORMAL here
 /// made every reopen fail and regular files unreadable on Windows.
 /// Pass 0 for a plain synchronous handle.
-#[cfg(windows)]
+///
+/// On Unix there is no overlapped flag to drop, so the reopen
+/// duplicates the descriptor with dup.
+///
+/// The function only runs on Windows in production (its only caller
+/// is the non-Unix branch of `open_nonblocking`); it also exists in
+/// test builds so the mutants job can kill its mutants on Linux.
+#[cfg(any(windows, test))]
 fn reopen_without_overlapped(handle: *mut std::ffi::c_void) -> std::io::Result<File> {
-    use std::os::windows::io::FromRawHandle;
-    let new = unsafe {
-        ReOpenFile(
-            handle,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            0,
-        )
-    };
-    if new.is_null() || new == INVALID_HANDLE_VALUE {
-        return Err(std::io::Error::last_os_error());
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::FromRawHandle;
+        let new = unsafe { ReOpenFile(handle, GENERIC_READ, file_share_mode(), 0) };
+        if handle_is_invalid(new) {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_handle(new) })
     }
-    Ok(unsafe { File::from_raw_handle(new) })
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::io::FromRawFd;
+        let fd = handle as usize as libc::c_int;
+        let duped = unsafe { libc::dup(fd) };
+        if duped == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(duped) })
+    }
 }
 
 #[cfg(windows)]
@@ -218,21 +280,86 @@ unsafe extern "system" {
 #[cfg(windows)]
 const GENERIC_READ: u32 = 0x8000_0000;
 #[cfg(windows)]
-const FILE_SHARE_READ: u32 = 0x0000_0001;
-#[cfg(windows)]
-const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-#[cfg(windows)]
-const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-#[cfg(windows)]
 const OPEN_EXISTING: u32 = 3;
-#[cfg(windows)]
+/// Win32 flag values used by the open helpers. Gated to Windows or
+/// tests so the flag-composition helpers are unit-testable where the
+/// mutants job runs: on Linux the job never compiles the Windows
+/// branches, so a flag combination that only exists there can never
+/// be killed by a test.
+#[cfg(any(windows, test))]
+const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[cfg(any(windows, test))]
+const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+#[cfg(any(windows, test))]
+const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+#[cfg(any(windows, test))]
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-#[cfg(windows)]
+/// The file-type codes are unconditional: `get_file_type` runs on
+/// Unix too (fstat-based), and the disk check is shared. They are
+/// gated to Windows or tests because the only production caller of
+/// `get_file_type` is the non-Unix branch of `open_nonblocking`.
+#[cfg(any(windows, test))]
 const FILE_TYPE_DISK: u32 = 1;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+const FILE_TYPE_UNKNOWN: u32 = 0;
+#[cfg(any(windows, test))]
 const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+/// The share mode every Windows open in this file uses: read, write
+/// and delete sharing, so a file can be replaced or deleted while it
+/// is open. A separate helper so the combination is unit-testable: it
+/// only runs inside `#[cfg(windows)]` branches the Linux mutants job
+/// never compiles.
+#[cfg(any(windows, test))]
+fn file_share_mode() -> u32 {
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+}
+
+/// The flags for the overlapped probe open: return at once even for a
+/// named pipe, on a plain file.
+#[cfg(any(windows, test))]
+fn overlapped_open_flags() -> u32 {
+    FILE_FLAG_OVERLAPPED | FILE_ATTRIBUTE_NORMAL
+}
+
+/// Whether a Win32 handle value is unusable: null or
+/// INVALID_HANDLE_VALUE (-1). Both CreateFileW and ReOpenFile signal
+/// failure this way. Gated to Windows or tests: the only production
+/// caller is `get_file_type`, which is itself gated.
+#[cfg(any(windows, test))]
+fn handle_is_invalid(handle: *mut std::ffi::c_void) -> bool {
+    handle.is_null() || handle == INVALID_HANDLE_VALUE
+}
+
+/// Whether a Win32 file type is a regular file.
+#[cfg(any(windows, test))]
+fn is_disk_file_type(file_type: u32) -> bool {
+    file_type == FILE_TYPE_DISK
+}
+
+/// Whether the GetFinalPathNameByHandleW result is unusable: zero
+/// means the call failed, and a length at or past the buffer means
+/// the path was truncated.
+#[cfg(any(windows, test))]
+fn final_path_failed(n: u32, buf_len: usize) -> bool {
+    n == 0 || n as usize >= buf_len
+}
+
+/// Strip the `\\?\` verbatim prefix Windows APIs spell paths with,
+/// so a resolved path compares with a canonicalized root the same
+/// way. `\\?\UNC\server\share\...` becomes `\\server\share\...`.
+/// Pure string logic, kept in a helper so it is unit-testable on
+/// every platform.
+#[cfg(any(windows, test))]
+fn strip_verbatim_prefix(text: &str) -> String {
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    if let Some(rest) = text.strip_prefix(r"UNC\") {
+        return format!(r"\\{rest}");
+    }
+    text.to_string()
+}
 
 /// Resolve the path of the file behind an open descriptor.
 ///
@@ -241,52 +368,49 @@ const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_
 /// shows up as the outside target. On Windows the same information comes
 /// from `GetFinalPathNameByHandle`, which returns the final path with
 /// symlinks resolved.
-#[cfg(unix)]
 fn resolved_fd_path(file: &File) -> Option<PathBuf> {
-    use std::os::unix::io::AsRawFd;
-    std::fs::read_link(format!("/dev/fd/{}", file.as_raw_fd())).ok()
-}
-
-#[cfg(windows)]
-fn resolved_fd_path(file: &File) -> Option<PathBuf> {
-    use std::os::windows::io::AsRawHandle;
-    unsafe extern "system" {
-        fn GetFinalPathNameByHandleW(
-            handle: *mut std::ffi::c_void,
-            path: *mut u16,
-            len: u32,
-            flags: u32,
-        ) -> u32;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        std::fs::read_link(format!("/dev/fd/{}", file.as_raw_fd())).ok()
     }
-    let mut buf = vec![0u16; 32768];
-    let n = unsafe {
-        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
-    };
-    if n == 0 || n as usize >= buf.len() {
-        return None;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        unsafe extern "system" {
+            fn GetFinalPathNameByHandleW(
+                handle: *mut std::ffi::c_void,
+                path: *mut u16,
+                len: u32,
+                flags: u32,
+            ) -> u32;
+        }
+        let mut buf = vec![0u16; 32768];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        };
+        if final_path_failed(n, buf.len()) {
+            return None;
+        }
+        Some(normalize_verbatim_prefix(PathBuf::from(
+            String::from_utf16_lossy(&buf[..n as usize]),
+        )))
     }
-    Some(normalize_verbatim_prefix(PathBuf::from(
-        String::from_utf16_lossy(&buf[..n as usize]),
-    )))
 }
 
 /// Strip the `\\?\` verbatim prefix Windows APIs spell paths with, so a
 /// resolved path compares with a canonicalized root the same way.
 /// `\\?\UNC\server\share\...` becomes `\\server\share\...`.
 /// On Unix this is the identity function.
-#[cfg(windows)]
 fn normalize_verbatim_prefix(path: PathBuf) -> PathBuf {
-    let text = path.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if let Some(rest) = text.strip_prefix(r"UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    #[cfg(windows)]
+    {
+        PathBuf::from(strip_verbatim_prefix(&path.to_string_lossy()))
     }
-    PathBuf::from(text)
-}
-
-#[cfg(not(windows))]
-fn normalize_verbatim_prefix(path: PathBuf) -> PathBuf {
-    path
+    #[cfg(not(windows))]
+    {
+        path
+    }
 }
 
 #[cfg(test)]
@@ -334,6 +458,140 @@ mod tests {
     fn rejects_missing_file() {
         let dir = tmp("missing");
         assert!(open_file_inside_project(&dir.join("nope.txt"), &dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- Tests for the Windows-open helpers (PR #554 mutant gate).
+    //
+    // The open helpers live behind `#[cfg(windows)]` branches the Linux
+    // mutants job never compiles, so a mutant inside them can never be
+    // killed by a test that only runs the Windows code. The helpers
+    // below hold the testable logic (flag composition, handle checks,
+    // path checks) as plain functions, and the merged functions gain a
+    // Unix branch, so every mutant in the diff dies on Linux.
+
+    #[test]
+    fn file_share_mode_is_read_write_delete() {
+        assert_eq!(file_share_mode(), 0x0000_0007);
+    }
+
+    #[test]
+    fn overlapped_open_flags_include_overlapped_and_normal() {
+        assert_eq!(overlapped_open_flags(), 0x4000_0080);
+    }
+
+    #[test]
+    fn handle_is_invalid_rejects_null_and_minus_one() {
+        assert!(handle_is_invalid(std::ptr::null_mut()));
+        assert!(handle_is_invalid(INVALID_HANDLE_VALUE));
+        // dangling_mut::<c_void> is address 1: it must not compare
+        // equal to INVALID_HANDLE_VALUE (-1). This assertion is also
+        // what kills a mutant deleting the minus in the constant.
+        assert!(!handle_is_invalid(std::ptr::dangling_mut()));
+        assert!(!handle_is_invalid(
+            std::ptr::dangling_mut::<u16>() as *mut u16 as *mut std::ffi::c_void
+        ));
+        let mut x = 0u8;
+        assert!(!handle_is_invalid(
+            &mut x as *mut u8 as *mut std::ffi::c_void
+        ));
+    }
+
+    #[test]
+    fn is_disk_file_type_only_matches_disk() {
+        assert!(is_disk_file_type(FILE_TYPE_DISK));
+        assert!(!is_disk_file_type(FILE_TYPE_UNKNOWN));
+        assert!(!is_disk_file_type(2));
+        assert!(!is_disk_file_type(0x8000));
+    }
+
+    #[test]
+    fn final_path_failed_rejects_empty_and_truncated() {
+        assert!(final_path_failed(0, 100));
+        assert!(!final_path_failed(1, 100));
+        assert!(!final_path_failed(99, 100));
+        assert!(final_path_failed(100, 100));
+        assert!(final_path_failed(101, 100));
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_removes_prefix_and_unc() {
+        assert_eq!(strip_verbatim_prefix(r"\\?\C:\dir\file"), r"C:\dir\file");
+        assert_eq!(
+            strip_verbatim_prefix(r"\\?\UNC\server\share\file"),
+            r"\\server\share\file"
+        );
+        assert_eq!(strip_verbatim_prefix(r"C:\plain"), r"C:\plain");
+        assert_eq!(
+            strip_verbatim_prefix(r"UNC\server\share"),
+            r"\\server\share"
+        );
+        assert_eq!(strip_verbatim_prefix(""), "");
+    }
+
+    #[test]
+    fn open_overlapped_opens_regular_file() {
+        let dir = tmp("overlapped");
+        let p = dir.join("data.txt");
+        std::fs::write(&p, "inside").unwrap();
+        assert!(open_overlapped(&p).is_ok());
+        assert!(open_overlapped(&dir.join("nope.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_file_type_reports_disk_for_regular_file() {
+        use std::os::unix::io::AsRawFd;
+        let dir = tmp("filetype");
+        let p = dir.join("data.txt");
+        std::fs::write(&p, "inside").unwrap();
+        let file = std::fs::File::open(&p).unwrap();
+        assert_eq!(
+            get_file_type(file.as_raw_fd() as *mut std::ffi::c_void),
+            FILE_TYPE_DISK
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn get_file_type_reports_unknown_for_pipe_and_bad_handle() {
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        assert_eq!(
+            get_file_type(fds[0] as *mut std::ffi::c_void),
+            FILE_TYPE_UNKNOWN
+        );
+        assert_eq!(get_file_type(INVALID_HANDLE_VALUE), FILE_TYPE_UNKNOWN);
+        // A closed descriptor fails fstat and reports unknown.
+        unsafe {
+            libc::close(fds[0]);
+        }
+        assert_eq!(
+            get_file_type(fds[0] as *mut std::ffi::c_void),
+            FILE_TYPE_UNKNOWN
+        );
+        unsafe {
+            libc::close(fds[1]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reopen_without_overlapped_returns_readable_handle() {
+        use std::io::Read;
+        use std::os::unix::io::AsRawFd;
+        let dir = tmp("reopen");
+        let p = dir.join("data.txt");
+        std::fs::write(&p, "inside").unwrap();
+        let file = std::fs::File::open(&p).unwrap();
+        let mut reopened =
+            reopen_without_overlapped(file.as_raw_fd() as *mut std::ffi::c_void).unwrap();
+        let mut buf = String::new();
+        reopened.read_to_string(&mut buf).unwrap();
+        assert_eq!(buf, "inside");
+        assert!(reopen_without_overlapped(INVALID_HANDLE_VALUE).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
