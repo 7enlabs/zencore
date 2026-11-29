@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -10,6 +12,60 @@ use tokio::process::Command;
 use zen_core::{HookEvent, HookOutcome, HookRunner, PermissionDecision, PermissionMode};
 
 pub const HOOK_OUTPUT_LIMIT: usize = 10_000;
+
+/// Default hook timeout in seconds (docs/hooks.md) when `timeout` is
+/// absent or unparseable (issue #421).
+pub const HOOK_TIMEOUT_DEFAULT_SECS: u64 = 60;
+
+/// Maximum hook timeout in seconds (issue #421, docs/hooks.md): a
+/// larger value is clamped to this with a warning, so a misconfigured
+/// hook cannot hang a turn for a day.
+pub const HOOK_TIMEOUT_MAX_SECS: u64 = 300;
+
+/// Resolve a hook `timeout` value to seconds (issue #421). Accepts an
+/// integer, a float (`30.5` → 30s, truncated), or a string holding
+/// either (`"30"`, `"30.5"`). Returns the seconds plus a warning to
+/// print, if any: an unparseable value (string that is not a number,
+/// zero, negative, fractional below one second, boolean, object)
+/// falls back to [`HOOK_TIMEOUT_DEFAULT_SECS`], and a value above
+/// [`HOOK_TIMEOUT_MAX_SECS`] is clamped to it. A missing value is the
+/// normal default and warns nothing.
+fn resolve_hook_timeout(value: Option<&Value>) -> (u64, Option<String>) {
+    let Some(v) = value else {
+        return (HOOK_TIMEOUT_DEFAULT_SECS, None);
+    };
+    let parsed: Option<u64> = match v {
+        Value::Number(n) => n.as_u64().filter(|t| *t > 0).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f as u64)
+                .filter(|t| *t > 0)
+        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f as u64)
+            .filter(|t| *t > 0),
+        _ => None,
+    };
+    match parsed {
+        Some(t) if t > HOOK_TIMEOUT_MAX_SECS => (
+            HOOK_TIMEOUT_MAX_SECS,
+            Some(format!(
+                "timeout {t}s exceeds the maximum {HOOK_TIMEOUT_MAX_SECS}s; clamping"
+            )),
+        ),
+        Some(t) => (t, None),
+        None => (
+            HOOK_TIMEOUT_DEFAULT_SECS,
+            Some(format!(
+                "unparseable timeout {v}; using the default {HOOK_TIMEOUT_DEFAULT_SECS}s"
+            )),
+        ),
+    }
+}
 
 /// Bytes retained per hook output stream (#391). `cap_output` counts chars,
 /// and one char is up to 4 bytes in UTF-8, so `HOOK_OUTPUT_LIMIT * 4` bytes
@@ -114,11 +170,13 @@ impl CommandHooks {
                         .filter_map(|a| a.as_str().map(str::to_string))
                         .collect::<Vec<_>>()
                 });
-                let timeout_secs = h
-                    .get("timeout")
-                    .and_then(|t| t.as_u64())
-                    .filter(|t| *t > 0)
-                    .unwrap_or(60);
+                // Issue #421: accept integer, float, and string
+                // timeouts; warn instead of silently defaulting, and
+                // clamp to the documented maximum.
+                let (timeout_secs, timeout_warning) = resolve_hook_timeout(h.get("timeout"));
+                if let Some(w) = timeout_warning {
+                    eprintln!("zen: warning: hook '{command}': {w}");
+                }
                 let on_failure = match h.get("onFailure").and_then(|v| v.as_str()) {
                     Some(s) if s.eq_ignore_ascii_case("block") => OnFailure::Block,
                     _ => OnFailure::Ignore,
@@ -343,7 +401,9 @@ impl HookRunner for CommandHooks {
                 outcome.watch_paths = r.watch_paths;
             }
             if let Some(sm) = r.system_message {
-                system_parts.push(sm);
+                // Issue #413: cap each hook's systemMessage like feedback
+                // (docs/hooks.md: the 10,000-char per-hook cap).
+                system_parts.push(cap_output(&sm, r.output_truncated));
             }
             if let Some(fb) = r.feedback {
                 let fb = fb.trim();
@@ -366,10 +426,47 @@ impl HookRunner for CommandHooks {
             outcome.feedback = Some(feedback_parts.join("\n"));
         }
         if !system_parts.is_empty() {
-            outcome.system_message = Some(system_parts.join("\n"));
+            // Issue #413: cap the concatenated message too, so several
+            // hooks together cannot exceed the per-hook cap.
+            outcome.system_message = Some(cap_output(&system_parts.join("\n"), false));
         }
         outcome
     }
+}
+
+/// Kill a timed-out hook process and its whole process tree (issue
+/// #416). `kill_on_drop` only kills the direct child, so a hook that
+/// spawned its own children — a shell script that backgrounds a job, a
+/// hook that launches a server — would leave orphaned grandchildren
+/// holding files, ports, or locks. The hook runs in its own process
+/// group (`process_group(0)` on Unix, see `run_one`), so signalling
+/// the negative pid kills the group; on Windows `taskkill /T` kills
+/// the tree. The direct child is killed too as a fallback, then
+/// reaped. Same approach as the MCP transport (`zen-mcp`), which
+/// signals the group with `libc::kill` instead of shelling out to
+/// `kill` (minimal images ship no `/bin/kill`).
+async fn kill_hook_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            // SAFETY: kill(2) with a negative pid signals the group led
+            // by `pid`. Plain integers, no memory-safety preconditions.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 async fn run_one(
@@ -380,29 +477,38 @@ async fn run_one(
     api_key_env: Option<&str>,
     event: HookEvent,
 ) -> SingleOutcome {
-    let (mut cmd, cmd_display) = match &spec.args {
+    // Build a std command first so the Unix process-group flag can be
+    // set (issue #416), then convert to a tokio command for async I/O.
+    let (mut std_cmd, cmd_display) = match &spec.args {
         Some(args) => {
-            let mut c = Command::new(&spec.command);
+            let mut c = std::process::Command::new(&spec.command);
             c.args(args);
             let display = format!("{} {}", spec.command, args.join(" "));
             (c, display)
         }
         None => {
             let sh = zen_core::resolve_shell("bash");
-            let mut c = Command::new(&sh.program);
+            let mut c = std::process::Command::new(&sh.program);
             let argv = sh.args(&spec.command);
             c.args(&argv);
             let display = format!("{} {}", sh.program, argv.join(" "));
             (c, display)
         }
     };
-    cmd.current_dir(cwd)
+    std_cmd
+        .current_dir(cwd)
         .envs(env)
         .env("ZEN_PROJECT_DIR", cwd.display().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    // Issue #416: run the hook in its own process group so a timeout
+    // can kill the whole tree (see `kill_hook_tree`); `kill_on_drop`
+    // alone only kills the direct child, leaving grandchildren behind.
+    #[cfg(unix)]
+    std_cmd.process_group(0);
+    let mut cmd = Command::from(std_cmd);
+    cmd.kill_on_drop(true);
 
     for name in zen_core::all_api_key_env_names(api_key_env) {
         cmd.env_remove(name);
@@ -448,8 +554,7 @@ async fn run_one(
             let _ = stdin.shutdown().await;
         };
         if tokio::time::timeout(timeout, write_stdin).await.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_hook_tree(&mut child).await;
             return failure(format!(
                 "hook timed out after {}s: {} [hook-diag] {}",
                 spec.timeout_secs,
@@ -459,13 +564,21 @@ async fn run_one(
         }
     }
 
-    match tokio::time::timeout(timeout, wait_with_bounded_output(&mut child)).await {
-        Err(_) => failure(format!(
-            "hook timed out after {}s: {} [hook-diag] {}",
-            spec.timeout_secs,
-            spec.command,
-            hook_diag(spec, &cmd_display, cwd)
-        )),
+    // Awaited separately so the `&mut child` borrow ends before the
+    // timeout arm kills the tree (issue #416): the timed-out wait used
+    // to return without killing anything, leaving the child to
+    // `kill_on_drop` and its grandchildren alive.
+    let waited = tokio::time::timeout(timeout, wait_with_bounded_output(&mut child)).await;
+    match waited {
+        Err(_) => {
+            kill_hook_tree(&mut child).await;
+            failure(format!(
+                "hook timed out after {}s: {} [hook-diag] {}",
+                spec.timeout_secs,
+                spec.command,
+                hook_diag(spec, &cmd_display, cwd)
+            ))
+        }
         Ok(Err(e)) => failure(format!(
             "hook failed to run: {} [hook-diag] {}",
             e,
@@ -833,7 +946,12 @@ fn interpret_json_stdout(obj: &serde_json::Map<String, Value>, event: HookEvent)
     if let Some(decision) = obj.get("decision").and_then(|v| v.as_str()) {
         let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if decision.eq_ignore_ascii_case("block") {
-            out.blocked = true;
+            // Issue #414: a JSON decision block may only block events
+            // where exit 2 blocks too; on other events (e.g. PostToolUse,
+            // the tool already ran) it downgrades to feedback.
+            if exit2_blocks(event) {
+                out.blocked = true;
+            }
             push_feedback(&mut out, reason);
         } else if decision.eq_ignore_ascii_case("approve") && event == HookEvent::PreToolUse {
             out.permission_override = Some(PermissionDecision::Allow);
@@ -1120,16 +1238,83 @@ mod tests {
     async fn test_json_decision_block() {
         let tmp = TempDir::new();
         let cmd = r#"printf '{"decision":"block","reason":"blocked by hook"}'"#;
-        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let hooks = hooks_with("PreToolUse", None, cmd, 10);
         let r = runner(hooks, tmp.path());
         let out = tokio::time::timeout(
             Duration::from_secs(10),
-            r.run(HookEvent::PostToolUse, "Bash", json!({})),
+            r.run(HookEvent::PreToolUse, "Bash", json!({})),
         )
         .await
         .unwrap();
         assert!(out.blocked);
         assert_eq!(out.feedback.as_deref(), Some("blocked by hook"));
+    }
+
+    // Issue #414: a JSON decision block must not block events where
+    // exit 2 deliberately does not block (PostToolUse already ran);
+    // it downgrades to feedback instead.
+    #[tokio::test]
+    async fn issue_414_json_decision_block_posttooluse_is_feedback_only() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"decision":"block","reason":"lint failed"}'"#;
+        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(
+            !out.blocked,
+            "PostToolUse cannot block: the tool already ran"
+        );
+        assert_eq!(out.feedback.as_deref(), Some("lint failed"));
+    }
+
+    // Issue #414: the same decision block still blocks an event that
+    // exit 2 can block.
+    #[tokio::test]
+    async fn issue_414_json_decision_block_pretooluse_still_blocks() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"decision":"block","reason":"not allowed"}'"#;
+        let hooks = hooks_with("PreToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PreToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(out.blocked);
+        assert_eq!(out.feedback.as_deref(), Some("not allowed"));
+    }
+
+    // Issue #416: on timeout the whole hook process group must die, not
+    // just the direct child. A grandchild that would write a marker
+    // file after the timeout must never get to run.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn issue_416_timeout_kills_grandchildren_too() {
+        let tmp = TempDir::new();
+        let marker = tmp.path().join("grandchild_alive");
+        let cmd = format!("(sleep 2; echo alive > {}) & sleep 30", shell_path(&marker));
+        let hooks = hooks_with("PostToolUse", None, &cmd, 1);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(out.failed, "hook should have timed out (failed=true)");
+        // The grandchild would write the marker ~2s after start; the
+        // timeout fired at ~1s, so waiting past 2s proves it died.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the timeout and wrote the marker"
+        );
     }
 
     #[tokio::test]
@@ -1318,6 +1503,126 @@ mod tests {
         assert_eq!(specs[0].on_failure, OnFailure::Ignore);
     }
 
+    // Issue #421: `timeout` accepts integer, float, and string forms
+    // (`"30"`, `30.5`); unparseable values fall back to the 60s
+    // default with a warning; values above the documented maximum are
+    // clamped to it with a warning.
+    #[test]
+    fn issue_421_timeout_string_and_float_forms_parse() {
+        assert_eq!(resolve_hook_timeout(Some(&json!("30"))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!("30.5"))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(30.5))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(30))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(" 45 "))).0, 45);
+    }
+
+    #[test]
+    fn issue_421_timeout_missing_defaults_silently() {
+        let (secs, warning) = resolve_hook_timeout(None);
+        assert_eq!(secs, 60);
+        assert!(warning.is_none(), "a missing timeout is the normal default");
+    }
+
+    #[test]
+    fn issue_421_timeout_unparseable_falls_back_with_warning() {
+        for v in [
+            json!("abc"),
+            json!("30s"),
+            json!(0),
+            json!(-5),
+            json!(0.5),
+            json!(true),
+            json!(null),
+            json!({"x": 1}),
+        ] {
+            let (secs, warning) = resolve_hook_timeout(Some(&v));
+            assert_eq!(secs, 60, "unparseable timeout {v} must fall back to 60s");
+            assert!(warning.is_some(), "unparseable timeout {v} must warn");
+        }
+    }
+
+    #[test]
+    fn issue_421_timeout_above_max_is_clamped_with_warning() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(86400)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "clamping to the maximum must warn");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(300)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_none(), "exactly the maximum needs no warning");
+    }
+
+    // Issue #421 (PR #612 mutants): very large finite values clamp to
+    // 300s through both the integer and the float paths. Note the two
+    // number-path mutants this does NOT kill, because they are
+    // equivalent for every `Value::Number` serde_json can hold: the
+    // `> 0` -> `< 0` flip on `as_u64` (an integer either survives the
+    // f64 round-trip exactly or is above the 300s clamp either way),
+    // and the `&&` -> `||` / `> 0.0` -> `>= 0.0` flips on the float
+    // filter (serde_json rejects out-of-range numbers, so a parsed
+    // number is always finite; a non-positive float truncates to 0 and
+    // is discarded by the downstream `> 0` filter in both cases).
+    #[test]
+    fn issue_421_timeout_huge_values_clamp() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(1e30)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "1e30s must warn about clamping");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(18_446_744_073_709_551_615u64)));
+        assert_eq!(secs, 300);
+        assert!(
+            warning.is_some(),
+            "u64::MAX seconds must warn about clamping"
+        );
+    }
+
+    // Issue #421 (PR #612 mutants): the string path parses with
+    // `f64::from_str`, which accepts "inf"; and a string that parses
+    // to zero (or below one second) must fall back, not resolve to 0s.
+    // "inf" kills the `&&` -> `||` mutant on the string filter;
+    // "0"/"0.5" kill the `> 0` -> `>= 0` mutant on the string filter.
+    #[test]
+    fn issue_421_timeout_string_inf_and_zero_fall_back() {
+        for s in ["inf", "1e400", "0", "0.5", "0.9", "-0.0"] {
+            let v = json!(s);
+            let (secs, warning) = resolve_hook_timeout(Some(&v));
+            assert_eq!(secs, 60, "string timeout {s:?} must fall back to 60s");
+            assert!(
+                warning.is_some(),
+                "string timeout {s:?} must warn, got {warning:?}"
+            );
+        }
+    }
+
+    // Issue #421: string forms honour the same 300s clamp boundary as
+    // numbers (just above the maximum clamps, just below it does not).
+    #[test]
+    fn issue_421_timeout_string_clamp_boundary() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!("301")));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "301s must warn about clamping");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!("300.9")));
+        assert_eq!(secs, 300);
+        assert!(
+            warning.is_none(),
+            "300.9s truncates to 300s with no warning"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_421_timeout_string_form_reaches_the_spec() {
+        let tmp = TempDir::new();
+        let r = runner(
+            json!({"Stop": [{"hooks": [
+                {"type": "command", "command": "true", "timeout": "30"},
+                {"type": "command", "command": "false", "timeout": 86400}
+            ]}]}),
+            tmp.path(),
+        );
+        let specs = r.matching_specs(HookEvent::Stop, "");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].timeout_secs, 30);
+        assert_eq!(specs[1].timeout_secs, 300);
+    }
+
     #[tokio::test]
     async fn c3_14_settings_env_exported() {
         let tmp = TempDir::new();
@@ -1430,6 +1735,64 @@ mod tests {
         assert_eq!(out.system_message.as_deref(), Some("careful"));
         assert!(!out.blocked);
         assert!(out.feedback.is_none());
+    }
+
+    // Issue #413: a hook's `systemMessage` must be capped at
+    // HOOK_OUTPUT_LIMIT chars like feedback, per docs/hooks.md.
+    #[tokio::test]
+    async fn issue_413_system_message_is_capped() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"systemMessage":"'; printf 'x%.0s' $(seq 1 15000); printf '"}'"#;
+        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        let sm = out.system_message.expect("systemMessage should be present");
+        assert!(
+            sm.chars().count() <= HOOK_OUTPUT_LIMIT + 100,
+            "systemMessage was {} chars, must be capped at {}",
+            sm.chars().count(),
+            HOOK_OUTPUT_LIMIT
+        );
+        assert!(
+            sm.contains("truncated"),
+            "capped message must note truncation"
+        );
+    }
+
+    // Issue #413: the concatenated system message from several hooks
+    // must be capped too, not just each part.
+    #[tokio::test]
+    async fn issue_413_joined_system_messages_are_capped() {
+        let tmp = TempDir::new();
+        let cmd_x = r#"printf '{"systemMessage":"'; printf 'x%.0s' $(seq 1 6000); printf '"}'"#;
+        let cmd_y = r#"printf '{"systemMessage":"'; printf 'y%.0s' $(seq 1 6000); printf '"}'"#;
+        let hooks = json!({"PostToolUse": [{"hooks": [
+            {"type": "command", "command": cmd_x, "timeout": 10},
+            {"type": "command", "command": cmd_y, "timeout": 10}
+        ]}]});
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        let sm = out.system_message.expect("systemMessage should be present");
+        assert!(
+            sm.chars().count() <= HOOK_OUTPUT_LIMIT + 100,
+            "joined systemMessage was {} chars, must be capped at {}",
+            sm.chars().count(),
+            HOOK_OUTPUT_LIMIT
+        );
+        assert!(
+            sm.contains("truncated"),
+            "capped message must note truncation"
+        );
     }
 
     #[tokio::test]

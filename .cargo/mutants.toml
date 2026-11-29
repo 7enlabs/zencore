@@ -525,4 +525,64 @@ exclude_re = [
   # CI shard mutants (10) on head 5ce94973 failed on this mutant
   # because the stale 1194 number did not match.
   "lsp\\.rs:1200:32: replace match guard !remaining\\.is_zero\\(\\) with true in LspManager::check_respawn_backoff",
+  # PR #612 (issue #421), hooks.rs resolve_hook_timeout (line 38,
+  # col 54): replace > with < in `n.as_u64().filter(|t| *t > 0)`.
+  # EQUIVALENT (waiver proposed for PR #612, Leader tin 26715,
+  # 2026-11-29; proof in crates/zen-ext/src/hooks.rs, test
+  # issue_421_timeout_huge_values_clamp, and the surgical mutant
+  # loop verify.log H1): a u64 is never < 0, so the mutant filter
+  # keeps nothing and the integer path always falls through to the
+  # float path; for t in 1..=2^53 the f64 round-trip is exact, and
+  # for t > 2^53 both versions clamp to 300s, so no input can change
+  # the result, and no test can kill this mutant.
+  # EXPIRY: if resolve_hook_timeout is rewritten (for example the
+  # integer path no longer falls through to the float path, or the
+  # 300s clamp is removed), this mutant stops being equivalent:
+  # remove this exclusion and kill it with a test.
+  "zen-ext/src/hooks\\.rs:38:54: replace > with < in resolve_hook_timeout",
+  # PR #612 (issue #421), hooks.rs resolve_hook_timeout (line 40,
+  # col 43): replace && with || in the float filter
+  # `f.is_finite() && *f > 0.0` (number path).
+  # EQUIVALENT (waiver proposed for PR #612, Leader tin 26715,
+  # 2026-11-29; proof in crates/zen-ext/src/hooks.rs, test
+  # issue_421_timeout_huge_values_clamp, and the surgical mutant
+  # loop verify.log H2): a serde_json Number can never be infinite
+  # or NaN (Number::from_f64 rejects non-finite values; parsing
+  # "1e400" fails "number out of range", verified directly), so
+  # is_finite() is always true; the mutant only differs for
+  # f <= 0.0, and there `f as u64` saturates to 0, which the
+  # downstream `.filter(|t| *t > 0)` discards in both versions.
+  # EXPIRY: if the number path ever accepts a non-finite value (for
+  # example a different JSON parser), or the downstream `> 0`
+  # filter is removed, this mutant stops being equivalent: remove
+  # this exclusion and kill it with a test using a negative or
+  # fractional number.
+  "zen-ext/src/hooks\\.rs:40:43: replace && with \\|\\| in resolve_hook_timeout",
+  # PR #612 (issue #421), hooks.rs resolve_hook_timeout (line 40,
+  # col 49): replace > with >= in the float filter
+  # `f.is_finite() && *f > 0.0` (number path).
+  # EQUIVALENT (waiver proposed for PR #612, Leader tin 26715,
+  # 2026-11-29; proof in crates/zen-ext/src/hooks.rs, test
+  # issue_421_timeout_huge_values_clamp, and the surgical mutant
+  # loop verify.log H3): the two versions differ only at exactly
+  # 0.0, and 0.0 as u64 is 0, which the downstream
+  # `.filter(|t| *t > 0)` discards in both versions.
+  # EXPIRY: if the downstream `> 0` filter is removed, or 0.0 ever
+  # maps to a nonzero value, this mutant stops being equivalent:
+  # remove this exclusion and kill it with a test using json!(0.0).
+  "zen-ext/src/hooks\\.rs:40:49: replace > with >= in resolve_hook_timeout",
+  # PR #612 (issue #421), hooks.rs resolve_hook_timeout (line 48,
+  # col 45): replace > with >= in the float filter
+  # `f.is_finite() && *f > 0.0` (string path).
+  # EQUIVALENT (waiver proposed for PR #612, Leader tin 26715,
+  # 2026-11-29; proof in crates/zen-ext/src/hooks.rs, test
+  # issue_421_timeout_string_inf_and_zero_fall_back, and the
+  # surgical mutant loop verify.log H5): the two versions differ
+  # only at exactly 0.0 ("0", "0.0", "-0.0" all parse to 0.0), and
+  # 0.0 as u64 is 0, which the downstream `.filter(|t| *t > 0)`
+  # discards in both versions.
+  # EXPIRY: if the downstream `> 0` filter is removed, or 0.0 ever
+  # maps to a nonzero value, this mutant stops being equivalent:
+  # remove this exclusion and kill it with a test using "0".
+  "zen-ext/src/hooks\\.rs:48:45: replace > with >= in resolve_hook_timeout",
 ]

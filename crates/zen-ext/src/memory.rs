@@ -143,9 +143,10 @@ pub fn memory_files_with_managed_excludes(
     }
     if let Some(home) = &home_dir {
         let user = home.join(".zen").join("ZEN.md");
-        if user.is_file() {
-            loader.push_file(&user, false, true);
-        } else {
+        // Issue #419: decide on successfully loaded files, not mere
+        // existence — an unreadable ZEN.md must fall back to AGENTS.md
+        // instead of silently leaving the user with no memory.
+        if !loader.push_file(&user, false, true) {
             loader.push_file(&home.join(".zen").join("AGENTS.md"), false, true);
         }
         for rule in rule_files(&home.join(".zen").join("rules")) {
@@ -161,11 +162,16 @@ pub fn memory_files_with_managed_excludes(
             dir.join(".zen").join("ZEN.md"),
             dir.join("ZEN.local.md"),
         ];
-        if zen_files.iter().any(|f| f.is_file()) {
-            for f in &zen_files {
-                loader.push_file(f, false, false);
+        // Issue #419: decide on successfully loaded files, not mere
+        // existence — an unreadable ZEN.md must fall back to AGENTS.md
+        // instead of silently leaving the user with no memory.
+        let mut loaded = false;
+        for f in &zen_files {
+            if loader.push_file(f, false, false) {
+                loaded = true;
             }
-        } else {
+        }
+        if !loaded {
             loader.push_file(&dir.join("AGENTS.md"), false, false);
             loader.push_file(&dir.join(".zen").join("AGENTS.md"), false, false);
         }
@@ -215,16 +221,23 @@ struct Loader {
 }
 
 impl Loader {
-    fn push_file(&mut self, path: &Path, is_rule: bool, trusted_source: bool) {
+    /// Push one memory file into the load. Returns true when the file's
+    /// content is loaded (now, or already present from an earlier
+    /// push), false when nothing was loaded — so callers can tell a
+    /// file that failed to load from one that loaded (issue #419).
+    fn push_file(&mut self, path: &Path, is_rule: bool, trusted_source: bool) -> bool {
         let path = normalize(path);
-        if self.seen.contains(&path) || !path.is_file() {
-            return;
+        if self.seen.contains(&path) {
+            return true;
+        }
+        if !path.is_file() {
+            return false;
         }
         // Issue #397: SPEC C4.6 `zenMdExcludes` globs skip files;
         // the managed file can never be excluded.
         let is_managed = self.managed.as_ref().is_some_and(|m| *m == path);
         if !is_managed && self.excluded(&path) {
-            return;
+            return false;
         }
         // Issue #397: SPEC C4.6 skips memory files over 4 MiB, so a
         // single huge ZEN.md / AGENTS.md cannot blow up the context
@@ -235,14 +248,26 @@ impl Loader {
             .unwrap_or(false)
         {
             eprintln!("zen: skipping memory file over 4 MiB: {}", path.display());
-            return;
+            return false;
         }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                // Issue #419: an unreadable or non-UTF-8 memory file
+                // used to vanish silently — and, worse, its mere
+                // existence suppressed the AGENTS.md fallback, so the
+                // user ended up with no memory at all and no warning.
+                eprintln!(
+                    "zen: warning: cannot read memory file {}: {}",
+                    path.display(),
+                    e
+                );
+                return false;
+            }
         };
         let body = if is_rule {
             match split_rule_frontmatter(&raw) {
-                (true, _) => return,
+                (true, _) => return false,
                 (false, body) => body.to_string(),
             }
         } else {
@@ -251,6 +276,7 @@ impl Loader {
         self.seen.insert(path.clone());
         let expanded = self.expand(&body, &path, 0, trusted_source);
         self.out.push((path, expanded));
+        true
     }
 
     /// Whether an absolute-path glob in `zenMdExcludes` matches this
@@ -486,7 +512,24 @@ fn closes_fence(line: &str, ch: char, len: usize) -> bool {
     run >= len && run == t.chars().count()
 }
 
-fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
+/// Split a rule file into `(is_path_scoped, body)`.
+///
+/// A rule is path-scoped when its YAML frontmatter declares a top-level
+/// `paths` key (issue #418); scoped rules are dropped from the
+/// session-start load and resolved lazily instead (SPEC C4.5 P2). This
+/// is a small hand-rolled parser for that one question, not a YAML
+/// parser — `serde_yaml` is not a workspace dependency — but it must
+/// not misclassify the way the old line scan did:
+/// * only a key at column 0 counts (indented keys are nested);
+/// * `paths` followed by `:` and then a space or end of line counts;
+///   `paths:foo` is a plain scalar, `paths :` is a valid key, and a
+///   quoted key (`"paths":` / `'paths':`) counts;
+/// * lines inside a multi-line quoted scalar do not count;
+/// * `...` (YAML document end) closes the frontmatter like `---`;
+/// * with no closing marker, everything after the opener is
+///   frontmatter: there is no body, but a top-level `paths:` still
+///   scopes the rule instead of silently loading it at session start.
+pub fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
     let Some(rest) = raw
         .strip_prefix("---\n")
         .or_else(|| raw.strip_prefix("---\r\n"))
@@ -495,17 +538,94 @@ fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
     };
     let mut offset = 0;
     let mut has_paths = false;
+    // Inside a multi-line `'...'` or `"..."` scalar: lines here are
+    // string content, never keys.
+    let mut quote: Option<char> = None;
     for line in rest.split_inclusive('\n') {
         offset += line.len();
         let t = line.trim();
-        if t == "---" {
+        if quote.is_none() && (t == "---" || t == "...") {
             return (has_paths, &rest[offset..]);
         }
-        if t.starts_with("paths:") {
+        if quote.is_none() && is_top_level_paths_key(line) {
             has_paths = true;
         }
+        track_quotes(line, &mut quote);
     }
-    (false, raw)
+    // No closing marker: the rest is frontmatter, so there is no body.
+    (has_paths, "")
+}
+
+/// Whether `line` declares a top-level `paths` key: the key starts at
+/// column 0 (possibly quoted) and is followed by optional spaces, a
+/// colon, and then a space or end of line.
+fn is_top_level_paths_key(line: &str) -> bool {
+    if line.starts_with([' ', '\t']) {
+        return false;
+    }
+    let after_key = line
+        .strip_prefix("paths")
+        .or_else(|| line.strip_prefix("\"paths\""))
+        .or_else(|| line.strip_prefix("'paths'"));
+    let Some(rest) = after_key else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.is_empty() || after_colon.starts_with([' ', '\t', '\r', '\n'])
+}
+
+/// Update the multi-line quoted-scalar state for one frontmatter line.
+/// A quote only opens a scalar where a YAML scalar can start (after
+/// whitespace or `:`, `-`, `[`, `{`, `,`), so an apostrophe inside a
+/// plain word such as `don't` does not open one. Inside single quotes
+/// `''` is an escaped quote; inside double quotes `\` escapes the
+/// next character. A `#` preceded by whitespace (or at line start)
+/// starts a comment outside quotes.
+fn track_quotes(line: &str, quote: &mut Option<char>) {
+    let mut chars = line.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match *quote {
+            Some('\'') => {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        *quote = None;
+                    }
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == '"' {
+                    *quote = None;
+                }
+            }
+            _ => {
+                if c == '#' && prev.is_none_or(|p: char| p == ' ' || p == '\t') {
+                    return;
+                }
+                if (c == '\'' || c == '"')
+                    && prev.is_none_or(|p: char| {
+                        p == ' '
+                            || p == '\t'
+                            || p == ':'
+                            || p == '-'
+                            || p == '['
+                            || p == '{'
+                            || p == ','
+                    })
+                {
+                    *quote = Some(c);
+                }
+            }
+        }
+        prev = Some(c);
+    }
 }
 
 /// Maximum directory depth `rule_files` descends. A symlink cycle
@@ -575,7 +695,12 @@ fn normalize(p: &Path) -> PathBuf {
     for comp in p.components() {
         match comp {
             std::path::Component::ParentDir => {
-                if !out.pop() {
+                // Issue #417: `..` past the filesystem root is a no-op
+                // (`/../etc` is `/etc`); `PathBuf::pop` on `/` returns
+                // false, so the old code pushed a literal `..` and the
+                // same file reached via two spellings deduped apart.
+                // A relative path keeps its leading `..`s.
+                if !out.pop() && !p.is_absolute() {
                     out.push("..");
                 }
             }
@@ -607,21 +732,55 @@ fn ancestors_root_first(dir: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     chain
 }
 
+/// Append one `- note` line to the project's `ZEN.md` (issue #420).
+/// The old code read the whole file, appended in memory, and wrote it
+/// back with `fs::write`: two concurrent appends read the same content
+/// and the second write overwrote the first (one note lost), and a
+/// crash mid-write could truncate the whole memory file. This version
+/// never rewrites existing content: it takes an exclusive `fs2` lock
+/// on the file, reads only the last byte (to decide whether a `\n`
+/// separator is needed), appends the new line at the end, and syncs —
+/// all while holding the lock, so concurrent `zen` processes serialize
+/// and a crash can at most leave a partial last line, never a
+/// truncated file. The lock is advisory: an editor autosave racing
+/// the append does not take it, but nothing here truncates the file
+/// either, so the worst case is a garbled last line, not lost memory.
+/// Existing non-UTF-8 content no longer blocks the append either,
+/// since only the last byte is read.
 pub fn append_memory_note(cwd: &Path, note: &str) -> anyhow::Result<PathBuf> {
+    use fs2::FileExt;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let path = cwd.join("ZEN.md");
     let note = note.trim();
-    let mut existing = if path.exists() {
-        std::fs::read_to_string(&path)?
-    } else {
-        String::new()
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        // Never truncate: the whole point of issue #420 is that
+        // existing content is never rewritten (clippy asks that this
+        // be explicit).
+        .truncate(false)
+        .open(&path)?;
+    // Blocking exclusive lock; released when `file` drops, including
+    // on early `?` returns below.
+    file.lock_exclusive()?;
+    let needs_sep = {
+        let len = file.seek(SeekFrom::End(0))?;
+        if len == 0 {
+            false
+        } else {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            last[0] != b'\n'
+        }
     };
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
+    file.seek(SeekFrom::End(0))?;
+    if needs_sep {
+        file.write_all(b"\n")?;
     }
-    existing.push_str("- ");
-    existing.push_str(note);
-    existing.push('\n');
-    std::fs::write(&path, existing)?;
+    file.write_all(format!("- {note}\n").as_bytes())?;
+    file.sync_all()?;
     Ok(path)
 }
 
@@ -881,6 +1040,22 @@ mod tests {
         assert!(!names.is_empty());
     }
 
+    // Issue #417: `..` past the filesystem root is a no-op for
+    // absolute paths (`/../etc` is `/etc`); the old code pushed a
+    // literal `..`, so the same file reached via two spellings
+    // deduped apart in the loader's `seen` set.
+    #[test]
+    #[cfg(unix)]
+    fn issue_417_normalize_dotdot_past_root_is_noop() {
+        assert_eq!(normalize(Path::new("/../etc")), PathBuf::from("/etc"));
+        assert_eq!(normalize(Path::new("/a/../../b")), PathBuf::from("/b"));
+        assert_eq!(normalize(Path::new("/a/../b")), PathBuf::from("/b"));
+        // Relative paths keep their leading `..`s: climbing above the
+        // start is real there.
+        assert_eq!(normalize(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+    }
+
     #[test]
     fn test_memory_local_last() {
         let tmp = TempDir::new();
@@ -1010,6 +1185,57 @@ mod tests {
         let content = fs::read_to_string(proj.join("ZEN.md")).unwrap();
         assert!(content.contains("- first"));
         assert!(content.contains("- second"));
+    }
+
+    // Issue #420: concurrent appends must not lose notes. The old
+    // read-modify-write let two appends read the same content and the
+    // second write overwrite the first.
+    #[test]
+    fn issue_420_append_memory_note_is_not_lost_under_concurrency() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let proj = &proj;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        append_memory_note(proj, &format!("note-{t}-{i}")).unwrap();
+                    }
+                });
+            }
+        });
+        let content = fs::read_to_string(proj.join("ZEN.md")).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            200,
+            "all 200 notes must survive, got {}",
+            lines.len()
+        );
+        for t in 0..8 {
+            for i in 0..25 {
+                assert!(
+                    lines.contains(&format!("- note-{t}-{i}").as_str()),
+                    "note-{t}-{i} was lost"
+                );
+            }
+        }
+    }
+
+    // Issue #420: appending must not rewrite the file, so existing
+    // non-UTF-8 content no longer blocks the append (the old code
+    // failed the whole append on `read_to_string`).
+    #[test]
+    fn issue_420_append_memory_note_keeps_non_utf8_content() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("ZEN.md"), [0xFF, 0xFE, b'a']).unwrap();
+        append_memory_note(&proj, "second").unwrap();
+        let bytes = fs::read(proj.join("ZEN.md")).unwrap();
+        assert_eq!(&bytes[..3], &[0xFF, 0xFE, b'a']);
+        assert!(bytes.ends_with(b"- second\n"));
     }
 
     fn mem(proj: &Path, home: &Path, root: &Path) -> Vec<(PathBuf, String)> {
@@ -1988,6 +2214,248 @@ mod tests {
         assert!(
             report.contains("ZEN.md"),
             "root+excludes report should list the fixture memory: {report}"
+        );
+    }
+
+    // Issue #418: the `paths:` detector must only match a real
+    // top-level `paths` key. The old line scan misclassified in both
+    // directions: nested or quoted `paths:` wrongly scoped a rule
+    // (dropping it from the session-start load), while `paths :`
+    // (space before the colon, valid YAML) was missed.
+    #[test]
+    fn issue_418_rule_paths_top_level_key_is_scoped() {
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\n---\nRule body\n");
+        assert!(scoped);
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_space_before_colon_is_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\npaths :\n  - src/**\n---\nBody\n");
+        assert!(
+            scoped,
+            "`paths :` is a valid YAML key and must scope the rule"
+        );
+    }
+
+    #[test]
+    fn issue_418_rule_paths_quoted_key_is_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\n\"paths\":\n  - src/**\n---\nBody\n");
+        assert!(scoped, "a quoted `paths` key is still a top-level key");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_nested_key_is_not_scoped() {
+        let (scoped, body) =
+            split_rule_frontmatter("---\nconfig:\n  paths:\n    - src/**\n---\nRule body\n");
+        assert!(!scoped, "an indented `paths:` is nested, not top-level");
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_in_flow_map_is_not_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\nconfig: {paths: [src/**]}\n---\nBody\n");
+        assert!(
+            !scoped,
+            "`paths` inside a flow mapping is not a top-level key"
+        );
+    }
+
+    #[test]
+    fn issue_418_rule_paths_no_space_after_colon_is_not_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\npaths:foo\n---\nBody\n");
+        assert!(!scoped, "`paths:foo` is a plain scalar, not a mapping key");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_in_quoted_string_is_not_scoped() {
+        let (scoped, body) = split_rule_frontmatter(
+            "---\ndescription: \"line one\npaths: not a key\nline three\"\n---\nRule body\n",
+        );
+        assert!(!scoped, "`paths:` inside a quoted string is not a key");
+        assert_eq!(body, "Rule body\n");
+    }
+
+    // Issue #418 (PR #612 mutants): direct unit tests for `track_quotes`,
+    // the multi-line quoted-scalar state machine `split_rule_frontmatter`
+    // relies on. Each case pins one branch so a single-operator mutant
+    // flips the resulting quote state.
+    fn track_quotes_end_state(line: &str) -> Option<char> {
+        let mut quote = None;
+        track_quotes(line, &mut quote);
+        quote
+    }
+
+    #[test]
+    fn issue_418_track_quotes_single_quote_closes() {
+        // Deleting the `Some('\'')` match arm leaves the quote open.
+        assert_eq!(track_quotes_end_state("'abc'"), None);
+        assert_eq!(track_quotes_end_state("'ab"), Some('\''));
+    }
+
+    #[test]
+    fn issue_418_track_quotes_escaped_single_quote_stays_open() {
+        // Inside single quotes `''` is an escaped quote, not a close:
+        // flipping the `peek() == Some(&'\'')` check closes early.
+        assert_eq!(track_quotes_end_state("'a''b"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a''b'"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_plain_char_does_not_close_single_quote() {
+        // Flipping `c == '\''` to `!=` closes the quote on the first
+        // ordinary character inside it.
+        assert_eq!(track_quotes_end_state("'ab"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a'b"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_double_quote_closes_and_escapes() {
+        assert_eq!(track_quotes_end_state("\"ab\""), None);
+        assert_eq!(track_quotes_end_state("\"ab"), Some('"'));
+        // `\"` escapes the next character instead of closing.
+        assert_eq!(track_quotes_end_state("\"a\\\"b"), Some('"'));
+        assert_eq!(track_quotes_end_state("\"a\\\"b\""), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_comment_stops_the_line() {
+        // `#` at line start, after a space, or after a tab starts a
+        // comment: a quote after it must not open. Flipping `c == '#'`
+        // to `!=`, or the `||` in the whitespace check to `&&`, lets
+        // the quote open.
+        assert_eq!(track_quotes_end_state("# foo 'bar"), None);
+        assert_eq!(track_quotes_end_state("key: value # 'x"), None);
+        assert_eq!(track_quotes_end_state("key:\t# 'x"), None);
+        // But `#` glued to a word is not a comment, and a `#` inside
+        // quotes does not end the scalar.
+        assert_eq!(track_quotes_end_state("key: value# 'x"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a # b"), Some('\''));
+    }
+
+    #[test]
+    fn issue_418_track_quotes_apostrophe_in_word_does_not_open() {
+        assert_eq!(track_quotes_end_state("don't"), None);
+        assert_eq!(track_quotes_end_state("key: don't"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_opener_chars() {
+        // A quote only opens where a YAML scalar can start: after
+        // whitespace, `:`, `-`, `[`, `{` or `,`. Each line below pins
+        // one opener character, so flipping that `p == <c>` check (or
+        // the `||` joining it) leaves the quote unopened.
+        for (line, want) in [
+            ("a 'v", Some('\'')),
+            ("a\t'v", Some('\'')),
+            ("a:'v", Some('\'')),
+            ("a-'v", Some('\'')),
+            ("a['v", Some('\'')),
+            ("a{'v", Some('\'')),
+            ("a,'v", Some('\'')),
+            ("a: \"v", Some('"')),
+            ("a- \"v", Some('"')),
+        ] {
+            assert_eq!(
+                track_quotes_end_state(line),
+                want,
+                "quote after the opener in {line:?} must open"
+            );
+        }
+        // ... and a quote after any other character must not open.
+        for line in ["ab'v", "a='v", "a.'v", "a/'v", "a)'v"] {
+            assert_eq!(
+                track_quotes_end_state(line),
+                None,
+                "quote after a non-opener in {line:?} must not open"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_418_rule_frontmatter_dotdotdot_terminator_closes() {
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\n...\nRule body\n");
+        assert!(scoped);
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_frontmatter_unterminated_is_frontmatter() {
+        // No closing marker: everything after the opener is frontmatter,
+        // so there is no body — but a top-level `paths:` still scopes
+        // the rule instead of silently loading it at session start.
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\nRule body?\n");
+        assert!(scoped);
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn issue_418_rule_without_paths_loads_with_body_stripped() {
+        let (scoped, body) =
+            split_rule_frontmatter("---\ndescription: plain rule\n---\nRule body\n");
+        assert!(!scoped);
+        assert_eq!(body, "Rule body\n");
+    }
+
+    // Issue #419: a ZEN.md that exists but cannot be read (non-UTF-8
+    // here) must not suppress the AGENTS.md fallback: the user ends
+    // up with no memory at all and no warning explaining why.
+    #[test]
+    fn issue_419_unreadable_zen_md_falls_back_to_agents_md() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        let nohome = tmp.path().join("nohome");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&nohome).unwrap();
+        fs::write(proj.join("ZEN.md"), [0xFF, 0xFE, b'x']).unwrap();
+        fs::write(proj.join("AGENTS.md"), "fallback memory").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&nohome), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(
+            contents.contains(&"fallback memory"),
+            "AGENTS.md must load when ZEN.md is unreadable, got: {contents:?}"
+        );
+    }
+
+    // Issue #419: the same fallback applies to the user-level files
+    // (`~/.zen/ZEN.md` vs `~/.zen/AGENTS.md`).
+    #[test]
+    fn issue_419_unreadable_user_zen_md_falls_back_to_agents_md() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(home.join(".zen")).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(home.join(".zen").join("ZEN.md"), [0xFF, 0xFE, b'x']).unwrap();
+        fs::write(home.join(".zen").join("AGENTS.md"), "user fallback").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&home), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(
+            contents.contains(&"user fallback"),
+            "user AGENTS.md must load when user ZEN.md is unreadable, got: {contents:?}"
+        );
+    }
+
+    // Issue #419: a readable ZEN.md still takes precedence over
+    // AGENTS.md (no regression in the normal case).
+    #[test]
+    fn issue_419_readable_zen_md_still_suppresses_agents_md() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        let nohome = tmp.path().join("nohome");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&nohome).unwrap();
+        fs::write(proj.join("ZEN.md"), "project memory").unwrap();
+        fs::write(proj.join("AGENTS.md"), "fallback memory").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&nohome), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(contents.contains(&"project memory"));
+        assert!(
+            !contents.contains(&"fallback memory"),
+            "readable ZEN.md must keep suppressing AGENTS.md, got: {contents:?}"
         );
     }
 }
