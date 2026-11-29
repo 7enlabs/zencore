@@ -143,9 +143,10 @@ pub fn memory_files_with_managed_excludes(
     }
     if let Some(home) = &home_dir {
         let user = home.join(".zen").join("ZEN.md");
-        if user.is_file() {
-            loader.push_file(&user, false, true);
-        } else {
+        // Issue #419: decide on successfully loaded files, not mere
+        // existence — an unreadable ZEN.md must fall back to AGENTS.md
+        // instead of silently leaving the user with no memory.
+        if !loader.push_file(&user, false, true) {
             loader.push_file(&home.join(".zen").join("AGENTS.md"), false, true);
         }
         for rule in rule_files(&home.join(".zen").join("rules")) {
@@ -161,11 +162,16 @@ pub fn memory_files_with_managed_excludes(
             dir.join(".zen").join("ZEN.md"),
             dir.join("ZEN.local.md"),
         ];
-        if zen_files.iter().any(|f| f.is_file()) {
-            for f in &zen_files {
-                loader.push_file(f, false, false);
+        // Issue #419: decide on successfully loaded files, not mere
+        // existence — an unreadable ZEN.md must fall back to AGENTS.md
+        // instead of silently leaving the user with no memory.
+        let mut loaded = false;
+        for f in &zen_files {
+            if loader.push_file(f, false, false) {
+                loaded = true;
             }
-        } else {
+        }
+        if !loaded {
             loader.push_file(&dir.join("AGENTS.md"), false, false);
             loader.push_file(&dir.join(".zen").join("AGENTS.md"), false, false);
         }
@@ -215,16 +221,23 @@ struct Loader {
 }
 
 impl Loader {
-    fn push_file(&mut self, path: &Path, is_rule: bool, trusted_source: bool) {
+    /// Push one memory file into the load. Returns true when the file's
+    /// content is loaded (now, or already present from an earlier
+    /// push), false when nothing was loaded — so callers can tell a
+    /// file that failed to load from one that loaded (issue #419).
+    fn push_file(&mut self, path: &Path, is_rule: bool, trusted_source: bool) -> bool {
         let path = normalize(path);
-        if self.seen.contains(&path) || !path.is_file() {
-            return;
+        if self.seen.contains(&path) {
+            return true;
+        }
+        if !path.is_file() {
+            return false;
         }
         // Issue #397: SPEC C4.6 `zenMdExcludes` globs skip files;
         // the managed file can never be excluded.
         let is_managed = self.managed.as_ref().is_some_and(|m| *m == path);
         if !is_managed && self.excluded(&path) {
-            return;
+            return false;
         }
         // Issue #397: SPEC C4.6 skips memory files over 4 MiB, so a
         // single huge ZEN.md / AGENTS.md cannot blow up the context
@@ -235,14 +248,26 @@ impl Loader {
             .unwrap_or(false)
         {
             eprintln!("zen: skipping memory file over 4 MiB: {}", path.display());
-            return;
+            return false;
         }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return;
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) => {
+                // Issue #419: an unreadable or non-UTF-8 memory file
+                // used to vanish silently — and, worse, its mere
+                // existence suppressed the AGENTS.md fallback, so the
+                // user ended up with no memory at all and no warning.
+                eprintln!(
+                    "zen: warning: cannot read memory file {}: {}",
+                    path.display(),
+                    e
+                );
+                return false;
+            }
         };
         let body = if is_rule {
             match split_rule_frontmatter(&raw) {
-                (true, _) => return,
+                (true, _) => return false,
                 (false, body) => body.to_string(),
             }
         } else {
@@ -251,6 +276,7 @@ impl Loader {
         self.seen.insert(path.clone());
         let expanded = self.expand(&body, &path, 0, trusted_source);
         self.out.push((path, expanded));
+        true
     }
 
     /// Whether an absolute-path glob in `zenMdExcludes` matches this
@@ -2188,5 +2214,67 @@ mod tests {
             split_rule_frontmatter("---\ndescription: plain rule\n---\nRule body\n");
         assert!(!scoped);
         assert_eq!(body, "Rule body\n");
+    }
+
+    // Issue #419: a ZEN.md that exists but cannot be read (non-UTF-8
+    // here) must not suppress the AGENTS.md fallback: the user ends
+    // up with no memory at all and no warning explaining why.
+    #[test]
+    fn issue_419_unreadable_zen_md_falls_back_to_agents_md() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        let nohome = tmp.path().join("nohome");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&nohome).unwrap();
+        fs::write(proj.join("ZEN.md"), [0xFF, 0xFE, b'x']).unwrap();
+        fs::write(proj.join("AGENTS.md"), "fallback memory").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&nohome), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(
+            contents.contains(&"fallback memory"),
+            "AGENTS.md must load when ZEN.md is unreadable, got: {contents:?}"
+        );
+    }
+
+    // Issue #419: the same fallback applies to the user-level files
+    // (`~/.zen/ZEN.md` vs `~/.zen/AGENTS.md`).
+    #[test]
+    fn issue_419_unreadable_user_zen_md_falls_back_to_agents_md() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(home.join(".zen")).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(home.join(".zen").join("ZEN.md"), [0xFF, 0xFE, b'x']).unwrap();
+        fs::write(home.join(".zen").join("AGENTS.md"), "user fallback").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&home), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(
+            contents.contains(&"user fallback"),
+            "user AGENTS.md must load when user ZEN.md is unreadable, got: {contents:?}"
+        );
+    }
+
+    // Issue #419: a readable ZEN.md still takes precedence over
+    // AGENTS.md (no regression in the normal case).
+    #[test]
+    fn issue_419_readable_zen_md_still_suppresses_agents_md() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        let nohome = tmp.path().join("nohome");
+        fs::create_dir_all(&proj).unwrap();
+        fs::create_dir_all(&nohome).unwrap();
+        fs::write(proj.join("ZEN.md"), "project memory").unwrap();
+        fs::write(proj.join("AGENTS.md"), "fallback memory").unwrap();
+
+        let files = memory_files_with_root(&proj, Some(&nohome), tmp.path(), true);
+        let contents: Vec<&str> = files.iter().map(|(_, c)| c.trim()).collect();
+        assert!(contents.contains(&"project memory"));
+        assert!(
+            !contents.contains(&"fallback memory"),
+            "readable ZEN.md must keep suppressing AGENTS.md, got: {contents:?}"
+        );
     }
 }
