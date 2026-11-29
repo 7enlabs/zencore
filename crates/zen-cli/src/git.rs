@@ -809,6 +809,14 @@ mod tests {
         let _ = changed_files(&std::env::temp_dir());
     }
 
+    // Windows cannot create a file named `a -> b.txt`: `>` is
+    // forbidden in Windows file names, so the `write` below fails
+    // with Os error 123 (InvalidFilename). The rename parsing itself
+    // is covered on every platform by
+    // `parse_changed_files_z_keeps_arrow_in_renamed_names` below,
+    // which feeds the parser the same `-z` bytes without touching
+    // the filesystem.
+    #[cfg(not(windows))]
     #[test]
     fn changed_files_keeps_arrow_in_renamed_names() {
         // #434: a rename whose old or new name itself contains " -> "
@@ -857,6 +865,31 @@ mod tests {
             "rename source leaked: {files:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_changed_files_z_keeps_arrow_in_renamed_names() {
+        // #434: the same rename scenario as
+        // `changed_files_keeps_arrow_in_renamed_names` above, as raw
+        // `git status --porcelain -z` bytes, so the arrow handling
+        // stays covered on Windows, where a file named `a -> b.txt`
+        // cannot be created. `R  <new>\0<old>\0`: the source field is
+        // consumed, not reported.
+        let out = "R  c.txt\0a -> b.txt\0R  x -> y.txt\0a.txt\0";
+        let files = parse_changed_files_z(out);
+        assert!(
+            files.iter().any(|(s, p)| s == "R " && p == "c.txt"),
+            "old name with separator: {files:?}"
+        );
+        assert!(
+            files.iter().any(|(s, p)| s == "R " && p == "x -> y.txt"),
+            "new name with separator: {files:?}"
+        );
+        // The rename source must not leak in as its own entry.
+        assert!(
+            !files.iter().any(|(_, p)| p == "a -> b.txt" || p == "a.txt"),
+            "rename source leaked: {files:?}"
+        );
     }
 
     #[cfg(unix)]
