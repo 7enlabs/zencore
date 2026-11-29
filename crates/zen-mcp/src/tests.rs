@@ -148,6 +148,109 @@ fn c7_scope_paths_match_spec_and_are_loaded() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// #400: saving over a read-only target must succeed. The write goes
+/// through a temp file in the same directory + rename, never truncating
+/// the target in place: an in-place `std::fs::write` fails here with
+/// PermissionDenied, and a crash mid-write would leave a truncated
+/// target that fails to parse on the next load.
+#[test]
+fn save_mcp_config_file_replaces_readonly_target() {
+    let dir = tmpdir("save400_ro");
+    let path = dir.join("mcp.json");
+    let mut first = BTreeMap::new();
+    first.insert(
+        "old".to_string(),
+        McpServerConfig {
+            command: Some("old-cmd".into()),
+            ..empty_cfg()
+        },
+    );
+    crate::config::save_mcp_config_file(&path, &first).unwrap();
+
+    // Read-only target: an in-place truncating write fails, while a
+    // temp-file + rename write only needs the directory to be writable.
+    let orig_perms = std::fs::metadata(&path).unwrap().permissions();
+    let mut perms = orig_perms.clone();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&path, perms).unwrap();
+
+    let mut second = BTreeMap::new();
+    second.insert(
+        "new".to_string(),
+        McpServerConfig {
+            command: Some("new-cmd".into()),
+            ..empty_cfg()
+        },
+    );
+    crate::config::save_mcp_config_file(&path, &second).unwrap();
+    let loaded = crate::config::load_mcp_config_file(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded["new"].command.as_deref(), Some("new-cmd"));
+    // No temp file left behind in the directory.
+    assert!(
+        std::fs::read_dir(&dir).unwrap().all(|e| !e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".zen-tmp-")),
+        "temp file left behind after save"
+    );
+
+    std::fs::set_permissions(&path, orig_perms).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #400: after a save, the file must parse back completely with every
+/// server intact (a truncated mid-write file fails to parse instead).
+#[test]
+fn save_mcp_config_file_round_trip_parses_all_servers() {
+    let dir = tmpdir("save400_rt");
+    let path = dir.join("mcp.json");
+    let mut configs = BTreeMap::new();
+    configs.insert(
+        "stdio-one".to_string(),
+        McpServerConfig {
+            command: Some("echo".into()),
+            args: vec!["a".into(), "b".into()],
+            ..empty_cfg()
+        },
+    );
+    configs.insert(
+        "http-one".to_string(),
+        McpServerConfig {
+            kind: Some("http".into()),
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            ..empty_cfg()
+        },
+    );
+    crate::config::save_mcp_config_file(&path, &configs).unwrap();
+    let loaded = crate::config::load_mcp_config_file(&path).unwrap();
+    assert_eq!(loaded, configs);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #400: a save leaves no temp file behind in the target directory.
+#[test]
+fn save_mcp_config_file_leaves_no_temp_files() {
+    let dir = tmpdir("save400_tmp");
+    let path = dir.join("sub").join("mcp.json");
+    let mut configs = BTreeMap::new();
+    configs.insert(
+        "s".to_string(),
+        McpServerConfig {
+            command: Some("echo".into()),
+            ..empty_cfg()
+        },
+    );
+    crate::config::save_mcp_config_file(&path, &configs).unwrap();
+    let names: Vec<String> = std::fs::read_dir(dir.join("sub"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, vec!["mcp.json".to_string()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #373: an unreadable/invalid config file and an invalid `--mcp-config`
 /// entry must be reported as skips, not silently discarded with `let _`.
 #[test]
@@ -1844,6 +1947,14 @@ impl TestEnvGuard {
         unsafe { std::env::set_var(key, value) };
         Self { key, old }
     }
+
+    /// Remove the var for the duration of the test, restoring it on drop.
+    fn unset(key: &'static str) -> Self {
+        let old = std::env::var_os(key);
+        // SAFETY: same as `set` above.
+        unsafe { std::env::remove_var(key) };
+        Self { key, old }
+    }
 }
 
 impl Drop for TestEnvGuard {
@@ -3190,4 +3301,215 @@ fn mcp_get_and_list_roundtrip_valid_config() {
     assert_eq!(listed[0].0, "probe");
     assert_eq!(listed[0].1.command.as_deref(), Some("echo"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mutant kill (config.rs:31): `is_http` must stay false when the kind is
+/// not http and the `command.is_none() && url.is_some()` branch does not
+/// hold. Replacing `&&` with `||` would wrongly report http for a config
+/// with neither command nor URL, and for a command config carrying a URL.
+#[test]
+fn is_http_false_when_kind_not_http_and_no_http_branch() {
+    assert!(!empty_cfg().is_http());
+    let cfg = McpServerConfig {
+        command: Some("echo".into()),
+        url: Some("http://127.0.0.1:9/mcp".into()),
+        ..empty_cfg()
+    };
+    assert!(!cfg.is_http());
+}
+
+/// Mutant kill (config.rs:63): deleting the `!` in
+/// `if !cfg.args.is_empty()` would skip expanding args, so a missing env
+/// var inside an arg would go unreported and expansion would succeed.
+#[test]
+fn expand_with_missing_reports_missing_var_in_args() {
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_MISSING_VAR_400");
+    let cfg = McpServerConfig {
+        args: vec!["${ZEN_MCP_TEST_MISSING_VAR_400}".into()],
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_MISSING_VAR_400".to_string()]);
+}
+
+/// Mutant kill (config.rs:78): deleting the `!` in
+/// `if !cfg.env.is_empty()` would skip expanding env values, so a missing
+/// env var inside an env value would go unreported and expansion would
+/// succeed.
+#[test]
+fn expand_with_missing_reports_missing_var_in_env() {
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_MISSING_VAR_400");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "TOKEN".to_string(),
+        "${ZEN_MCP_TEST_MISSING_VAR_400}".to_string(),
+    );
+    let cfg = McpServerConfig { env, ..empty_cfg() };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_MISSING_VAR_400".to_string()]);
+}
+
+/// Mutant kill (config.rs:234): replacing `mcp_get` with `None` must fail:
+/// a server added with `mcp_add` has to come back, and a missing name
+/// still yields `None`.
+#[test]
+fn mcp_get_returns_added_server_and_none_for_missing() {
+    let dir = tmpdir("mcp_get");
+    let path = dir.join("mcp.json");
+    mcp_add(
+        &path,
+        "alpha",
+        McpServerConfig {
+            command: Some("echo".into()),
+            ..empty_cfg()
+        },
+    )
+    .unwrap();
+    mcp_add(
+        &path,
+        "beta",
+        McpServerConfig {
+            kind: Some("http".into()),
+            url: Some("http://127.0.0.1:9/mcp".into()),
+            ..empty_cfg()
+        },
+    )
+    .unwrap();
+
+    let got = mcp_get(&path, "alpha")
+        .unwrap()
+        .expect("added server must be found");
+    assert_eq!(got.command.as_deref(), Some("echo"));
+    let got = mcp_get(&path, "beta")
+        .unwrap()
+        .expect("added server must be found");
+    assert_eq!(got.url.as_deref(), Some("http://127.0.0.1:9/mcp"));
+    assert!(mcp_get(&path, "no-such-server").unwrap().is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mutant kill (config.rs:241): replacing `mcp_list` with `vec![]` must
+/// fail: every added server has to be listed, in name order.
+#[test]
+fn mcp_list_returns_all_added_servers() {
+    let dir = tmpdir("mcp_list");
+    let path = dir.join("mcp.json");
+    for (name, cmd) in [("alpha", "echo"), ("beta", "cat")] {
+        mcp_add(
+            &path,
+            name,
+            McpServerConfig {
+                command: Some(cmd.into()),
+                ..empty_cfg()
+            },
+        )
+        .unwrap();
+    }
+    let listed = mcp_list(&path).unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].0, "alpha");
+    assert_eq!(listed[0].1.command.as_deref(), Some("echo"));
+    assert_eq!(listed[1].0, "beta");
+    assert_eq!(listed[1].1.command.as_deref(), Some("cat"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mutant kill (config.rs:350,353): `parse_env_kv` must map `KEY=value`
+/// entries (values may contain `=`) and skip entries without `=` or with
+/// an empty key. Every `BTreeMap` replacement mutant returns a fixed
+/// wrong map, and deleting the `!` in `!k.is_empty()` admits the empty
+/// key while dropping the real ones.
+#[test]
+fn parse_env_kv_maps_entries_and_skips_bad_ones() {
+    let got = parse_env_kv(&[
+        "API_KEY=secret1".to_string(),
+        "PORT=8080".to_string(),
+        "QUERY=a=b".to_string(),
+    ]);
+    let mut want = BTreeMap::new();
+    want.insert("API_KEY".to_string(), "secret1".to_string());
+    want.insert("PORT".to_string(), "8080".to_string());
+    want.insert("QUERY".to_string(), "a=b".to_string());
+    assert_eq!(got, want);
+
+    let got = parse_env_kv(&[
+        "=novalue".to_string(),
+        "NOEQUALS".to_string(),
+        "HOST=example".to_string(),
+    ]);
+    let mut want = BTreeMap::new();
+    want.insert("HOST".to_string(), "example".to_string());
+    assert_eq!(got, want);
+}
+
+/// Mutant kill (config.rs:362,367): `parse_headers` must map `Key: value`
+/// entries (trimming spaces, values may contain `:`) and skip entries
+/// without `:` or with an empty key.
+#[test]
+fn parse_headers_maps_entries_and_skips_bad_ones() {
+    let got = parse_headers(&[
+        "Authorization: Bearer token".to_string(),
+        "X-Custom: value".to_string(),
+        "X-Time: 12:30".to_string(),
+    ]);
+    assert_eq!(
+        got,
+        vec![
+            ("Authorization".to_string(), "Bearer token".to_string()),
+            ("X-Custom".to_string(), "value".to_string()),
+            ("X-Time".to_string(), "12:30".to_string()),
+        ]
+    );
+
+    let got = parse_headers(&[
+        ": novalue".to_string(),
+        "NOSEPARATOR".to_string(),
+        "Host: example.com".to_string(),
+    ]);
+    assert_eq!(got, vec![("Host".to_string(), "example.com".to_string())]);
+}
+
+/// Mutant kill (config.rs:376): replacing `mcp_add_json` with `Ok(())`
+/// must fail: the server has to be written, and invalid JSON rejected.
+#[test]
+fn mcp_add_json_writes_server_and_rejects_bad_json() {
+    let dir = tmpdir("mcp_add_json");
+    let path = dir.join("mcp.json");
+    mcp_add_json(&path, "srv", r#"{"command":"echo","args":["a"]}"#).unwrap();
+    let loaded = crate::config::load_mcp_config_file(&path).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded["srv"].command.as_deref(), Some("echo"));
+    assert_eq!(loaded["srv"].args, vec!["a".to_string()]);
+    assert!(mcp_add_json(&path, "bad", "{not json").is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mutant kill (config.rs:421): a server whose kind is `stdio` or `http`
+/// must validate, not be skipped as `unknown_type`. Replacing `&&` with
+/// `||` skips both kinds; replacing either `!=` with `==` skips one of
+/// them.
+#[test]
+fn load_mcp_configs_ex_accepts_stdio_and_http_kinds() {
+    let cwd = tmpdir("ex_kinds_cwd");
+    let home = tmpdir("ex_kinds_home");
+    let cli = vec![
+        r#"{"mcpServers":{"s-stdio":{"type":"stdio","command":"echo"}}}"#.to_string(),
+        r#"{"mcpServers":{"s-http":{"type":"http","url":"http://127.0.0.1:9/mcp"}}}"#.to_string(),
+    ];
+    let (validated, skipped) = load_mcp_configs_ex(&cwd, Some(&home), &cli, true);
+    assert!(skipped.is_empty(), "got {skipped:?}");
+    assert_eq!(validated.len(), 2);
+    assert_eq!(validated["s-stdio"].command.as_deref(), Some("echo"));
+    assert_eq!(
+        validated["s-http"].url.as_deref(),
+        Some("http://127.0.0.1:9/mcp")
+    );
+
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&home);
 }

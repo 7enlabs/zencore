@@ -205,7 +205,17 @@ pub fn save_mcp_config_file(
     );
 
     let json = serde_json::to_string_pretty(&serde_json::Value::Object(map))?;
-    std::fs::write(path, json)?;
+    // #400: write atomically via a temp file in the same directory +
+    // rename (with fsync of file and directory), so a crash mid-write
+    // never leaves a truncated config behind. `write_atomic` is the
+    // shared helper already used by checkpoint/edit in zen-tools, the
+    // same temp+rename pattern as `trust_folder` in zen-ext.
+    if let Some(note) = zen_tools::atomic::write_atomic(path, json.as_bytes())? {
+        // Windows-only fallback: the rename failed, so the file was
+        // written in place instead. Surface it rather than silently
+        // losing atomicity.
+        eprintln!("{note}");
+    }
     Ok(())
 }
 

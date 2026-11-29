@@ -51,6 +51,22 @@ fn create_temp(dir: &Path, name: &std::ffi::OsStr) -> io::Result<(PathBuf, File)
     Err(last.unwrap_or_else(|| io::Error::other("could not create a temp file")))
 }
 
+/// Windows-only: clear the read-only flag on `path` so a rename can
+/// replace it. `set_readonly(false)` would make a file world-writable
+/// on Unix, so this helper only exists on Windows; the lint allow
+/// below documents exactly that.
+#[cfg(windows)]
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly(path: &Path) {
+    if let Ok(m) = fs::metadata(path) {
+        let mut perms = m.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<Option<String>> {
     let target = resolve_write_target(path)?;
     let name = target
@@ -97,6 +113,21 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<Option<String>> {
             Ok(None)
         }
         Err(e) => {
+            // Windows refuses to rename over a read-only file
+            // (ERROR_ACCESS_DENIED): unlike rename(2) on Unix, which
+            // only needs the directory to be writable, MoveFileEx
+            // requires the destination itself to be writable. Clear
+            // the flag and retry the rename once; the replacement
+            // file already carries the target's old permissions, so
+            // the flag comes back with the rename.
+            #[cfg(windows)]
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                clear_readonly(&target);
+                if fs::rename(&tmp, &target).is_ok() {
+                    sync_dir(&dir);
+                    return Ok(None);
+                }
+            }
             let _ = fs::remove_file(&tmp);
             if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied {
                 fs::write(&target, data)?;
@@ -257,6 +288,33 @@ mod tests {
             assert_eq!(fs::read_to_string(&f).unwrap(), "old");
             assert!(leftovers(&d).is_empty());
         }
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #400: `write_atomic` must replace a read-only target on
+    /// Windows. `std::fs::rename` fails there with Access denied
+    /// when the destination is read-only, so the helper clears the
+    /// flag and retries the rename. On Unix the rename succeeds
+    /// either way, so this test guards the contract on all
+    /// platforms and only fails pre-fix on Windows.
+    // `set_readonly(false)` below only restores a temp file before
+    // deleting it; on Unix it would make the temp file world-writable
+    // for a moment, which is harmless here but clippy still flags it.
+    #[allow(clippy::permissions_set_readonly_false)]
+    #[test]
+    fn replaces_readonly_target() {
+        let d = tmpdir("readonly");
+        let f = d.join("cfg.json");
+        write_atomic(&f, b"{\"old\":1}\n").unwrap();
+        let mut perms = fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&f, perms).unwrap();
+        assert_eq!(write_atomic(&f, b"{\"new\":2}\n").unwrap(), None);
+        assert_eq!(fs::read_to_string(&f).unwrap(), "{\"new\":2}\n");
+        assert!(leftovers(&d).is_empty(), "{:?}", leftovers(&d));
+        let mut perms = fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&f, perms).unwrap();
         let _ = fs::remove_dir_all(&d);
     }
 }
