@@ -136,8 +136,21 @@ pub fn latest_session_id(home: &Path) -> Option<String> {
         if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
             continue;
         }
-        let mtime = e.metadata().ok().and_then(|m| m.modified().ok())?;
-        let id = p.file_stem()?.to_string_lossy().into_owned();
+        // #437: one unreadable file must not abort the whole scan.
+        // Skipping it (instead of `?`, which returned None for the
+        // entire function) keeps reporting the newest readable session.
+        // `std::fs::metadata` follows symlinks: `DirEntry::metadata`
+        // is lstat-based while follow_links is off, so a dangling
+        // symlink would otherwise pass with the link's own mtime and
+        // be reported as the latest session.
+        let Some(mtime) = std::fs::metadata(p).ok().and_then(|m| m.modified().ok()) else {
+            continue;
+        };
+        // Same hazard one line down: a missing stem must skip this
+        // file, not abort the scan.
+        let Some(id) = p.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
         if latest.as_ref().is_none_or(|(t, _)| mtime > *t) {
             latest = Some((mtime, id));
         }
@@ -420,6 +433,25 @@ mod tests {
     fn dashboard_empty_session() {
         let text = render_text(&summarize("sess-6", &[]));
         assert!(text.contains("No token usage recorded yet"));
+    }
+
+    // #437: one unreadable session file must not abort the whole scan.
+    // A dangling `.jsonl` symlink has no followable metadata, so the
+    // scan must skip it and still report the newest readable session.
+    // The old `?` returned None for the entire function here.
+    #[cfg(unix)]
+    #[test]
+    fn latest_session_id_skips_unreadable_file() {
+        let home = std::env::temp_dir().join(format!("zen_cost_latest_{}", uuid::Uuid::new_v4()));
+        let proj = home.join(".zen").join("projects").join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("good.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(proj.join("no-such-target"), proj.join("bad.jsonl")).unwrap();
+        assert_eq!(latest_session_id(&home), Some("good".to_string()));
+        // No sessions dir at all stays None (control case).
+        let empty = std::env::temp_dir().join(format!("zen_cost_empty_{}", uuid::Uuid::new_v4()));
+        assert_eq!(latest_session_id(&empty), None);
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
