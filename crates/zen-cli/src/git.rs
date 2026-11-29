@@ -525,20 +525,29 @@ fn parse_changed_files_z(out: &str) -> Vec<(String, String)> {
     files
 }
 
-pub fn changed_files(cwd: &Path) -> Vec<(String, String)> {
+/// Lists `(status, path)` pairs from `git status --porcelain -z`.
+///
+/// Returns `None` when the probe fails or times out: a timeout is not
+/// evidence of a clean tree, so callers must not treat `None` as
+/// "nothing changed" (#435). `Some(vec![])` is the only clean
+/// result. This matches `untracked_files` / `status_summary`, which
+/// also return `None` when git cannot be probed.
+pub fn changed_files_with(
+    program: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> Option<Vec<(String, String)>> {
     // -z (NUL-terminated, unquoted) instead of line-based porcelain:
     // splitting lines on " -> " mis-parsed a filename that itself
     // contains " -> " (#434), truncating the new name to its last
     // segment and leaving a stray quote on it.
-    let p = spawn_probe("git", cwd, &["status", "--porcelain", "-z"]);
-    // A timed-out probe reports no changes rather than erroring: callers
-    // treat this as "nothing changed", so a slow repository can silently
-    // skip scope and commit-message checks that depend on this list.
-    let out = match finish_probe(p, Instant::now() + GIT_TIMEOUT) {
-        Some(o) => o,
-        None => return vec![],
-    };
-    parse_changed_files_z(&out)
+    let p = spawn_probe(program, cwd, &["status", "--porcelain", "-z"]);
+    let out = finish_probe(p, Instant::now() + timeout)?;
+    Some(parse_changed_files_z(&out))
+}
+
+pub fn changed_files(cwd: &Path) -> Option<Vec<(String, String)>> {
+    changed_files_with("git", cwd, GIT_TIMEOUT)
 }
 
 /// Stages everything in the working tree (`git add -A`), not a file list:
@@ -809,6 +818,60 @@ mod tests {
         let _ = changed_files(&std::env::temp_dir());
     }
 
+    // #435: a timed-out probe must report "unknown" (None), never an
+    // empty list. An empty list reads as "nothing changed", so a slow
+    // repository would silently skip scope and commit checks.
+    #[cfg(unix)]
+    #[test]
+    fn changed_files_timeout_returns_none_not_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zen_git_slow_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("git");
+        std::fs::write(&fake, "#!/bin/sh\nexec sleep 5\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t0 = Instant::now();
+        let files = changed_files_with(fake.to_str().unwrap(), &dir, Duration::from_millis(300));
+        assert_eq!(files, None, "timed-out probe must be unknown, not clean");
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "hung probe must be killed at the timeout, took {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_files_reports_changes_and_clean() {
+        let Some(dir) = init_repo() else { return };
+        assert_eq!(
+            changed_files(&dir),
+            Some(vec![]),
+            "clean repo reports Some(empty)"
+        );
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        assert_eq!(
+            changed_files(&dir),
+            Some(vec![(" M".to_string(), "a.txt".to_string())]),
+        );
+        std::fs::write(dir.join("new.txt"), "hello\n").unwrap();
+        let files = changed_files(&dir).expect("status should run");
+        assert!(files.contains(&("??".to_string(), "new.txt".to_string())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changed_files_none_outside_repo() {
+        let dir = std::env::temp_dir().join(format!("zen_git_norepo_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            changed_files(&dir),
+            None,
+            "outside a repo the list is unknown, not clean"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // Windows cannot create a file named `a -> b.txt`: `>` is
     // forbidden in Windows file names, so the `write` below fails
     // with Os error 123 (InvalidFilename). The rename parsing itself
@@ -848,7 +911,7 @@ mod tests {
         ]));
         assert!(git(&["mv", "a -> b.txt", "c.txt"]));
         assert!(git(&["mv", "a.txt", "x -> y.txt"]));
-        let files = changed_files(&dir);
+        let files = changed_files(&dir).expect("status should run");
         assert!(
             files.iter().any(|(s, p)| s == "R " && p == "c.txt"),
             "old name with separator: {files:?}"

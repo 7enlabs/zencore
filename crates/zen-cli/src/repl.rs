@@ -924,7 +924,15 @@ fn maybe_auto_commit(cwd: &Path, cfg: &crate::settings::ResolvedConfig) {
     if !cfg.auto_commit {
         return;
     }
-    let files = crate::git::changed_files(cwd);
+    // #435: `None` means git status could not be probed (timeout or
+    // failure), not a clean tree. Skip the auto-commit rather than
+    // silently acting as if nothing changed.
+    let Some(files) = crate::git::changed_files(cwd) else {
+        eprintln!(
+            "warning: could not determine changed files (git status timed out or failed); auto-commit skipped"
+        );
+        return;
+    };
     if files.is_empty() {
         return;
     }
@@ -1860,7 +1868,14 @@ async fn handle_slash(
             );
         }
         "/commit" => {
-            let files = crate::git::changed_files(cwd);
+            // #435: `None` means git status could not be probed (timeout
+            // or failure). Refuse to report a clean tree we cannot verify.
+            let Some(files) = crate::git::changed_files(cwd) else {
+                println!(
+                    "could not determine changed files (git status timed out or failed); refusing to report a clean tree"
+                );
+                return Ok(LineAction::Continue);
+            };
             if files.is_empty() {
                 println!("nothing to commit (working tree clean)");
             } else {
@@ -6399,5 +6414,207 @@ mod init_prompt_tests {
         assert_eq!(got, commands::init_prompt());
         assert!(!got.is_empty(), "init prompt must not be empty");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Tests pinning the PR #608 missed mutant in this file:
+/// `maybe_auto_commit` (repl.rs:924) replaced whole-function with `()`.
+///
+/// The function only prints (and, on confirmation, commits), so its
+/// effects cannot be observed in-process - the test harness captures
+/// `println!`/`eprintln!`. Like `pr208_mutant_tests`, these use the
+/// subprocess-probe pattern: a `__pr608_probe_*` test that does the
+/// work when its env var is set (a no-op otherwise) and a parent test
+/// that spawns the current test binary with `--exact --nocapture` and
+/// asserts on the child's stdout/stderr. A whole-function `()` mutant
+/// prints nothing, so both parents fail under it.
+#[cfg(test)]
+mod pr608_mutant_tests {
+    use super::*;
+    use crate::settings::{ENV_LOCK, EnvGuard};
+    use clap::Parser;
+
+    fn temp_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Default config with auto-commit switched on, isolated from
+    /// ambient model/base-url/key env (same contract as the `test_cfg`
+    /// helper in `pr208_mutant_tests`).
+    fn test_cfg_auto_commit() -> crate::settings::ResolvedConfig {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_guards =
+            EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL", "ZEN_API_KEY", "OPENAI_API_KEY"]);
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let dir = temp_dir("zen_pr608_cfg");
+        let home = temp_dir("zen_pr608_home");
+        let mut cfg = crate::settings::resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        cfg.auto_commit = true;
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&home).ok();
+        cfg
+    }
+
+    /// Run one `__pr608_probe_*` test as a subprocess and return its
+    /// combined stdout + stderr. The probe test name is the full libtest
+    /// path, e.g. `repl::pr608_mutant_tests::__pr608_probe_auto_commit`.
+    /// The child's stdin is null: probes must never block on it.
+    fn run_probe(test_path: &str, env_key: &str, env_val: &str) -> String {
+        run_probe_with_stdin(test_path, env_key, env_val, None)
+    }
+
+    /// Like `run_probe`, but feeds `stdin_data` to the child's stdin
+    /// and then closes it, so the child reads the input followed by
+    /// EOF. Used by the decline probe to answer the commit prompt.
+    fn run_probe_with_stdin(
+        test_path: &str,
+        env_key: &str,
+        env_val: &str,
+        stdin_data: Option<&[u8]>,
+    ) -> String {
+        use std::io::Write;
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args([test_path, "--exact", "--nocapture"])
+            .env(env_key, env_val);
+        let out = match stdin_data {
+            Some(data) => {
+                // `wait_with_output` only collects streams configured
+                // as piped (unlike `output()`): without these two
+                // lines the child's prints bypass the capture and the
+                // returned string is empty.
+                cmd.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn().unwrap();
+                child.stdin.take().unwrap().write_all(data).unwrap();
+                // Dropping the stdin handle closes the pipe, so the
+                // child sees EOF right after the input.
+                child.wait_with_output().unwrap()
+            }
+            None => {
+                cmd.stdin(std::process::Stdio::null());
+                cmd.output().unwrap()
+            }
+        };
+        assert!(
+            out.status.success(),
+            "probe {test_path} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+        combined
+    }
+
+    /// Shared probe body: with `PR608_AUTO_COMMIT_SCENARIO` set, run
+    /// `maybe_auto_commit` in the scenario named by the value; a
+    /// no-op otherwise (plain `cargo test` run).
+    #[test]
+    fn __pr608_probe_auto_commit() {
+        let Ok(scenario) = std::env::var("PR608_AUTO_COMMIT_SCENARIO") else {
+            return;
+        };
+        let cfg = test_cfg_auto_commit();
+        match scenario.as_str() {
+            "unprobed" => {
+                // Not a git repo: `changed_files` returns `None`, so
+                // the real function warns and skips instead of
+                // treating the tree as clean (#435).
+                let dir = temp_dir("zen_pr608_norepo");
+                maybe_auto_commit(&dir, &cfg);
+                std::fs::remove_dir_all(&dir).ok();
+            }
+            "dirty_declined" => {
+                // A repo with one untracked file: the real function
+                // lists it, suggests a message, then asks; the parent
+                // feeds `n` on stdin, so nothing is committed.
+                let dir = temp_dir("zen_pr608_dirty");
+                let git = |args: &[&str]| {
+                    std::process::Command::new("git")
+                        .args(args)
+                        .current_dir(&dir)
+                        .env("GIT_CONFIG_NOSYSTEM", "1")
+                        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                };
+                assert!(git(&["init", "-q", "-b", "main"]));
+                assert!(git(&[
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ]));
+                std::fs::write(dir.join("notes.txt"), "hello\n").unwrap();
+                maybe_auto_commit(&dir, &cfg);
+                // Declined, so the file must still be uncommitted.
+                let status = crate::git::changed_files(&dir).unwrap();
+                assert!(
+                    status.contains(&("??".to_string(), "notes.txt".to_string())),
+                    "declined auto-commit must leave the file uncommitted, got {status:?}"
+                );
+                std::fs::remove_dir_all(&dir).ok();
+            }
+            _ => panic!("unknown PR608_AUTO_COMMIT_SCENARIO value: {scenario}"),
+        }
+    }
+
+    // Mutant (repl.rs:924): `maybe_auto_commit` replaced whole-function
+    // with `()`. With auto-commit on and git unprobable, the real
+    // function warns that the auto-commit was skipped; the mutant is
+    // silent, so this fails under it.
+    #[test]
+    fn auto_commit_warns_when_git_status_cannot_be_probed() {
+        let out = run_probe(
+            "repl::pr608_mutant_tests::__pr608_probe_auto_commit",
+            "PR608_AUTO_COMMIT_SCENARIO",
+            "unprobed",
+        );
+        assert!(
+            out.contains("warning: could not determine changed files"),
+            "expected the unprobed warning, got:\n{out}"
+        );
+        assert!(
+            out.contains("auto-commit skipped"),
+            "expected the skip note, got:\n{out}"
+        );
+    }
+
+    // Same mutant, main path: with a dirty file the real function lists
+    // the change and suggests a message before asking. The mutant
+    // prints none of it, so this fails under it.
+    #[test]
+    fn auto_commit_lists_changes_and_skips_on_decline() {
+        let out = run_probe_with_stdin(
+            "repl::pr608_mutant_tests::__pr608_probe_auto_commit",
+            "PR608_AUTO_COMMIT_SCENARIO",
+            "dirty_declined",
+            Some(b"n\n"),
+        );
+        assert!(
+            out.contains("Changed files:"),
+            "expected the change list, got:\n{out}"
+        );
+        assert!(
+            out.contains("notes.txt"),
+            "expected the dirty file to be listed, got:\n{out}"
+        );
+        assert!(
+            out.contains("Suggested message:"),
+            "expected a suggested message, got:\n{out}"
+        );
+        assert!(
+            out.contains("commit skipped (use /commit to commit later)"),
+            "expected the decline note, got:\n{out}"
+        );
     }
 }
