@@ -111,13 +111,26 @@ pub fn build_system_prompt(
         }
     }
 
-    if let Some(schema_path) = &cli.json_schema
-        && let Ok(schema_text) = std::fs::read_to_string(schema_path)
-    {
-        parts.push(format!(
-            "# Output format\nRespond with JSON only, matching this JSON Schema:\n```json\n{}\n```",
-            schema_text.trim()
-        ));
+    if let Some(schema_path) = &cli.json_schema {
+        match std::fs::read_to_string(schema_path) {
+            Ok(schema_text) => parts.push(format!(
+                "# Output format\nRespond with JSON only, matching this JSON Schema:\n```json\n{}\n```",
+                schema_text.trim()
+            )),
+            Err(e) if cli.effective_output_format() != crate::cli::OutputFormat::Json => {
+                // Loud warning (issue #462): outside JSON output mode
+                // nothing else checks the schema, so a bad path would
+                // otherwise be silently ignored. In JSON mode the load
+                // check fails fast (exit 4) right after, so stay quiet
+                // here and let it own the failure.
+                eprintln!(
+                    "warning: --json-schema {}: cannot read schema: {}; ignoring --json-schema",
+                    schema_path.display(),
+                    e
+                );
+            }
+            Err(_) => {}
+        }
     }
 
     let prompt = format!(
@@ -249,6 +262,51 @@ mod tests {
         let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
         assert!(p.starts_with("CUSTOM ROLE"));
         assert!(!p.contains("You are zen, a command-line coding agent"));
+    }
+
+    #[test]
+    fn json_schema_missing_path_json_mode_defers_to_load_check() {
+        // Issue #462: in JSON output mode an unreadable --json-schema
+        // is skipped here and the load check fails fast (exit 4) right
+        // after, with the result record. The prompt build must not
+        // pre-empt that with its own error.
+        let missing = std::env::temp_dir().join("zen_no_such_schema_462.json");
+        let missing = missing.to_str().unwrap();
+        let c = cli(&[
+            "--json-schema",
+            missing,
+            "--output-format",
+            "json",
+            "--bare",
+        ]);
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
+        assert!(!p.contains("Output format"));
+    }
+
+    #[test]
+    fn json_schema_missing_path_text_mode_is_warned_noop() {
+        // Issue #462: outside JSON mode nothing else checks the schema,
+        // so an unreadable path must warn loudly (stderr) instead of
+        // being silently ignored. The run itself continues: the prompt
+        // builds fine, without a schema section.
+        let missing = std::env::temp_dir().join("zen_no_such_schema_462.json");
+        let missing = missing.to_str().unwrap();
+        let c = cli(&["--json-schema", missing, "--bare"]);
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
+        assert!(!p.contains("Output format"));
+    }
+
+    #[test]
+    fn json_schema_file_is_inlined() {
+        let dir = std::env::temp_dir().join(format!("zen_schema_462_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("schema.json");
+        std::fs::write(&path, "{\"type\": \"object\"}").unwrap();
+        let c = cli(&["--json-schema", path.to_str().unwrap(), "--bare"]);
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
+        assert!(p.contains("Output format"));
+        assert!(p.contains("\"type\": \"object\""));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
