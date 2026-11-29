@@ -303,43 +303,53 @@ pub fn split_args(args: &str) -> Result<Vec<String>, SplitArgsError> {
     Ok(out)
 }
 
+/// Substitute `$N` / `$ARGUMENTS` / `$ARGUMENTS[i]` placeholders in `body`.
+///
+/// The loop is driven by `str::split('$')`, so it terminates by
+/// construction: each segment after the first follows exactly one `$`,
+/// and segments never contain `$`, so nothing is ever re-scanned. The
+/// previous `rest`-slicing loop could not terminate if the cursor ever
+/// failed to advance past the `$` (cargo-mutants timeouts at the
+/// `pos + 1` cursor: `* 1` re-scanned the same `$` forever).
 fn substitute_args(body: &str, args: &str) -> Result<(String, bool), SplitArgsError> {
     let parts = split_args(args)?;
     let nth = |i: usize| parts.get(i).cloned().unwrap_or_default();
     let mut out = String::with_capacity(body.len());
     let mut used = false;
-    let mut rest = body;
-    while let Some(pos) = rest.find('$') {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + 1..];
-        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+    let mut first = true;
+    for segment in body.split('$') {
+        if first {
+            out.push_str(segment);
+            first = false;
+            continue;
+        }
+        if let Some(tail) = segment.strip_prefix("ARGUMENTS") {
             if let Some(idx_part) = tail.strip_prefix('[')
                 && let Some(close) = idx_part.find(']')
                 && let Ok(i) = idx_part[..close].trim().parse::<usize>()
             {
                 out.push_str(&nth(i));
                 used = true;
-                rest = &idx_part[close + 1..];
+                out.push_str(&idx_part[close + 1..]);
                 continue;
             }
             out.push_str(args);
             used = true;
-            rest = tail;
+            out.push_str(tail);
             continue;
         }
-        let mut digits = after.chars();
+        let mut digits = segment.chars();
         if let Some(d) = digits.next().filter(char::is_ascii_digit)
-            && !after[1..].starts_with(|c: char| c.is_ascii_digit())
+            && !segment[1..].starts_with(|c: char| c.is_ascii_digit())
         {
             out.push_str(&nth(d as usize - '0' as usize));
             used = true;
-            rest = &after[1..];
+            out.push_str(&segment[1..]);
             continue;
         }
         out.push('$');
-        rest = after;
+        out.push_str(segment);
     }
-    out.push_str(rest);
     Ok((out, used))
 }
 
@@ -515,18 +525,23 @@ fn run_shell_block(cmd: &str, ctx: &ExpandContext<'_>, timeout: std::time::Durat
         .to_string()
 }
 
+/// Inline `@file` references in `text` (issue #404 area).
+///
+/// The loop is a plain `for` over `char_indices`, so it terminates by
+/// construction: an inlined token is skipped with `skip_until`, and no
+/// manual byte cursor exists that could stall. The previous
+/// `while i != len` loop hung when its `i += c.len_utf8()` advance was
+/// mutated away (cargo-mutants timeout), and its `<` bound was an
+/// equivalent mutant (the loop invariant made `<` and `<=` identical),
+/// so the loop is gone entirely instead of being excluded.
 fn inline_files(text: &str, base: &Path) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_ws = true;
-    let mut i = 0;
-    // `i` never passes `text.len()`: it advances by whole chars or jumps
-    // to `end`, which is at most `text.len()`, so `!=` is the same test
-    // as `<` here and keeps the loop bounded.
-    while i != text.len() {
-        // The loop condition guarantees `text[i..]` is non-empty.
-        let Some(c) = text[i..].chars().next() else {
-            break;
-        };
+    let mut skip_until = 0;
+    for (i, c) in text.char_indices() {
+        if i < skip_until {
+            continue;
+        }
         if c == '@' && prev_ws {
             let end = text[i + 1..]
                 .find(|ch: char| ch.is_whitespace())
@@ -540,14 +555,13 @@ fn inline_files(text: &str, base: &Path) -> String {
             {
                 out.push_str(content.trim_end_matches('\n'));
                 out.push_str(&token[trimmed.len()..]);
-                i = end;
+                skip_until = end;
                 prev_ws = false;
                 continue;
             }
         }
         out.push(c);
         prev_ws = c.is_whitespace();
-        i += c.len_utf8();
     }
     out
 }
