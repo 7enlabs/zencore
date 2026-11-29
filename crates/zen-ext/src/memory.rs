@@ -486,7 +486,24 @@ fn closes_fence(line: &str, ch: char, len: usize) -> bool {
     run >= len && run == t.chars().count()
 }
 
-fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
+/// Split a rule file into `(is_path_scoped, body)`.
+///
+/// A rule is path-scoped when its YAML frontmatter declares a top-level
+/// `paths` key (issue #418); scoped rules are dropped from the
+/// session-start load and resolved lazily instead (SPEC C4.5 P2). This
+/// is a small hand-rolled parser for that one question, not a YAML
+/// parser — `serde_yaml` is not a workspace dependency — but it must
+/// not misclassify the way the old line scan did:
+/// * only a key at column 0 counts (indented keys are nested);
+/// * `paths` followed by `:` and then a space or end of line counts;
+///   `paths:foo` is a plain scalar, `paths :` is a valid key, and a
+///   quoted key (`"paths":` / `'paths':`) counts;
+/// * lines inside a multi-line quoted scalar do not count;
+/// * `...` (YAML document end) closes the frontmatter like `---`;
+/// * with no closing marker, everything after the opener is
+///   frontmatter: there is no body, but a top-level `paths:` still
+///   scopes the rule instead of silently loading it at session start.
+pub fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
     let Some(rest) = raw
         .strip_prefix("---\n")
         .or_else(|| raw.strip_prefix("---\r\n"))
@@ -495,17 +512,94 @@ fn split_rule_frontmatter(raw: &str) -> (bool, &str) {
     };
     let mut offset = 0;
     let mut has_paths = false;
+    // Inside a multi-line `'...'` or `"..."` scalar: lines here are
+    // string content, never keys.
+    let mut quote: Option<char> = None;
     for line in rest.split_inclusive('\n') {
         offset += line.len();
         let t = line.trim();
-        if t == "---" {
+        if quote.is_none() && (t == "---" || t == "...") {
             return (has_paths, &rest[offset..]);
         }
-        if t.starts_with("paths:") {
+        if quote.is_none() && is_top_level_paths_key(line) {
             has_paths = true;
         }
+        track_quotes(line, &mut quote);
     }
-    (false, raw)
+    // No closing marker: the rest is frontmatter, so there is no body.
+    (has_paths, "")
+}
+
+/// Whether `line` declares a top-level `paths` key: the key starts at
+/// column 0 (possibly quoted) and is followed by optional spaces, a
+/// colon, and then a space or end of line.
+fn is_top_level_paths_key(line: &str) -> bool {
+    if line.starts_with([' ', '\t']) {
+        return false;
+    }
+    let after_key = line
+        .strip_prefix("paths")
+        .or_else(|| line.strip_prefix("\"paths\""))
+        .or_else(|| line.strip_prefix("'paths'"));
+    let Some(rest) = after_key else {
+        return false;
+    };
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let Some(after_colon) = rest.strip_prefix(':') else {
+        return false;
+    };
+    after_colon.is_empty() || after_colon.starts_with([' ', '\t', '\r', '\n'])
+}
+
+/// Update the multi-line quoted-scalar state for one frontmatter line.
+/// A quote only opens a scalar where a YAML scalar can start (after
+/// whitespace or `:`, `-`, `[`, `{`, `,`), so an apostrophe inside a
+/// plain word such as `don't` does not open one. Inside single quotes
+/// `''` is an escaped quote; inside double quotes `\` escapes the
+/// next character. A `#` preceded by whitespace (or at line start)
+/// starts a comment outside quotes.
+fn track_quotes(line: &str, quote: &mut Option<char>) {
+    let mut chars = line.chars().peekable();
+    let mut prev: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match *quote {
+            Some('\'') => {
+                if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else {
+                        *quote = None;
+                    }
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == '"' {
+                    *quote = None;
+                }
+            }
+            _ => {
+                if c == '#' && prev.is_none_or(|p: char| p == ' ' || p == '\t') {
+                    return;
+                }
+                if (c == '\'' || c == '"')
+                    && prev.is_none_or(|p: char| {
+                        p == ' '
+                            || p == '\t'
+                            || p == ':'
+                            || p == '-'
+                            || p == '['
+                            || p == '{'
+                            || p == ','
+                    })
+                {
+                    *quote = Some(c);
+                }
+            }
+        }
+        prev = Some(c);
+    }
 }
 
 /// Maximum directory depth `rule_files` descends. A symlink cycle
@@ -2010,5 +2104,89 @@ mod tests {
             report.contains("ZEN.md"),
             "root+excludes report should list the fixture memory: {report}"
         );
+    }
+
+    // Issue #418: the `paths:` detector must only match a real
+    // top-level `paths` key. The old line scan misclassified in both
+    // directions: nested or quoted `paths:` wrongly scoped a rule
+    // (dropping it from the session-start load), while `paths :`
+    // (space before the colon, valid YAML) was missed.
+    #[test]
+    fn issue_418_rule_paths_top_level_key_is_scoped() {
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\n---\nRule body\n");
+        assert!(scoped);
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_space_before_colon_is_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\npaths :\n  - src/**\n---\nBody\n");
+        assert!(
+            scoped,
+            "`paths :` is a valid YAML key and must scope the rule"
+        );
+    }
+
+    #[test]
+    fn issue_418_rule_paths_quoted_key_is_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\n\"paths\":\n  - src/**\n---\nBody\n");
+        assert!(scoped, "a quoted `paths` key is still a top-level key");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_nested_key_is_not_scoped() {
+        let (scoped, body) =
+            split_rule_frontmatter("---\nconfig:\n  paths:\n    - src/**\n---\nRule body\n");
+        assert!(!scoped, "an indented `paths:` is nested, not top-level");
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_in_flow_map_is_not_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\nconfig: {paths: [src/**]}\n---\nBody\n");
+        assert!(
+            !scoped,
+            "`paths` inside a flow mapping is not a top-level key"
+        );
+    }
+
+    #[test]
+    fn issue_418_rule_paths_no_space_after_colon_is_not_scoped() {
+        let (scoped, _) = split_rule_frontmatter("---\npaths:foo\n---\nBody\n");
+        assert!(!scoped, "`paths:foo` is a plain scalar, not a mapping key");
+    }
+
+    #[test]
+    fn issue_418_rule_paths_in_quoted_string_is_not_scoped() {
+        let (scoped, body) = split_rule_frontmatter(
+            "---\ndescription: \"line one\npaths: not a key\nline three\"\n---\nRule body\n",
+        );
+        assert!(!scoped, "`paths:` inside a quoted string is not a key");
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_frontmatter_dotdotdot_terminator_closes() {
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\n...\nRule body\n");
+        assert!(scoped);
+        assert_eq!(body, "Rule body\n");
+    }
+
+    #[test]
+    fn issue_418_rule_frontmatter_unterminated_is_frontmatter() {
+        // No closing marker: everything after the opener is frontmatter,
+        // so there is no body — but a top-level `paths:` still scopes
+        // the rule instead of silently loading it at session start.
+        let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\nRule body?\n");
+        assert!(scoped);
+        assert_eq!(body, "");
+    }
+
+    #[test]
+    fn issue_418_rule_without_paths_loads_with_body_stripped() {
+        let (scoped, body) =
+            split_rule_frontmatter("---\ndescription: plain rule\n---\nRule body\n");
+        assert!(!scoped);
+        assert_eq!(body, "Rule body\n");
     }
 }
