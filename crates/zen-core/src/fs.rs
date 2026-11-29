@@ -352,6 +352,25 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rejects_ignored_symlink_name_to_unignored_target() {
+        // Issue #444 (fix #554): a symlink whose own name is ignored but
+        // whose target is not must not leak the target. Only the
+        // requested-path gitignore check catches it; the resolved path
+        // (public.txt) is not ignored. Fails on the pre-fix code and
+        // kills the mutant that replaces requested_path_under_root with
+        // an empty path (the zen-cli read_ref test alone cannot kill it,
+        // because mutants only runs the mutated crate's suite).
+        let dir = tmp("ignoredlink");
+        std::fs::write(dir.join(".gitignore"), "private-link\n").unwrap();
+        std::fs::write(dir.join("public.txt"), "public-content").unwrap();
+        std::os::unix::fs::symlink(dir.join("public.txt"), dir.join("private-link")).unwrap();
+        assert!(open_file_inside_project(&dir.join("private-link"), &dir).is_none());
+        assert!(open_file_inside_project(&dir.join("public.txt"), &dir).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejects_fifo_without_blocking() {
         // Issue #444 (Z Tester BLOCKED #554): opening a FIFO blocks until
         // a writer appears, so the old plain File::open hung here. The
