@@ -269,6 +269,148 @@ async fn c7_3_invalid_entries_are_skipped_with_reason() {
         ]
     );
 }
+#[test]
+fn is_http_respects_explicit_stdio_type_with_url() {
+    // #401: explicit "type": "stdio" + url (no command) must NOT be HTTP.
+    let stdio_with_url = McpServerConfig {
+        kind: Some("stdio".into()),
+        url: Some("http://127.0.0.1:9".into()),
+        ..empty_cfg()
+    };
+    assert!(!stdio_with_url.is_http());
+    // Explicit http still wins over a present command.
+    let http_with_command = McpServerConfig {
+        kind: Some("http".into()),
+        command: Some("node".into()),
+        url: Some("http://127.0.0.1:9".into()),
+        ..empty_cfg()
+    };
+    assert!(http_with_command.is_http());
+    // No kind: inference from command/url is preserved.
+    let inferred_http = McpServerConfig {
+        url: Some("http://127.0.0.1:9".into()),
+        ..empty_cfg()
+    };
+    assert!(inferred_http.is_http());
+    let inferred_stdio = McpServerConfig {
+        command: Some("node".into()),
+        ..empty_cfg()
+    };
+    assert!(!inferred_stdio.is_http());
+    // No kind, both command and url: command wins (stdio). This also kills
+    // the `&&` -> `||` mutant in the inference arm of is_http().
+    let inferred_stdio_with_url = McpServerConfig {
+        command: Some("node".into()),
+        url: Some("http://127.0.0.1:9".into()),
+        ..empty_cfg()
+    };
+    assert!(!inferred_stdio_with_url.is_http());
+}
+
+#[tokio::test]
+async fn ex_and_manager_agree_on_explicit_stdio_with_url() {
+    // #401: "type": "stdio" + url, no command. Both layers must skip it
+    // with the same reason instead of _ex accepting it while the manager
+    // rejects it (and is_http() routing it to HTTP).
+    let mut configs = BTreeMap::new();
+    configs.insert(
+        "explicit_stdio_url".to_string(),
+        McpServerConfig {
+            kind: Some("stdio".into()),
+            url: Some("http://127.0.0.1:9".into()),
+            ..empty_cfg()
+        },
+    );
+    let mgr = tokio::time::timeout(TEST_TIMEOUT, McpManager::start(configs, 2_000, None))
+        .await
+        .unwrap();
+    assert!(mgr.status().is_empty(), "{:?}", mgr.status());
+    let mgr_errs: Vec<(String, String)> = mgr
+        .errors()
+        .into_iter()
+        .map(|e| (e.server_name, e.reason))
+        .collect();
+    assert_eq!(
+        mgr_errs,
+        vec![(
+            "explicit_stdio_url".to_string(),
+            "missing_command".to_string()
+        )]
+    );
+
+    // Same config through load_mcp_configs_ex must give the same verdict.
+    let cwd = tmpdir("ex_401_cwd");
+    let home = tmpdir("ex_401_home");
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"explicit_stdio_url":{"type":"stdio","url":"http://127.0.0.1:9"}}}"#,
+    )
+    .unwrap();
+    let (validated, skipped) = load_mcp_configs_ex(&cwd, Some(&home), &[], false);
+    assert!(!validated.contains_key("explicit_stdio_url"));
+    let ex_errs: Vec<(String, String)> = skipped
+        .into_iter()
+        .map(|e| (e.server_name, e.reason))
+        .collect();
+    assert_eq!(
+        ex_errs,
+        vec![(
+            "explicit_stdio_url".to_string(),
+            "missing_command".to_string()
+        )]
+    );
+
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn ex_and_manager_agree_on_http_without_url() {
+    // #401, same unification in the other direction: "type": "http" with
+    // no url must be skipped as missing_url by both layers.
+    let mut configs = BTreeMap::new();
+    configs.insert(
+        "http_no_url".to_string(),
+        McpServerConfig {
+            kind: Some("http".into()),
+            ..empty_cfg()
+        },
+    );
+    let mgr = tokio::time::timeout(TEST_TIMEOUT, McpManager::start(configs, 2_000, None))
+        .await
+        .unwrap();
+    assert!(mgr.status().is_empty(), "{:?}", mgr.status());
+    let mgr_errs: Vec<(String, String)> = mgr
+        .errors()
+        .into_iter()
+        .map(|e| (e.server_name, e.reason))
+        .collect();
+    assert_eq!(
+        mgr_errs,
+        vec![("http_no_url".to_string(), "missing_url".to_string())]
+    );
+
+    let cwd = tmpdir("ex_401b_cwd");
+    let home = tmpdir("ex_401b_home");
+    std::fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"http_no_url":{"type":"http"}}}"#,
+    )
+    .unwrap();
+    let (validated, skipped) = load_mcp_configs_ex(&cwd, Some(&home), &[], false);
+    assert!(!validated.contains_key("http_no_url"));
+    let ex_errs: Vec<(String, String)> = skipped
+        .into_iter()
+        .map(|e| (e.server_name, e.reason))
+        .collect();
+    assert_eq!(
+        ex_errs,
+        vec![("http_no_url".to_string(), "missing_url".to_string())]
+    );
+
+    let _ = std::fs::remove_dir_all(&cwd);
+    let _ = std::fs::remove_dir_all(&home);
+}
 
 #[test]
 fn load_configs_from_cli_file() {

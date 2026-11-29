@@ -24,11 +24,13 @@ pub struct McpServerConfig {
 
 impl McpServerConfig {
     pub fn is_http(&self) -> bool {
-        self.kind
-            .as_deref()
-            .map(|k| k.eq_ignore_ascii_case("http"))
-            .unwrap_or(false)
-            || (self.command.is_none() && self.url.is_some())
+        // #401: an explicit type wins. Only infer the transport from
+        // command/url when type is absent; otherwise a stdio server
+        // with a url (and no command) was misrouted to HTTP.
+        match self.kind.as_deref() {
+            Some(k) => k.eq_ignore_ascii_case("http"),
+            None => self.command.is_none() && self.url.is_some(),
+        }
     }
 
     pub fn expand_with_missing(&self, missing: &mut Vec<String>) -> Option<McpServerConfig> {
@@ -371,6 +373,13 @@ pub fn mcp_add_json(path: &Path, name: &str, json_str: &str) -> anyhow::Result<(
     Ok(())
 }
 
+/// Precedence: CLI > local > project > user.
+/// For each server configuration, the following validation is performed:
+/// - Environment variable expansion; missing variables produce missing_env:VAR skip reasons.
+/// - Validation is the single shared rule in crate::manager::validate:
+///   url without type is skipped as url_missing_type, a stdio server
+///   without command as missing_command, an http server without url as
+///   missing_url, and an unknown type as unknown_type.
 pub fn load_mcp_configs_ex(
     cwd: &Path,
     home: Option<&Path>,
@@ -398,23 +407,15 @@ pub fn load_mcp_configs_ex(
         let mut missing = Vec::new();
         let expanded = cfg.expand_with_missing(&mut missing);
         if let Some(expanded_cfg) = expanded {
-            if expanded_cfg.url.is_some() && expanded_cfg.kind.is_none() {
+            // #401: one shared validation rule with the manager
+            // (crate::manager::validate) so both layers agree on which
+            // configs are valid and why the rest are skipped.
+            if let Some(reason) = crate::manager::validate(&expanded_cfg) {
                 final_skipped.push(SkipReason {
                     server_name: name.clone(),
-                    reason: "url_missing_type".to_string(),
+                    reason: reason.to_string(),
                 });
                 continue;
-            }
-
-            if let Some(ref k) = expanded_cfg.kind {
-                let k_lower = k.to_lowercase();
-                if k_lower != "stdio" && k_lower != "http" {
-                    final_skipped.push(SkipReason {
-                        server_name: name.clone(),
-                        reason: "unknown_type".to_string(),
-                    });
-                    continue;
-                }
             }
             validated.insert(name, expanded_cfg);
         } else {
