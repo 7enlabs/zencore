@@ -29,7 +29,9 @@ pub fn archive_dir(proj_dir: &Path) -> PathBuf {
 }
 
 pub fn short_id(id: &str) -> &str {
-    &id[..id.len().min(8)]
+    // Cut on a char boundary: slicing by bytes panics when the cut point
+    // falls inside a multi-byte char (issue #457).
+    &id[..id.floor_char_boundary(id.len().min(8))]
 }
 
 pub fn fmt_mtime(t: SystemTime) -> String {
@@ -503,6 +505,11 @@ mod tests {
     fn short_id_and_fmt_mtime() {
         assert_eq!(short_id("abcdef123456"), "abcdef12");
         assert_eq!(short_id("abc"), "abc");
+        // Issue #457: short_id sliced by bytes, so a non-ASCII id whose
+        // 8-byte cut falls inside a multi-byte char panicked. The cut
+        // must land on a char boundary instead.
+        assert_eq!(short_id("1234567ébcdef"), "1234567");
+        assert_eq!(short_id("ébcdefgh"), "ébcdefg");
         let s = fmt_mtime(SystemTime::UNIX_EPOCH);
         assert_eq!(s, "1970-01-01 00:00");
     }
