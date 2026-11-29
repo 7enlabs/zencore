@@ -1156,7 +1156,10 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        // Cut on a char boundary: slicing by bytes panics when the cut
+        // point falls inside a multi-byte char (issue #450).
+        let end = s.floor_char_boundary(max.saturating_sub(1));
+        format!("{}…", &s[..end])
     }
 }
 
@@ -1379,6 +1382,17 @@ mod tests {
         let long = "e".repeat(500);
         assert!(short_error(&long).chars().count() <= 121);
         assert_eq!(short_error("one\ntwo"), "one");
+    }
+
+    #[test]
+    fn truncate_stays_on_char_boundaries() {
+        // Issue #450: truncate sliced by bytes, so a non-ASCII id whose
+        // cut point falls inside a multi-byte char panicked. The cut must
+        // land on a char boundary instead.
+        assert_eq!(truncate("aébcdef", 3), "a…");
+        assert_eq!(truncate("héllo", 3), "h…");
+        assert_eq!(truncate("abcdef", 3), "ab…");
+        assert_eq!(truncate("short", 100), "short");
     }
 
     #[test]
