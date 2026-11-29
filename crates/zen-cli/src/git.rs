@@ -151,8 +151,9 @@ pub fn git_diff(cwd: &Path, mode: DiffMode, color: bool) -> Option<String> {
 }
 
 /// Unquote a git-quoted path (C-style quoting used by `status --porcelain`
-/// when `core.quotepath` is on): handles `\n`, `\t`, `\"`, `\\` and octal
-/// byte escapes (`\303\251` for the UTF-8 bytes of `é`). Octal escapes are
+/// when `core.quotepath` is on): handles `\a`, `\b`, `\f`, `\n`, `\r`,
+/// `\t`, `\v`, `\"`, `\\` and octal byte escapes (`\303\251` for the
+/// UTF-8 bytes of `é`). Octal escapes are
 /// accumulated as bytes and decoded as UTF-8 (lossy if invalid), so a
 /// multi-byte character split across escapes decodes as one character.
 /// Unquoted input is returned unchanged.
@@ -184,8 +185,13 @@ pub(crate) fn unquote_path(p: &str) -> String {
             break;
         };
         match next {
+            b'a' => bytes.push(0x07),
+            b'b' => bytes.push(0x08),
+            b'f' => bytes.push(0x0c),
             b'n' => bytes.push(b'\n'),
+            b'r' => bytes.push(b'\r'),
             b't' => bytes.push(b'\t'),
+            b'v' => bytes.push(0x0b),
             b'"' => bytes.push(b'"'),
             b'\\' => bytes.push(b'\\'),
             b'0'..=b'7' => {
@@ -858,6 +864,17 @@ mod tests {
     }
 
     #[test]
+    fn parse_untracked_decodes_git_control_escapes() {
+        // #433: a file with a carriage return in its name is quoted as
+        // "a\rb.txt" by git; the returned path must hold the real byte.
+        let out = "?? plain.txt\n?? \"a\\rb.txt\"\n";
+        assert_eq!(
+            parse_untracked(out),
+            vec!["plain.txt".to_string(), "a\rb.txt".to_string()]
+        );
+    }
+
+    #[test]
     fn diff_color_flag_adds_ansi() {
         let Some(dir) = init_repo() else { return };
         std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
@@ -1183,6 +1200,19 @@ mod tests {
         assert_eq!(unquote_path("\"a\\tb\""), "a\tb");
         assert_eq!(unquote_path("\"\\\"x\""), "\"x");
         assert_eq!(unquote_path("\"\\\\y\""), "\\y");
+    }
+
+    #[test]
+    fn unquote_path_control_escapes() {
+        // #433: git C-style quoting also escapes \a \b \f \r \v (a file
+        // named e.g. "a\rb.txt" is quoted as "a\rb.txt" in porcelain);
+        // these must decode to the control byte, not stay literal.
+        assert_eq!(unquote_path("\"\\a\""), "\u{7}");
+        assert_eq!(unquote_path("\"\\b\""), "\u{8}");
+        assert_eq!(unquote_path("\"\\f\""), "\u{c}");
+        assert_eq!(unquote_path("\"\\r\""), "\r");
+        assert_eq!(unquote_path("\"\\v\""), "\u{b}");
+        assert_eq!(unquote_path("\"a\\rb\""), "a\rb");
     }
 
     #[test]
