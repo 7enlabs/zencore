@@ -835,10 +835,13 @@ pub async fn mcp_command(
             let mut scopes: Vec<(String, Vec<String>, String)> = Vec::new();
             for scope in ["user", "project", "local"] {
                 let path = mcp_scope_path(scope, cwd, home)?;
-                let names: Vec<String> = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                    .and_then(|v| v.get("mcpServers").and_then(|s| s.as_object()).cloned())
+                // Issue #402: a corrupt config is a hard error, never a
+                // silent "(none)". `read_mcp_file` already reports it as
+                // corrupt (issue #449); reuse it instead of swallowing
+                // every read/parse failure into an empty name list.
+                let root = read_mcp_file(&path)?;
+                let names: Vec<String> = root["mcpServers"]
+                    .as_object()
                     .map(|o| o.keys().cloned().collect())
                     .unwrap_or_default();
                 scopes.push((scope.to_string(), names, path.display().to_string()));
@@ -2105,6 +2108,25 @@ mod tests {
             },
         };
         let err = mcp_command(&cli, &tmp, None, &args).await.unwrap_err();
+        assert!(err.to_string().contains("corrupt"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn mcp_list_reports_corrupt_config() {
+        // Issue #402: a corrupt config must not look like "no servers".
+        // The List branch swallowed every read/parse error into an empty
+        // name list and printed "(none)" for the scope.
+        let tmp = mcp_tmp("list");
+        let p = tmp.join(".zen").join("mcp.json");
+        fs::write(&p, "{oops").unwrap();
+        let home = tmp.join("home");
+        let cli = mcp_cli();
+        let args = crate::cli::McpArgs {
+            command: crate::cli::McpSubcommand::List,
+        };
+        let err = mcp_command(&cli, &tmp, Some(&home), &args)
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("corrupt"), "{err}");
     }
 }
