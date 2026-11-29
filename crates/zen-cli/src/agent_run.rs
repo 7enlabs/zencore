@@ -1858,7 +1858,7 @@ pub fn expand_slash_prompt_cmd(
         allow_shell: Some(&gate),
     };
     Ok(
-        match zen_ext::expand_slash_prompt(prompt, cwd, home, cfg.folder_trusted, &ectx) {
+        match zen_ext::expand_slash_prompt(prompt, cwd, home, cfg.folder_trusted, &ectx)? {
             Some((mut cmd, text)) => {
                 // In an untrusted folder, slash commands defined under
                 // .zen lose their tool allow-list: a cloned repository must
