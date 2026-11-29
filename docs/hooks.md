@@ -53,7 +53,7 @@ Field reference per hook entry:
 | `type` | yes | Must be `"command"`. Other types are ignored. |
 | `command` | yes | Shell command run via `bash -c` - **unless** `args` is set, in which case the program is exec'd directly with no shell. |
 | `args` | no | Array of arguments; bypasses the shell (no expansion, no injection). |
-| `timeout` | no | Seconds before the hook is killed (default `60`). Timed-out output is discarded and never blocks, unless `onFailure` is `"block"`. |
+| `timeout` | no | Seconds before the hook is killed. Accepts an integer, a float (`30.5` → 30s), or a string (`"30"`, `"30.5"`). Default `60` when absent; an unparseable value (e.g. `"30s"`, `0`, a negative number) falls back to `60` with a warning. Maximum `300` — larger values are clamped to `300` with a warning. Timed-out output is discarded and never blocks, unless `onFailure` is `"block"`. |
 | `onFailure` | no | `"block"`: a spawn failure or timeout blocks the event (with the error as the reason) instead of being a non-blocking error. Default: ignore. |
 
 Global switches:

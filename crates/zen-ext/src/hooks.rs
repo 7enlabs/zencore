@@ -13,6 +13,60 @@ use zen_core::{HookEvent, HookOutcome, HookRunner, PermissionDecision, Permissio
 
 pub const HOOK_OUTPUT_LIMIT: usize = 10_000;
 
+/// Default hook timeout in seconds (docs/hooks.md) when `timeout` is
+/// absent or unparseable (issue #421).
+pub const HOOK_TIMEOUT_DEFAULT_SECS: u64 = 60;
+
+/// Maximum hook timeout in seconds (issue #421, docs/hooks.md): a
+/// larger value is clamped to this with a warning, so a misconfigured
+/// hook cannot hang a turn for a day.
+pub const HOOK_TIMEOUT_MAX_SECS: u64 = 300;
+
+/// Resolve a hook `timeout` value to seconds (issue #421). Accepts an
+/// integer, a float (`30.5` → 30s, truncated), or a string holding
+/// either (`"30"`, `"30.5"`). Returns the seconds plus a warning to
+/// print, if any: an unparseable value (string that is not a number,
+/// zero, negative, fractional below one second, boolean, object)
+/// falls back to [`HOOK_TIMEOUT_DEFAULT_SECS`], and a value above
+/// [`HOOK_TIMEOUT_MAX_SECS`] is clamped to it. A missing value is the
+/// normal default and warns nothing.
+fn resolve_hook_timeout(value: Option<&Value>) -> (u64, Option<String>) {
+    let Some(v) = value else {
+        return (HOOK_TIMEOUT_DEFAULT_SECS, None);
+    };
+    let parsed: Option<u64> = match v {
+        Value::Number(n) => n.as_u64().filter(|t| *t > 0).or_else(|| {
+            n.as_f64()
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map(|f| f as u64)
+                .filter(|t| *t > 0)
+        }),
+        Value::String(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f as u64)
+            .filter(|t| *t > 0),
+        _ => None,
+    };
+    match parsed {
+        Some(t) if t > HOOK_TIMEOUT_MAX_SECS => (
+            HOOK_TIMEOUT_MAX_SECS,
+            Some(format!(
+                "timeout {t}s exceeds the maximum {HOOK_TIMEOUT_MAX_SECS}s; clamping"
+            )),
+        ),
+        Some(t) => (t, None),
+        None => (
+            HOOK_TIMEOUT_DEFAULT_SECS,
+            Some(format!(
+                "unparseable timeout {v}; using the default {HOOK_TIMEOUT_DEFAULT_SECS}s"
+            )),
+        ),
+    }
+}
+
 /// Bytes retained per hook output stream (#391). `cap_output` counts chars,
 /// and one char is up to 4 bytes in UTF-8, so `HOOK_OUTPUT_LIMIT * 4` bytes
 /// hold any output of at most `HOOK_OUTPUT_LIMIT` chars unchanged; the +1
@@ -116,11 +170,13 @@ impl CommandHooks {
                         .filter_map(|a| a.as_str().map(str::to_string))
                         .collect::<Vec<_>>()
                 });
-                let timeout_secs = h
-                    .get("timeout")
-                    .and_then(|t| t.as_u64())
-                    .filter(|t| *t > 0)
-                    .unwrap_or(60);
+                // Issue #421: accept integer, float, and string
+                // timeouts; warn instead of silently defaulting, and
+                // clamp to the documented maximum.
+                let (timeout_secs, timeout_warning) = resolve_hook_timeout(h.get("timeout"));
+                if let Some(w) = timeout_warning {
+                    eprintln!("zen: warning: hook '{command}': {w}");
+                }
                 let on_failure = match h.get("onFailure").and_then(|v| v.as_str()) {
                     Some(s) if s.eq_ignore_ascii_case("block") => OnFailure::Block,
                     _ => OnFailure::Ignore,
@@ -1445,6 +1501,70 @@ mod tests {
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].timeout_secs, 60);
         assert_eq!(specs[0].on_failure, OnFailure::Ignore);
+    }
+
+    // Issue #421: `timeout` accepts integer, float, and string forms
+    // (`"30"`, `30.5`); unparseable values fall back to the 60s
+    // default with a warning; values above the documented maximum are
+    // clamped to it with a warning.
+    #[test]
+    fn issue_421_timeout_string_and_float_forms_parse() {
+        assert_eq!(resolve_hook_timeout(Some(&json!("30"))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!("30.5"))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(30.5))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(30))).0, 30);
+        assert_eq!(resolve_hook_timeout(Some(&json!(" 45 "))).0, 45);
+    }
+
+    #[test]
+    fn issue_421_timeout_missing_defaults_silently() {
+        let (secs, warning) = resolve_hook_timeout(None);
+        assert_eq!(secs, 60);
+        assert!(warning.is_none(), "a missing timeout is the normal default");
+    }
+
+    #[test]
+    fn issue_421_timeout_unparseable_falls_back_with_warning() {
+        for v in [
+            json!("abc"),
+            json!("30s"),
+            json!(0),
+            json!(-5),
+            json!(0.5),
+            json!(true),
+            json!(null),
+            json!({"x": 1}),
+        ] {
+            let (secs, warning) = resolve_hook_timeout(Some(&v));
+            assert_eq!(secs, 60, "unparseable timeout {v} must fall back to 60s");
+            assert!(warning.is_some(), "unparseable timeout {v} must warn");
+        }
+    }
+
+    #[test]
+    fn issue_421_timeout_above_max_is_clamped_with_warning() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(86400)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "clamping to the maximum must warn");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(300)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_none(), "exactly the maximum needs no warning");
+    }
+
+    #[tokio::test]
+    async fn issue_421_timeout_string_form_reaches_the_spec() {
+        let tmp = TempDir::new();
+        let r = runner(
+            json!({"Stop": [{"hooks": [
+                {"type": "command", "command": "true", "timeout": "30"},
+                {"type": "command", "command": "false", "timeout": 86400}
+            ]}]}),
+            tmp.path(),
+        );
+        let specs = r.matching_specs(HookEvent::Stop, "");
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].timeout_secs, 30);
+        assert_eq!(specs[1].timeout_secs, 300);
     }
 
     #[tokio::test]

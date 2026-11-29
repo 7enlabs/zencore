@@ -12,7 +12,10 @@ pub use commands::{
     discover_custom_commands_with_warnings, discover_slash_commands, expand_command,
     expand_slash_prompt, find_slash_command, split_args,
 };
-pub use hooks::{CommandHookSpec, CommandHooks, HOOK_OUTPUT_LIMIT, OnFailure, matches_target};
+pub use hooks::{
+    CommandHookSpec, CommandHooks, HOOK_OUTPUT_LIMIT, HOOK_TIMEOUT_DEFAULT_SECS,
+    HOOK_TIMEOUT_MAX_SECS, OnFailure, matches_target,
+};
 pub use memory::{
     MANAGED_MEMORY_PATH, MAX_IMPORT_DEPTH, MemoryFile, append_memory_note,
     detect_import_candidates, detect_import_candidates_with_root, memories_report,
