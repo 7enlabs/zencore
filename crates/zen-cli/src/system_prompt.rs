@@ -279,7 +279,7 @@ mod tests {
             "json",
             "--bare",
         ]);
-        let p = build_system_prompt(&c, Path::new("/tmp"), None).unwrap();
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
         assert!(!p.contains("Output format"));
     }
 
@@ -292,7 +292,7 @@ mod tests {
         let missing = std::env::temp_dir().join("zen_no_such_schema_462.json");
         let missing = missing.to_str().unwrap();
         let c = cli(&["--json-schema", missing, "--bare"]);
-        let p = build_system_prompt(&c, Path::new("/tmp"), None).unwrap();
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
         assert!(!p.contains("Output format"));
     }
 
@@ -303,7 +303,7 @@ mod tests {
         let path = dir.join("schema.json");
         std::fs::write(&path, "{\"type\": \"object\"}").unwrap();
         let c = cli(&["--json-schema", path.to_str().unwrap(), "--bare"]);
-        let p = build_system_prompt(&c, Path::new("/tmp"), None).unwrap();
+        let p = build_system_prompt(&c, Path::new("/tmp"), None, &[]).unwrap();
         assert!(p.contains("Output format"));
         assert!(p.contains("\"type\": \"object\""));
         std::fs::remove_dir_all(&dir).ok();
