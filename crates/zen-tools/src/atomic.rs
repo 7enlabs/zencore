@@ -53,9 +53,11 @@ fn create_temp(dir: &Path, name: &std::ffi::OsStr) -> io::Result<(PathBuf, File)
 
 /// Windows-only: clear the read-only flag on `path` so a rename can
 /// replace it. `set_readonly(false)` would make a file world-writable
-/// on Unix, so this helper only exists on Windows; the lint allow
-/// below documents exactly that.
-#[cfg(windows)]
+/// on Unix, so this helper is only *called* on Windows; it is compiled
+/// on Linux test builds too so the direct test below can exercise it
+/// where the mutants gate runs.
+#[cfg(any(windows, test))]
+// floor-guard: Windows rename over a read-only destination needs set_readonly(false); the call site is cfg(windows), so Unix files are never touched
 #[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly(path: &Path) {
     if let Ok(m) = fs::metadata(path) {
@@ -65,6 +67,24 @@ fn clear_readonly(path: &Path) {
             let _ = fs::set_permissions(path, perms);
         }
     }
+}
+
+/// Pure decision for the Windows rename retry: the rename failed because
+/// the destination is read-only, which surfaces as `PermissionDenied`.
+/// The Windows gate lives at the call sites, so this helper is
+/// platform-independent and unit-testable on Linux, where the mutants
+/// gate runs.
+fn is_permission_denied(kind: io::ErrorKind) -> bool {
+    kind == io::ErrorKind::PermissionDenied
+}
+
+/// Pure decision for the Windows in-place fallback: the rename failed
+/// and could not be retried, so on Windows a `PermissionDenied` failure
+/// falls back to writing the target in place instead of failing. The
+/// Windows gate is a parameter so the decision is unit-testable on
+/// Linux, where the mutants gate runs.
+fn should_write_in_place(is_windows: bool, kind: io::ErrorKind) -> bool {
+    is_windows && is_permission_denied(kind)
 }
 
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<Option<String>> {
@@ -121,7 +141,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<Option<String>> {
             // file already carries the target's old permissions, so
             // the flag comes back with the rename.
             #[cfg(windows)]
-            if e.kind() == io::ErrorKind::PermissionDenied {
+            if is_permission_denied(e.kind()) {
                 clear_readonly(&target);
                 if fs::rename(&tmp, &target).is_ok() {
                     sync_dir(&dir);
@@ -129,7 +149,7 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<Option<String>> {
                 }
             }
             let _ = fs::remove_file(&tmp);
-            if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied {
+            if should_write_in_place(cfg!(windows), e.kind()) {
                 fs::write(&target, data)?;
                 return Ok(Some(format!(
                     "note: could not replace {} atomically ({}); wrote it in place instead",
@@ -300,6 +320,7 @@ mod tests {
     // `set_readonly(false)` below only restores a temp file before
     // deleting it; on Unix it would make the temp file world-writable
     // for a moment, which is harmless here but clippy still flags it.
+    // floor-guard: test-only cleanup restores writability before deleting the temp file; harmless on Unix
     #[allow(clippy::permissions_set_readonly_false)]
     #[test]
     fn replaces_readonly_target() {
@@ -316,5 +337,43 @@ mod tests {
         perms.set_readonly(false);
         fs::set_permissions(&f, perms).unwrap();
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #400: direct test for `clear_readonly` (mutants gate): create a
+    /// read-only file, clear the flag, assert it is writable again.
+    /// Runs on all platforms so the mutant is killed where the gate runs.
+    #[test]
+    fn clear_readonly_clears_readonly_flag() {
+        let d = tmpdir("clear-ro");
+        let f = d.join("cfg.json");
+        fs::write(&f, b"old").unwrap();
+        let mut perms = fs::metadata(&f).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&f, perms).unwrap();
+        assert!(fs::metadata(&f).unwrap().permissions().readonly());
+        clear_readonly(&f);
+        assert!(!fs::metadata(&f).unwrap().permissions().readonly());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// #400: the retry decision is `PermissionDenied` only.
+    #[test]
+    fn is_permission_denied_matches_only_permission_denied() {
+        assert!(is_permission_denied(io::ErrorKind::PermissionDenied));
+        assert!(!is_permission_denied(io::ErrorKind::NotFound));
+        assert!(!is_permission_denied(io::ErrorKind::AlreadyExists));
+        assert!(!is_permission_denied(io::ErrorKind::InvalidInput));
+    }
+
+    /// #400: the in-place fallback runs on Windows + `PermissionDenied` only.
+    #[test]
+    fn should_write_in_place_matches_only_windows_permission_denied() {
+        assert!(should_write_in_place(true, io::ErrorKind::PermissionDenied));
+        assert!(!should_write_in_place(
+            false,
+            io::ErrorKind::PermissionDenied
+        ));
+        assert!(!should_write_in_place(true, io::ErrorKind::NotFound));
+        assert!(!should_write_in_place(false, io::ErrorKind::NotFound));
     }
 }
