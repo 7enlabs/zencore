@@ -649,6 +649,17 @@ mod tests {
     // Issue #415: `a/b.md` and a file literally named `a:b.md` map to
     // the same command name `a:b`; the collision must be reported
     // (naming both files) instead of silently shadowing one of them.
+    //
+    // Unix-only: `:` is illegal in a Windows filename, so this fixture
+    // cannot exist as a real file on Windows. Worse, the write of
+    // `a:b.md` does not fail there: `a` is a directory by then (created
+    // by the first write), so the write lands as an NTFS alternate data
+    // stream on that directory, which directory enumeration never sees.
+    // Discovery then finds only `a/b.md` and reports 0 collisions — the
+    // Windows CI failure (expected 1 warning, got 0). The warning path
+    // itself stays covered on Windows by
+    // `issue_415_project_override_of_user_command_is_reported` below.
+    #[cfg(not(windows))]
     #[test]
     fn issue_415_colon_filename_collision_is_reported() {
         let tmp = TempDir::new();
