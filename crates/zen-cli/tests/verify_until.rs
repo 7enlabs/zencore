@@ -358,6 +358,14 @@ async fn json_schema_bad_path_fails_fast_before_model_call() {
     assert_eq!(code, 4, "stderr: {}", stderr);
     assert!(stderr.contains("--json-schema"), "stderr: {}", stderr);
     assert!(stderr.contains("missing-schema.json"), "stderr: {}", stderr);
+    // Issue #462: in JSON mode the prompt build must stay quiet and
+    // defer to the load check below; a warning here would mean the
+    // prompt build pre-empted the exit-4 path.
+    assert!(
+        !stderr.contains("ignoring --json-schema"),
+        "stderr: {}",
+        stderr
+    );
     let result = last_result(&stdout);
     assert_eq!(result["is_error"], true, "stdout: {}", stdout);
     assert!(
@@ -404,6 +412,9 @@ async fn json_schema_ignored_in_text_mode() {
         "stderr: {}",
         stderr
     );
+    // Issue #462: the unreadable path must also warn loudly from the
+    // prompt build, not just from the post-run check above.
+    assert!(stderr.contains("cannot read schema"), "stderr: {}", stderr);
     assert!(stdout.contains("hi"), "stdout: {}", stdout);
     assert_eq!(server.finish().await.len(), 1);
 }
