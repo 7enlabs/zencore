@@ -485,17 +485,54 @@ impl CustomCommand {
 
     pub fn expand_in(&self, args: &str, base: &Path) -> Result<String> {
         let parts: Vec<&str> = args.split_whitespace().collect();
-        let mut body = self.body.clone();
-
-        for i in 1..=9usize {
-            let slot = if i <= parts.len() { parts[i - 1] } else { "" };
-            body = body.replace(&format!("${}", i), slot);
-        }
-
-        body = body.replace("$ARGUMENTS", args);
+        let body = expand_positional(&self.body, &parts, args);
 
         expand_file_refs(&body, base)
     }
+}
+
+/// Substitute `$1`..`$N` and `$ARGUMENTS` in a single left-to-right pass
+/// over the command body.
+///
+/// Positional placeholders are `$` followed by one or more digits; the
+/// longest digit run wins, so `$10` is the tenth argument, never the
+/// first argument plus a literal `0`. A placeholder past the supplied
+/// arguments expands to empty. `$0` is not a placeholder and is left
+/// untouched. Text substituted in from an argument is copied verbatim
+/// and never re-scanned, so a `$2` inside an argument stays literal.
+/// `$` not followed by digits or `ARGUMENTS` is left as-is.
+fn expand_positional(body: &str, parts: &[&str], args: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < body.len() {
+        if body.as_bytes()[i] != b'$' {
+            let ch = body[i..].chars().next().unwrap_or('$');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let rest = &body[i + 1..];
+        if let Some(after) = rest.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            i = body.len() - after.len();
+            continue;
+        }
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && let Ok(n) = digits.parse::<usize>()
+            && n >= 1
+        {
+            out.push_str(parts.get(n - 1).copied().unwrap_or(""));
+            i += 1 + digits.len();
+            continue;
+        }
+        // Otherwise (`$0`, an unparsable run, or no digits at all): keep
+        // the `$` literal and let the following characters be copied as
+        // ordinary text on the next passes.
+        out.push('$');
+        i += 1;
+    }
+    out
 }
 
 fn split_frontmatter(raw: &str) -> (HashMap<String, Value>, &str) {
@@ -1552,6 +1589,31 @@ mod tests {
         let cmd = CustomCommand::parse("echo", "you said: $ARGUMENTS").unwrap();
         let out = cmd.expand("hello world").unwrap();
         assert_eq!(out, "you said: hello world");
+    }
+
+    #[test]
+    fn issue_439_dollar_ten_not_corrupted_by_dollar_one() {
+        let cmd = CustomCommand::parse("tenth", "tenth: $10, first: $1").unwrap();
+        let out = cmd
+            .expand("one two three four five six seven eight nine TEN")
+            .unwrap();
+        assert_eq!(out, "tenth: TEN, first: one");
+    }
+
+    #[test]
+    fn issue_439_slot_replacement_text_not_rescanned() {
+        // $1 is replaced by "$2"; the "$2" coming from the argument must
+        // stay literal instead of being expanded again (to "").
+        let cmd = CustomCommand::parse("echo", "got: $1").unwrap();
+        let out = cmd.expand("$2").unwrap();
+        assert_eq!(out, "got: $2");
+    }
+
+    #[test]
+    fn issue_439_missing_high_slot_expands_empty() {
+        let cmd = CustomCommand::parse("echo", "x$10y and $1").unwrap();
+        let out = cmd.expand("a b").unwrap();
+        assert_eq!(out, "xy and a");
     }
 
     #[test]
