@@ -571,6 +571,35 @@ mod tests {
     }
 
     #[test]
+    fn is_file_tag_at_trailing_lt_is_not_a_tag() {
+        // Regression for PR #610 mutation at mentions.rs:247 (`<` -> `<=`
+        // in the `/` guard): a `<` as the very last byte must not be a
+        // file tag, and must not read past the end of the input. With the
+        // mutant, `bytes[j]` is evaluated at `j == bytes.len()` and
+        // panics.
+        assert!(!is_file_tag_at(b"<", 0));
+        assert!(!is_file_tag_at(b"a <", 2));
+        assert!(!is_file_tag_at(b"a </", 2));
+        assert_eq!(neutralize_file_tags("a <"), "a <");
+        assert_eq!(neutralize_file_tags("a </"), "a </");
+    }
+
+    #[test]
+    fn is_file_tag_at_file_word_at_end_of_input_is_a_tag() {
+        // Regression for PR #610 mutation at mentions.rs:250 (`>` -> `>=`
+        // in the length guard): the word `file` ending exactly at the end
+        // of the input is still a file tag (the terminator is end of
+        // input). With the mutant, `<file` / `</file` at the end is missed
+        // and left unneutralized.
+        assert!(is_file_tag_at(b"<file", 0));
+        assert!(is_file_tag_at(b"</file", 0));
+        assert!(is_file_tag_at(b"<FILE", 0));
+        assert_eq!(neutralize_file_tags("x<file"), "x<\\file");
+        assert_eq!(neutralize_file_tags("x</file"), "x<\\/file");
+        assert_eq!(neutralize_file_tags("x<FILE"), "x<\\FILE");
+    }
+
+    #[test]
     fn expand_glob_multi() {
         let cwd = tmpdir("exp2");
         write(&cwd, "a.test.ts", "t1");
