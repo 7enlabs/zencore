@@ -503,35 +503,33 @@ impl CustomCommand {
 /// `$` not followed by digits or `ARGUMENTS` is left as-is.
 fn expand_positional(body: &str, parts: &[&str], args: &str) -> String {
     let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < body.len() {
-        if body.as_bytes()[i] != b'$' {
-            let ch = body[i..].chars().next().unwrap_or('$');
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let rest = &body[i + 1..];
-        if let Some(after) = rest.strip_prefix("ARGUMENTS") {
+    let mut rest = body;
+    // Advance through `rest` by re-slicing past each `$` instead of
+    // tracking a byte index: every branch below strictly shortens `rest`,
+    // so no arithmetic mutant can stall the scan in an endless loop.
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
             out.push_str(args);
-            i = body.len() - after.len();
+            rest = tail;
             continue;
         }
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
         if !digits.is_empty()
             && let Ok(n) = digits.parse::<usize>()
             && n >= 1
         {
             out.push_str(parts.get(n - 1).copied().unwrap_or(""));
-            i += 1 + digits.len();
+            rest = &after[digits.len()..];
             continue;
         }
         // Otherwise (`$0`, an unparsable run, or no digits at all): keep
         // the `$` literal and let the following characters be copied as
         // ordinary text on the next passes.
         out.push('$');
-        i += 1;
+        rest = after;
     }
+    out.push_str(rest);
     out
 }
 
@@ -600,35 +598,34 @@ fn expand_file_refs_in_line(line: &str, base: &Path) -> String {
         return line.to_string();
     }
     let mut out = String::with_capacity(line.len());
-    let mut rest = line;
-    while !rest.is_empty() {
-        let ws_len: usize = rest
-            .chars()
-            .take_while(|c| c.is_whitespace())
-            .map(char::len_utf8)
-            .sum();
-        out.push_str(&rest[..ws_len]);
-        rest = &rest[ws_len..];
-        if rest.is_empty() {
-            break;
-        }
-        let tok_len: usize = rest
-            .chars()
-            .take_while(|c| !c.is_whitespace())
-            .map(char::len_utf8)
-            .sum();
-        let token = &rest[..tok_len];
-        if let Some(path) = token.strip_prefix('@')
-            && !path.is_empty()
-            && let Some(content) = read_ref(path, base)
-        {
-            out.push_str(&content);
+    let mut token = String::new();
+    // Walk the line one char at a time, flushing each maximal
+    // non-whitespace run as a token: no byte index is tracked, so no
+    // arithmetic mutant can stall the scan in an endless loop.
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            push_expanded_token(&mut out, &token, base);
+            token.clear();
+            out.push(ch);
         } else {
-            out.push_str(token);
+            token.push(ch);
         }
-        rest = &rest[tok_len..];
     }
+    push_expanded_token(&mut out, &token, base);
     out
+}
+
+/// Push `token` to `out`, inlining the file it references when it is a
+/// resolvable `@ref`; otherwise copy the token verbatim.
+fn push_expanded_token(out: &mut String, token: &str, base: &Path) {
+    if let Some(path) = token.strip_prefix('@')
+        && !path.is_empty()
+        && let Some(content) = read_ref(path, base)
+    {
+        out.push_str(&content);
+    } else {
+        out.push_str(token);
+    }
 }
 
 fn read_ref(path: &str, base: &Path) -> Option<String> {
@@ -1638,9 +1635,9 @@ mod tests {
     #[test]
     fn issue_439_literal_dollar_zero_at_start_stays_literal() {
         // `$0` is not a placeholder: the `$` is kept literal and the
-        // scan must advance past it (commands.rs:533). A `+=` -> `-=`
-        // mutant panics here on `i -= 1` at `i == 0`, and a `+=` -> `*=`
-        // mutant re-reads the same `$` forever.
+        // scan must advance past it. The old index loop hung here when
+        // its `+=` was mutated; the rewrite advances the `rest` slice
+        // instead, so a mutant can only produce a wrong string.
         let cmd = CustomCommand::parse("echo", "$0 costs $1").unwrap();
         let out = cmd.expand("five").unwrap();
         assert_eq!(out, "$0 costs five");
@@ -1650,8 +1647,8 @@ mod tests {
     fn issue_439_bare_dollar_mid_body_stays_literal() {
         // A bare `$` (no digits, not `$ARGUMENTS`) is kept literal and
         // the scan must advance past it, so the following `$1` still
-        // expands. Both `+=` mutants at commands.rs:533 loop forever
-        // on this input instead of advancing.
+        // expands. The old index loop hung here when its `+=` was
+        // mutated instead of advancing.
         let cmd = CustomCommand::parse("echo", "cost: $ and $1").unwrap();
         let out = cmd.expand("five").unwrap();
         assert_eq!(out, "cost: $ and five");
