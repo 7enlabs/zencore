@@ -265,14 +265,15 @@ fn neutralize_file_tags(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut out = String::with_capacity(content.len());
     let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<' && is_file_tag_at(bytes, i) {
+    // for-loop over the bytes: there is no manual index increment for a
+    // mutant to rewrite, so the `i += 1` -> `i *= 1` timeout mutant from
+    // PR #610 (which froze at i == 0 forever) cannot exist here.
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' && is_file_tag_at(bytes, i) {
             out.push_str(&content[start..=i]);
             out.push('\\');
             start = i + 1;
         }
-        i += 1;
     }
     out.push_str(&content[start..]);
     out
