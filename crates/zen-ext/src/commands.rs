@@ -324,13 +324,21 @@ fn substitute_args(body: &str, args: &str) -> Result<(String, bool), SplitArgsEr
             continue;
         }
         if let Some(tail) = segment.strip_prefix("ARGUMENTS") {
-            if let Some(idx_part) = tail.strip_prefix('[')
-                && let Some(close) = idx_part.find(']')
-                && let Ok(i) = idx_part[..close].trim().parse::<usize>()
-            {
-                out.push_str(&nth(i));
-                used = true;
-                out.push_str(&idx_part[close + 1..]);
+            if let Some(idx_part) = tail.strip_prefix('[') {
+                if let Some(close) = idx_part.find(']')
+                    && let Ok(i) = idx_part[..close].trim().parse::<usize>()
+                {
+                    out.push_str(&nth(i));
+                    used = true;
+                    out.push_str(&idx_part[close + 1..]);
+                    continue;
+                }
+                // Issue #405: a malformed `$ARGUMENTS[...]` stays
+                // literally unexpanded instead of falling through to the
+                // full-args expansion, which would emit the args and then
+                // the literal bracket text too.
+                out.push('$');
+                out.push_str(segment);
                 continue;
             }
             out.push_str(args);
@@ -788,6 +796,38 @@ mod tests {
             "Review this.\n\nARGUMENTS: src/a.rs"
         );
         assert_eq!(expand_command(&cmd("Plain"), "", &c).unwrap(), "Plain");
+    }
+
+    #[test]
+    fn c5_2_malformed_arguments_index_stays_literal() {
+        // Issue #405: a malformed `$ARGUMENTS[...]` used to expand to
+        // the full args plus the literal bracket text. It now stays
+        // literally unexpanded so the typo is visible instead of
+        // silently corrupting the expansion; the args still reach the
+        // model through the no-placeholder fallback.
+        let t = TempDir::new();
+        let c = ctx(t.path());
+        assert_eq!(
+            expand_command(&cmd("do $ARGUMENTS[one] now"), "a b", &c).unwrap(),
+            "do $ARGUMENTS[one] now\n\nARGUMENTS: a b"
+        );
+        assert_eq!(
+            expand_command(&cmd("do $ARGUMENTS[1 now"), "a b", &c).unwrap(),
+            "do $ARGUMENTS[1 now\n\nARGUMENTS: a b"
+        );
+        assert_eq!(
+            expand_command(&cmd("do $ARGUMENTS[] now"), "a b", &c).unwrap(),
+            "do $ARGUMENTS[] now\n\nARGUMENTS: a b"
+        );
+        // A valid index and plain `$ARGUMENTS` still expand as before.
+        assert_eq!(
+            expand_command(&cmd("do $ARGUMENTS[1] now"), "a b", &c).unwrap(),
+            "do b now"
+        );
+        assert_eq!(
+            expand_command(&cmd("do $ARGUMENTS now"), "a b", &c).unwrap(),
+            "do a b now"
+        );
     }
 
     #[test]
