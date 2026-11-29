@@ -485,17 +485,52 @@ impl CustomCommand {
 
     pub fn expand_in(&self, args: &str, base: &Path) -> Result<String> {
         let parts: Vec<&str> = args.split_whitespace().collect();
-        let mut body = self.body.clone();
-
-        for i in 1..=9usize {
-            let slot = if i <= parts.len() { parts[i - 1] } else { "" };
-            body = body.replace(&format!("${}", i), slot);
-        }
-
-        body = body.replace("$ARGUMENTS", args);
+        let body = expand_positional(&self.body, &parts, args);
 
         expand_file_refs(&body, base)
     }
+}
+
+/// Substitute `$1`..`$N` and `$ARGUMENTS` in a single left-to-right pass
+/// over the command body.
+///
+/// Positional placeholders are `$` followed by one or more digits; the
+/// longest digit run wins, so `$10` is the tenth argument, never the
+/// first argument plus a literal `0`. A placeholder past the supplied
+/// arguments expands to empty. `$0` is not a placeholder and is left
+/// untouched. Text substituted in from an argument is copied verbatim
+/// and never re-scanned, so a `$2` inside an argument stays literal.
+/// `$` not followed by digits or `ARGUMENTS` is left as-is.
+fn expand_positional(body: &str, parts: &[&str], args: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    // Advance through `rest` by re-slicing past each `$` instead of
+    // tracking a byte index: every branch below strictly shortens `rest`,
+    // so no arithmetic mutant can stall the scan in an endless loop.
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        if let Some(tail) = after.strip_prefix("ARGUMENTS") {
+            out.push_str(args);
+            rest = tail;
+            continue;
+        }
+        let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty()
+            && let Ok(n) = digits.parse::<usize>()
+            && n >= 1
+        {
+            out.push_str(parts.get(n - 1).copied().unwrap_or(""));
+            rest = &after[digits.len()..];
+            continue;
+        }
+        // Otherwise (`$0`, an unparsable run, or no digits at all): keep
+        // the `$` literal and let the following characters be copied as
+        // ordinary text on the next passes.
+        out.push('$');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn split_frontmatter(raw: &str) -> (HashMap<String, Value>, &str) {
@@ -549,30 +584,48 @@ fn expand_file_refs(body: &str, base: &Path) -> Result<String> {
         if i > 0 {
             out.push('\n');
         }
-        let mut rebuilt: Vec<String> = Vec::new();
-        let leading_ws = line.len() - line.trim_start().len();
-        let (indent, rest) = line.split_at(leading_ws);
-        if rest.starts_with('@') && !rest.trim()[1..].contains(' ') {
-            let path = rest.trim()[1..].trim();
-            if let Some(content) = read_ref(path, base) {
-                out.push_str(indent);
-                out.push_str(&content);
-                continue;
-            }
-        }
-        for token in line.split_whitespace() {
-            if let Some(path) = token.strip_prefix('@')
-                && !path.is_empty()
-                && let Some(content) = read_ref(path, base)
-            {
-                rebuilt.push(content);
-                continue;
-            }
-            rebuilt.push(token.to_string());
-        }
-        out.push_str(&rebuilt.join(" "));
+        out.push_str(&expand_file_refs_in_line(line, base));
     }
     Ok(out)
+}
+
+/// Replace resolvable `@ref` tokens in a line in place, copying every
+/// other character — including all whitespace — verbatim. Lines with no
+/// `@` are returned unchanged, so multiple spaces, tabs and aligned
+/// columns in a command body survive expansion.
+fn expand_file_refs_in_line(line: &str, base: &Path) -> String {
+    if !line.contains('@') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut token = String::new();
+    // Walk the line one char at a time, flushing each maximal
+    // non-whitespace run as a token: no byte index is tracked, so no
+    // arithmetic mutant can stall the scan in an endless loop.
+    for ch in line.chars() {
+        if ch.is_whitespace() {
+            push_expanded_token(&mut out, &token, base);
+            token.clear();
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    push_expanded_token(&mut out, &token, base);
+    out
+}
+
+/// Push `token` to `out`, inlining the file it references when it is a
+/// resolvable `@ref`; otherwise copy the token verbatim.
+fn push_expanded_token(out: &mut String, token: &str, base: &Path) {
+    if let Some(path) = token.strip_prefix('@')
+        && !path.is_empty()
+        && let Some(content) = read_ref(path, base)
+    {
+        out.push_str(&content);
+    } else {
+        out.push_str(token);
+    }
 }
 
 fn read_ref(path: &str, base: &Path) -> Option<String> {
@@ -1552,6 +1605,85 @@ mod tests {
         let cmd = CustomCommand::parse("echo", "you said: $ARGUMENTS").unwrap();
         let out = cmd.expand("hello world").unwrap();
         assert_eq!(out, "you said: hello world");
+    }
+
+    #[test]
+    fn issue_439_dollar_ten_not_corrupted_by_dollar_one() {
+        let cmd = CustomCommand::parse("tenth", "tenth: $10, first: $1").unwrap();
+        let out = cmd
+            .expand("one two three four five six seven eight nine TEN")
+            .unwrap();
+        assert_eq!(out, "tenth: TEN, first: one");
+    }
+
+    #[test]
+    fn issue_439_slot_replacement_text_not_rescanned() {
+        // $1 is replaced by "$2"; the "$2" coming from the argument must
+        // stay literal instead of being expanded again (to "").
+        let cmd = CustomCommand::parse("echo", "got: $1").unwrap();
+        let out = cmd.expand("$2").unwrap();
+        assert_eq!(out, "got: $2");
+    }
+
+    #[test]
+    fn issue_439_missing_high_slot_expands_empty() {
+        let cmd = CustomCommand::parse("echo", "x$10y and $1").unwrap();
+        let out = cmd.expand("a b").unwrap();
+        assert_eq!(out, "xy and a");
+    }
+
+    #[test]
+    fn issue_439_literal_dollar_zero_at_start_stays_literal() {
+        // `$0` is not a placeholder: the `$` is kept literal and the
+        // scan must advance past it. The old index loop hung here when
+        // its `+=` was mutated; the rewrite advances the `rest` slice
+        // instead, so a mutant can only produce a wrong string.
+        let cmd = CustomCommand::parse("echo", "$0 costs $1").unwrap();
+        let out = cmd.expand("five").unwrap();
+        assert_eq!(out, "$0 costs five");
+    }
+
+    #[test]
+    fn issue_439_bare_dollar_mid_body_stays_literal() {
+        // A bare `$` (no digits, not `$ARGUMENTS`) is kept literal and
+        // the scan must advance past it, so the following `$1` still
+        // expands. The old index loop hung here when its `+=` was
+        // mutated instead of advancing.
+        let cmd = CustomCommand::parse("echo", "cost: $ and $1").unwrap();
+        let out = cmd.expand("five").unwrap();
+        assert_eq!(out, "cost: $ and five");
+    }
+
+    #[test]
+    fn issue_443_whitespace_preserved_on_non_ref_lines() {
+        let body = "a  b\tc\n  indented   x  y\ncol1    col2\tcol3";
+        let cmd = CustomCommand::parse("keep", body).unwrap();
+        let out = cmd.expand("").unwrap();
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn issue_443_ref_replacement_keeps_surrounding_spacing() {
+        let tmp = std::env::temp_dir().join(format!("zen_cmd_443_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("data.txt"), "inline-content").unwrap();
+
+        let cmd = CustomCommand::parse("show", "data:   @data.txt\t end").unwrap();
+        let out = cmd.expand_in("", &tmp).unwrap();
+        assert_eq!(out, "data:   inline-content\t end");
+    }
+
+    #[test]
+    fn issue_443_whole_line_ref_with_indent_still_inlines() {
+        let tmp = std::env::temp_dir().join(format!("zen_cmd_443b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("data.txt"), "inline-content").unwrap();
+
+        let cmd = CustomCommand::parse("show", "  @data.txt").unwrap();
+        let out = cmd.expand_in("", &tmp).unwrap();
+        assert_eq!(out, "  inline-content");
     }
 
     #[test]
