@@ -575,7 +575,12 @@ fn normalize(p: &Path) -> PathBuf {
     for comp in p.components() {
         match comp {
             std::path::Component::ParentDir => {
-                if !out.pop() {
+                // Issue #417: `..` past the filesystem root is a no-op
+                // (`/../etc` is `/etc`); `PathBuf::pop` on `/` returns
+                // false, so the old code pushed a literal `..` and the
+                // same file reached via two spellings deduped apart.
+                // A relative path keeps its leading `..`s.
+                if !out.pop() && !p.is_absolute() {
                     out.push("..");
                 }
             }
@@ -879,6 +884,22 @@ mod tests {
 
         assert_eq!(files.last().unwrap().1.trim(), "sub memory");
         assert!(!names.is_empty());
+    }
+
+    // Issue #417: `..` past the filesystem root is a no-op for
+    // absolute paths (`/../etc` is `/etc`); the old code pushed a
+    // literal `..`, so the same file reached via two spellings
+    // deduped apart in the loader's `seen` set.
+    #[test]
+    #[cfg(unix)]
+    fn issue_417_normalize_dotdot_past_root_is_noop() {
+        assert_eq!(normalize(Path::new("/../etc")), PathBuf::from("/etc"));
+        assert_eq!(normalize(Path::new("/a/../../b")), PathBuf::from("/b"));
+        assert_eq!(normalize(Path::new("/a/../b")), PathBuf::from("/b"));
+        // Relative paths keep their leading `..`s: climbing above the
+        // start is real there.
+        assert_eq!(normalize(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
     }
 
     #[test]
