@@ -998,7 +998,9 @@ fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         s.to_string()
     } else {
-        format!("{}…", &s[..n])
+        // Issue #463: cut on a char boundary, or a multi-byte char
+        // straddling byte n panics on the slice.
+        format!("{}…", &s[..s.floor_char_boundary(n)])
     }
 }
 
@@ -1999,6 +2001,24 @@ mod tests {
             skills: vec![".".to_string()],
             signature: None,
         }
+    }
+
+    #[test]
+    fn truncate_stays_on_char_boundaries() {
+        // Issue #463: `&s[..n]` panics when byte n lands inside a
+        // multi-byte char. "a"*119 + "e-acute" puts byte 120 inside
+        // the two-byte char, so cutting at 120 must stop at 119.
+        let s = format!("{}é{}", "a".repeat(119), "b".repeat(100));
+        assert_eq!(truncate(&s, 120), format!("{}…", "a".repeat(119)));
+        // A cut landing exactly on a boundary keeps the full char.
+        let s2 = "é".repeat(100);
+        assert_eq!(truncate(&s2, 120), format!("{}…", "é".repeat(60)));
+    }
+
+    #[test]
+    fn truncate_at_exact_length_is_unchanged() {
+        let s = "a".repeat(120);
+        assert_eq!(truncate(&s, 120), s);
     }
 
     #[test]
