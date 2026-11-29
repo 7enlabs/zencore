@@ -136,6 +136,9 @@ pub struct SkipReason {
     pub reason: String,
 }
 
+/// Outcome of one per-server start task: (server name, start result).
+pub(crate) type StartOutcome = (String, anyhow::Result<(Arc<Transport>, Vec<RemoteTool>)>);
+
 pub struct McpManager {
     statuses: Vec<(String, String)>,
     tools: Vec<Arc<dyn Tool>>,
@@ -183,12 +186,44 @@ impl McpManager {
             // Owned per task: tokio::spawn needs 'static, and the borrow
             // cannot be shared across the spawned tasks.
             let api_key_env = api_key_env.map(str::to_string);
-            join.push(tokio::spawn(async move {
-                let result = start_one(&name, &cfg, timeout_ms, api_key_env.as_deref()).await;
-                (name, result)
-            }));
+            // Keep the name beside the handle: on panic the task's return
+            // value (which carries the name) is lost, so without this the
+            // panicked server could not be recorded anywhere (#399).
+            join.push((
+                name.clone(),
+                tokio::spawn(async move {
+                    let result = start_one(&name, &cfg, timeout_ms, api_key_env.as_deref()).await;
+                    (name, result)
+                }),
+            ));
         }
 
+        let (statuses, tools, transports, failed, skipped) =
+            Self::collect_starts(join, skipped).await;
+
+        Self {
+            statuses,
+            tools,
+            transports,
+            skipped,
+            failed,
+        }
+    }
+
+    /// Await every per-server start task and record connected / failed outcomes.
+    /// A task that panics is recorded as a failed server (same as a start error),
+    /// so it still shows up in `status()` / `failures()` instead of disappearing
+    /// from every report (#399).
+    pub(crate) async fn collect_starts(
+        join: Vec<(String, tokio::task::JoinHandle<StartOutcome>)>,
+        mut skipped: Vec<SkipReason>,
+    ) -> (
+        Vec<(String, String)>,
+        Vec<Arc<dyn Tool>>,
+        Vec<Arc<Transport>>,
+        Vec<(String, String)>,
+        Vec<SkipReason>,
+    ) {
         let mut statuses = Vec::new();
         let mut tools: Vec<Arc<dyn Tool>> = Vec::new();
         let mut transports: Vec<Arc<Transport>> = Vec::new();
@@ -199,9 +234,9 @@ impl McpManager {
         // routed to the wrong server.
         let mut seen: BTreeMap<String, (String, String)> = BTreeMap::new();
 
-        for handle in join {
+        for (name, handle) in join {
             match handle.await {
-                Ok((name, Ok((transport, remote_tools)))) => {
+                Ok((_, Ok((transport, remote_tools)))) => {
                     for rt in remote_tools {
                         register_tool(
                             &mut tools,
@@ -220,24 +255,36 @@ impl McpManager {
                     transports.push(transport);
                     statuses.push((name, "connected".to_string()));
                 }
-                Ok((name, Err(e))) => {
+                Ok((_, Err(e))) => {
                     eprintln!("zen: MCP server '{}' failed: {}", name, e);
                     statuses.push((name.clone(), "failed".to_string()));
                     failed.push((name.clone(), e.to_string()));
                 }
                 Err(e) => {
-                    eprintln!("zen: MCP server task panicked: {}", e);
+                    let message = Self::panic_message(e);
+                    eprintln!("zen: MCP server '{name}' task panicked: {message}");
+                    statuses.push((name.clone(), "failed".to_string()));
+                    failed.push((name, format!("task panicked: {message}")));
                 }
             }
         }
 
-        Self {
-            statuses,
-            tools,
-            transports,
-            skipped,
-            failed,
+        (statuses, tools, transports, failed, skipped)
+    }
+
+    /// Best-effort message from a panicked join handle's payload.
+    fn panic_message(e: tokio::task::JoinError) -> String {
+        if e.is_panic() {
+            let payload = e.into_panic();
+            if let Some(s) = payload.downcast_ref::<&str>() {
+                return (*s).to_string();
+            }
+            if let Some(s) = payload.downcast_ref::<String>() {
+                return s.clone();
+            }
+            return "unknown panic payload".to_string();
         }
+        "task cancelled".to_string()
     }
 
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
@@ -299,5 +346,82 @@ async fn start_one(
             transport.kill();
             Err(anyhow::anyhow!("timed out after {} ms", timeout_ms))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn server_config(
+        kind: Option<&str>,
+        command: Option<&str>,
+        url: Option<&str>,
+    ) -> McpServerConfig {
+        McpServerConfig {
+            kind: kind.map(str::to_string),
+            command: command.map(str::to_string),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: url.map(str::to_string),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn validate_typeless_server_without_command_is_missing_command() {
+        // #399: pins the `None if cfg.command.is_none()` guard — without
+        // it a typeless, command-less server would silently pass validation.
+        assert_eq!(
+            validate(&server_config(None, None, None)),
+            Some("missing_command")
+        );
+    }
+
+    #[test]
+    fn validate_stdio_server_without_command_is_missing_command() {
+        // #399: pins the `stdio` match guard — without it a stdio server
+        // without a command would be reported as `unknown_type` instead.
+        assert_eq!(
+            validate(&server_config(Some("stdio"), None, None)),
+            Some("missing_command")
+        );
+    }
+
+    #[test]
+    fn validate_stdio_match_is_case_insensitive() {
+        assert_eq!(
+            validate(&server_config(Some("STDIO"), None, None)),
+            Some("missing_command")
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_kills_transports() {
+        // #399: `shutdown` must kill every transport — a later request
+        // has to fail with the killed-transport error, not attempt a
+        // fresh connect to the (already dead) `true` command.
+        let cfg = server_config(Some("stdio"), Some("true"), None);
+        let transport = Arc::new(Transport::from_config("fake", &cfg, 5_000, None).unwrap());
+        let manager = McpManager {
+            statuses: Vec::new(),
+            tools: Vec::new(),
+            transports: vec![transport.clone()],
+            skipped: Vec::new(),
+            failed: Vec::new(),
+        };
+        manager.shutdown().await;
+        let err = transport
+            .request("tools/list", json!({}))
+            .await
+            .expect_err("request after shutdown must fail");
+        assert!(
+            err.to_string().contains("was killed"),
+            "request after shutdown should report the kill, got: {err}"
+        );
+        assert!(
+            err.to_string().contains("fake"),
+            "killed error should name the server, got: {err}"
+        );
     }
 }
