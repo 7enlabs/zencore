@@ -2276,6 +2276,102 @@ mod tests {
         assert_eq!(body, "Rule body\n");
     }
 
+    // Issue #418 (PR #612 mutants): direct unit tests for `track_quotes`,
+    // the multi-line quoted-scalar state machine `split_rule_frontmatter`
+    // relies on. Each case pins one branch so a single-operator mutant
+    // flips the resulting quote state.
+    fn track_quotes_end_state(line: &str) -> Option<char> {
+        let mut quote = None;
+        track_quotes(line, &mut quote);
+        quote
+    }
+
+    #[test]
+    fn issue_418_track_quotes_single_quote_closes() {
+        // Deleting the `Some('\'')` match arm leaves the quote open.
+        assert_eq!(track_quotes_end_state("'abc'"), None);
+        assert_eq!(track_quotes_end_state("'ab"), Some('\''));
+    }
+
+    #[test]
+    fn issue_418_track_quotes_escaped_single_quote_stays_open() {
+        // Inside single quotes `''` is an escaped quote, not a close:
+        // flipping the `peek() == Some(&'\'')` check closes early.
+        assert_eq!(track_quotes_end_state("'a''b"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a''b'"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_plain_char_does_not_close_single_quote() {
+        // Flipping `c == '\''` to `!=` closes the quote on the first
+        // ordinary character inside it.
+        assert_eq!(track_quotes_end_state("'ab"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a'b"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_double_quote_closes_and_escapes() {
+        assert_eq!(track_quotes_end_state("\"ab\""), None);
+        assert_eq!(track_quotes_end_state("\"ab"), Some('"'));
+        // `\"` escapes the next character instead of closing.
+        assert_eq!(track_quotes_end_state("\"a\\\"b"), Some('"'));
+        assert_eq!(track_quotes_end_state("\"a\\\"b\""), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_comment_stops_the_line() {
+        // `#` at line start, after a space, or after a tab starts a
+        // comment: a quote after it must not open. Flipping `c == '#'`
+        // to `!=`, or the `||` in the whitespace check to `&&`, lets
+        // the quote open.
+        assert_eq!(track_quotes_end_state("# foo 'bar"), None);
+        assert_eq!(track_quotes_end_state("key: value # 'x"), None);
+        assert_eq!(track_quotes_end_state("key:\t# 'x"), None);
+        // But `#` glued to a word is not a comment, and a `#` inside
+        // quotes does not end the scalar.
+        assert_eq!(track_quotes_end_state("key: value# 'x"), Some('\''));
+        assert_eq!(track_quotes_end_state("'a # b"), Some('\''));
+    }
+
+    #[test]
+    fn issue_418_track_quotes_apostrophe_in_word_does_not_open() {
+        assert_eq!(track_quotes_end_state("don't"), None);
+        assert_eq!(track_quotes_end_state("key: don't"), None);
+    }
+
+    #[test]
+    fn issue_418_track_quotes_opener_chars() {
+        // A quote only opens where a YAML scalar can start: after
+        // whitespace, `:`, `-`, `[`, `{` or `,`. Each line below pins
+        // one opener character, so flipping that `p == <c>` check (or
+        // the `||` joining it) leaves the quote unopened.
+        for (line, want) in [
+            ("a 'v", Some('\'')),
+            ("a\t'v", Some('\'')),
+            ("a:'v", Some('\'')),
+            ("a-'v", Some('\'')),
+            ("a['v", Some('\'')),
+            ("a{'v", Some('\'')),
+            ("a,'v", Some('\'')),
+            ("a: \"v", Some('"')),
+            ("a- \"v", Some('"')),
+        ] {
+            assert_eq!(
+                track_quotes_end_state(line),
+                want,
+                "quote after the opener in {line:?} must open"
+            );
+        }
+        // ... and a quote after any other character must not open.
+        for line in ["ab'v", "a='v", "a.'v", "a/'v", "a)'v"] {
+            assert_eq!(
+                track_quotes_end_state(line),
+                None,
+                "quote after a non-opener in {line:?} must not open"
+            );
+        }
+    }
+
     #[test]
     fn issue_418_rule_frontmatter_dotdotdot_terminator_closes() {
         let (scoped, body) = split_rule_frontmatter("---\npaths:\n  - src/**\n...\nRule body\n");

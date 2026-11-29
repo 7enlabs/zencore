@@ -1551,6 +1551,62 @@ mod tests {
         assert!(warning.is_none(), "exactly the maximum needs no warning");
     }
 
+    // Issue #421 (PR #612 mutants): very large finite values clamp to
+    // 300s through both the integer and the float paths. Note the two
+    // number-path mutants this does NOT kill, because they are
+    // equivalent for every `Value::Number` serde_json can hold: the
+    // `> 0` -> `< 0` flip on `as_u64` (an integer either survives the
+    // f64 round-trip exactly or is above the 300s clamp either way),
+    // and the `&&` -> `||` / `> 0.0` -> `>= 0.0` flips on the float
+    // filter (serde_json rejects out-of-range numbers, so a parsed
+    // number is always finite; a non-positive float truncates to 0 and
+    // is discarded by the downstream `> 0` filter in both cases).
+    #[test]
+    fn issue_421_timeout_huge_values_clamp() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(1e30)));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "1e30s must warn about clamping");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!(18_446_744_073_709_551_615u64)));
+        assert_eq!(secs, 300);
+        assert!(
+            warning.is_some(),
+            "u64::MAX seconds must warn about clamping"
+        );
+    }
+
+    // Issue #421 (PR #612 mutants): the string path parses with
+    // `f64::from_str`, which accepts "inf"; and a string that parses
+    // to zero (or below one second) must fall back, not resolve to 0s.
+    // "inf" kills the `&&` -> `||` mutant on the string filter;
+    // "0"/"0.5" kill the `> 0` -> `>= 0` mutant on the string filter.
+    #[test]
+    fn issue_421_timeout_string_inf_and_zero_fall_back() {
+        for s in ["inf", "1e400", "0", "0.5", "0.9", "-0.0"] {
+            let v = json!(s);
+            let (secs, warning) = resolve_hook_timeout(Some(&v));
+            assert_eq!(secs, 60, "string timeout {s:?} must fall back to 60s");
+            assert!(
+                warning.is_some(),
+                "string timeout {s:?} must warn, got {warning:?}"
+            );
+        }
+    }
+
+    // Issue #421: string forms honour the same 300s clamp boundary as
+    // numbers (just above the maximum clamps, just below it does not).
+    #[test]
+    fn issue_421_timeout_string_clamp_boundary() {
+        let (secs, warning) = resolve_hook_timeout(Some(&json!("301")));
+        assert_eq!(secs, 300);
+        assert!(warning.is_some(), "301s must warn about clamping");
+        let (secs, warning) = resolve_hook_timeout(Some(&json!("300.9")));
+        assert_eq!(secs, 300);
+        assert!(
+            warning.is_none(),
+            "300.9s truncates to 300s with no warning"
+        );
+    }
+
     #[tokio::test]
     async fn issue_421_timeout_string_form_reaches_the_spec() {
         let tmp = TempDir::new();
