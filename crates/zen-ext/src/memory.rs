@@ -732,21 +732,55 @@ fn ancestors_root_first(dir: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     chain
 }
 
+/// Append one `- note` line to the project's `ZEN.md` (issue #420).
+/// The old code read the whole file, appended in memory, and wrote it
+/// back with `fs::write`: two concurrent appends read the same content
+/// and the second write overwrote the first (one note lost), and a
+/// crash mid-write could truncate the whole memory file. This version
+/// never rewrites existing content: it takes an exclusive `fs2` lock
+/// on the file, reads only the last byte (to decide whether a `\n`
+/// separator is needed), appends the new line at the end, and syncs —
+/// all while holding the lock, so concurrent `zen` processes serialize
+/// and a crash can at most leave a partial last line, never a
+/// truncated file. The lock is advisory: an editor autosave racing
+/// the append does not take it, but nothing here truncates the file
+/// either, so the worst case is a garbled last line, not lost memory.
+/// Existing non-UTF-8 content no longer blocks the append either,
+/// since only the last byte is read.
 pub fn append_memory_note(cwd: &Path, note: &str) -> anyhow::Result<PathBuf> {
+    use fs2::FileExt;
+    use std::io::{Read, Seek, SeekFrom, Write};
     let path = cwd.join("ZEN.md");
     let note = note.trim();
-    let mut existing = if path.exists() {
-        std::fs::read_to_string(&path)?
-    } else {
-        String::new()
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        // Never truncate: the whole point of issue #420 is that
+        // existing content is never rewritten (clippy asks that this
+        // be explicit).
+        .truncate(false)
+        .open(&path)?;
+    // Blocking exclusive lock; released when `file` drops, including
+    // on early `?` returns below.
+    file.lock_exclusive()?;
+    let needs_sep = {
+        let len = file.seek(SeekFrom::End(0))?;
+        if len == 0 {
+            false
+        } else {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0u8; 1];
+            file.read_exact(&mut last)?;
+            last[0] != b'\n'
+        }
     };
-    if !existing.is_empty() && !existing.ends_with('\n') {
-        existing.push('\n');
+    file.seek(SeekFrom::End(0))?;
+    if needs_sep {
+        file.write_all(b"\n")?;
     }
-    existing.push_str("- ");
-    existing.push_str(note);
-    existing.push('\n');
-    std::fs::write(&path, existing)?;
+    file.write_all(format!("- {note}\n").as_bytes())?;
+    file.sync_all()?;
     Ok(path)
 }
 
@@ -1151,6 +1185,57 @@ mod tests {
         let content = fs::read_to_string(proj.join("ZEN.md")).unwrap();
         assert!(content.contains("- first"));
         assert!(content.contains("- second"));
+    }
+
+    // Issue #420: concurrent appends must not lose notes. The old
+    // read-modify-write let two appends read the same content and the
+    // second write overwrite the first.
+    #[test]
+    fn issue_420_append_memory_note_is_not_lost_under_concurrency() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let proj = &proj;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        append_memory_note(proj, &format!("note-{t}-{i}")).unwrap();
+                    }
+                });
+            }
+        });
+        let content = fs::read_to_string(proj.join("ZEN.md")).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            200,
+            "all 200 notes must survive, got {}",
+            lines.len()
+        );
+        for t in 0..8 {
+            for i in 0..25 {
+                assert!(
+                    lines.contains(&format!("- note-{t}-{i}").as_str()),
+                    "note-{t}-{i} was lost"
+                );
+            }
+        }
+    }
+
+    // Issue #420: appending must not rewrite the file, so existing
+    // non-UTF-8 content no longer blocks the append (the old code
+    // failed the whole append on `read_to_string`).
+    #[test]
+    fn issue_420_append_memory_note_keeps_non_utf8_content() {
+        let tmp = TempDir::new();
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("ZEN.md"), [0xFF, 0xFE, b'a']).unwrap();
+        append_memory_note(&proj, "second").unwrap();
+        let bytes = fs::read(proj.join("ZEN.md")).unwrap();
+        assert_eq!(&bytes[..3], &[0xFF, 0xFE, b'a']);
+        assert!(bytes.ends_with(b"- second\n"));
     }
 
     fn mem(proj: &Path, home: &Path, root: &Path) -> Vec<(PathBuf, String)> {
