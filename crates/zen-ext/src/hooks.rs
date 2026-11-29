@@ -343,7 +343,9 @@ impl HookRunner for CommandHooks {
                 outcome.watch_paths = r.watch_paths;
             }
             if let Some(sm) = r.system_message {
-                system_parts.push(sm);
+                // Issue #413: cap each hook's systemMessage like feedback
+                // (docs/hooks.md: the 10,000-char per-hook cap).
+                system_parts.push(cap_output(&sm, r.output_truncated));
             }
             if let Some(fb) = r.feedback {
                 let fb = fb.trim();
@@ -366,7 +368,9 @@ impl HookRunner for CommandHooks {
             outcome.feedback = Some(feedback_parts.join("\n"));
         }
         if !system_parts.is_empty() {
-            outcome.system_message = Some(system_parts.join("\n"));
+            // Issue #413: cap the concatenated message too, so several
+            // hooks together cannot exceed the per-hook cap.
+            outcome.system_message = Some(cap_output(&system_parts.join("\n"), false));
         }
         outcome
     }
@@ -1430,6 +1434,64 @@ mod tests {
         assert_eq!(out.system_message.as_deref(), Some("careful"));
         assert!(!out.blocked);
         assert!(out.feedback.is_none());
+    }
+
+    // Issue #413: a hook's `systemMessage` must be capped at
+    // HOOK_OUTPUT_LIMIT chars like feedback, per docs/hooks.md.
+    #[tokio::test]
+    async fn issue_413_system_message_is_capped() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"systemMessage":"'; printf 'x%.0s' $(seq 1 15000); printf '"}'"#;
+        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        let sm = out.system_message.expect("systemMessage should be present");
+        assert!(
+            sm.chars().count() <= HOOK_OUTPUT_LIMIT + 100,
+            "systemMessage was {} chars, must be capped at {}",
+            sm.chars().count(),
+            HOOK_OUTPUT_LIMIT
+        );
+        assert!(
+            sm.contains("truncated"),
+            "capped message must note truncation"
+        );
+    }
+
+    // Issue #413: the concatenated system message from several hooks
+    // must be capped too, not just each part.
+    #[tokio::test]
+    async fn issue_413_joined_system_messages_are_capped() {
+        let tmp = TempDir::new();
+        let cmd_x = r#"printf '{"systemMessage":"'; printf 'x%.0s' $(seq 1 6000); printf '"}'"#;
+        let cmd_y = r#"printf '{"systemMessage":"'; printf 'y%.0s' $(seq 1 6000); printf '"}'"#;
+        let hooks = json!({"PostToolUse": [{"hooks": [
+            {"type": "command", "command": cmd_x, "timeout": 10},
+            {"type": "command", "command": cmd_y, "timeout": 10}
+        ]}]});
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        let sm = out.system_message.expect("systemMessage should be present");
+        assert!(
+            sm.chars().count() <= HOOK_OUTPUT_LIMIT + 100,
+            "joined systemMessage was {} chars, must be capped at {}",
+            sm.chars().count(),
+            HOOK_OUTPUT_LIMIT
+        );
+        assert!(
+            sm.contains("truncated"),
+            "capped message must note truncation"
+        );
     }
 
     #[tokio::test]
