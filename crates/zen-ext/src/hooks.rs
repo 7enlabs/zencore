@@ -837,7 +837,12 @@ fn interpret_json_stdout(obj: &serde_json::Map<String, Value>, event: HookEvent)
     if let Some(decision) = obj.get("decision").and_then(|v| v.as_str()) {
         let reason = obj.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if decision.eq_ignore_ascii_case("block") {
-            out.blocked = true;
+            // Issue #414: a JSON decision block may only block events
+            // where exit 2 blocks too; on other events (e.g. PostToolUse,
+            // the tool already ran) it downgrades to feedback.
+            if exit2_blocks(event) {
+                out.blocked = true;
+            }
             push_feedback(&mut out, reason);
         } else if decision.eq_ignore_ascii_case("approve") && event == HookEvent::PreToolUse {
             out.permission_override = Some(PermissionDecision::Allow);
@@ -1124,16 +1129,56 @@ mod tests {
     async fn test_json_decision_block() {
         let tmp = TempDir::new();
         let cmd = r#"printf '{"decision":"block","reason":"blocked by hook"}'"#;
-        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let hooks = hooks_with("PreToolUse", None, cmd, 10);
         let r = runner(hooks, tmp.path());
         let out = tokio::time::timeout(
             Duration::from_secs(10),
-            r.run(HookEvent::PostToolUse, "Bash", json!({})),
+            r.run(HookEvent::PreToolUse, "Bash", json!({})),
         )
         .await
         .unwrap();
         assert!(out.blocked);
         assert_eq!(out.feedback.as_deref(), Some("blocked by hook"));
+    }
+
+    // Issue #414: a JSON decision block must not block events where
+    // exit 2 deliberately does not block (PostToolUse already ran);
+    // it downgrades to feedback instead.
+    #[tokio::test]
+    async fn issue_414_json_decision_block_posttooluse_is_feedback_only() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"decision":"block","reason":"lint failed"}'"#;
+        let hooks = hooks_with("PostToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(
+            !out.blocked,
+            "PostToolUse cannot block: the tool already ran"
+        );
+        assert_eq!(out.feedback.as_deref(), Some("lint failed"));
+    }
+
+    // Issue #414: the same decision block still blocks an event that
+    // exit 2 can block.
+    #[tokio::test]
+    async fn issue_414_json_decision_block_pretooluse_still_blocks() {
+        let tmp = TempDir::new();
+        let cmd = r#"printf '{"decision":"block","reason":"not allowed"}'"#;
+        let hooks = hooks_with("PreToolUse", None, cmd, 10);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PreToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(out.blocked);
+        assert_eq!(out.feedback.as_deref(), Some("not allowed"));
     }
 
     #[tokio::test]
