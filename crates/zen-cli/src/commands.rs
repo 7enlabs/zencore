@@ -1636,6 +1636,28 @@ mod tests {
     }
 
     #[test]
+    fn issue_439_literal_dollar_zero_at_start_stays_literal() {
+        // `$0` is not a placeholder: the `$` is kept literal and the
+        // scan must advance past it (commands.rs:533). A `+=` -> `-=`
+        // mutant panics here on `i -= 1` at `i == 0`, and a `+=` -> `*=`
+        // mutant re-reads the same `$` forever.
+        let cmd = CustomCommand::parse("echo", "$0 costs $1").unwrap();
+        let out = cmd.expand("five").unwrap();
+        assert_eq!(out, "$0 costs five");
+    }
+
+    #[test]
+    fn issue_439_bare_dollar_mid_body_stays_literal() {
+        // A bare `$` (no digits, not `$ARGUMENTS`) is kept literal and
+        // the scan must advance past it, so the following `$1` still
+        // expands. Both `+=` mutants at commands.rs:533 loop forever
+        // on this input instead of advancing.
+        let cmd = CustomCommand::parse("echo", "cost: $ and $1").unwrap();
+        let out = cmd.expand("five").unwrap();
+        assert_eq!(out, "cost: $ and five");
+    }
+
+    #[test]
     fn issue_443_whitespace_preserved_on_non_ref_lines() {
         let body = "a  b\tc\n  indented   x  y\ncol1    col2\tcol3";
         let cmd = CustomCommand::parse("keep", body).unwrap();
