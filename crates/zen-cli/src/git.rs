@@ -788,6 +788,23 @@ mod tests {
     }
 
     #[test]
+    fn parse_changed_files_z_single_char_path() {
+        // Boundary of the `entry.len() < 4` guard: a 4-character entry
+        // ("XY p") is the shortest valid one, a status plus a one-letter
+        // path, and must be kept, not skipped. A rename with a
+        // one-letter new name must still consume its source field.
+        let out = "M  a\0?? x\0R  b\0old.txt\0";
+        assert_eq!(
+            parse_changed_files_z(out),
+            vec![
+                ("M ".to_string(), "a".to_string()),
+                ("??".to_string(), "x".to_string()),
+                ("R ".to_string(), "b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
     fn changed_files_no_panic_outside_repo() {
         let _ = changed_files(&std::env::temp_dir());
     }
