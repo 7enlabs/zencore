@@ -8,8 +8,9 @@ mod testutil;
 mod trust;
 
 pub use commands::{
-    ExpandContext, SlashCommand, SlashSource, discover_custom_commands, discover_slash_commands,
-    expand_command, expand_slash_prompt, find_slash_command, split_args,
+    ExpandContext, SlashCommand, SlashSource, discover_custom_commands,
+    discover_custom_commands_with_warnings, discover_slash_commands, expand_command,
+    expand_slash_prompt, find_slash_command, split_args,
 };
 pub use hooks::{CommandHookSpec, CommandHooks, HOOK_OUTPUT_LIMIT, OnFailure, matches_target};
 pub use memory::{

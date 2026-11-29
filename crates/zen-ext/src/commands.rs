@@ -138,6 +138,26 @@ pub fn discover_custom_commands(
     home: Option<&Path>,
     trusted: bool,
 ) -> Vec<SlashCommand> {
+    let (out, warnings) = discover_custom_commands_with_warnings(cwd, home, trusted);
+    for w in warnings {
+        eprintln!("{w}");
+    }
+    out
+}
+
+/// Like [`discover_custom_commands`], but returns the collision warnings
+/// instead of printing them, so tests can assert on them. A warning is
+/// produced whenever a discovered command name overwrites an existing
+/// one (issue #415): two `.md` files can map to the same name (e.g.
+/// `a/b.md` and a file literally named `a:b.md` both become `a:b`), and
+/// a project command can overwrite a user command of the same name. The
+/// later file still wins — project over user, later in sorted walk order
+/// within one tree — but the shadowing is no longer silent.
+pub fn discover_custom_commands_with_warnings(
+    cwd: &Path,
+    home: Option<&Path>,
+    trusted: bool,
+) -> (Vec<SlashCommand>, Vec<String>) {
     let home_dir = home.map(Path::to_path_buf).or_else(dirs::home_dir);
     let mut roots = Vec::new();
     if let Some(h) = &home_dir {
@@ -150,6 +170,7 @@ pub fn discover_custom_commands(
         roots.push(cwd.join(".zen").join("commands"));
     }
     let mut out: Vec<SlashCommand> = Vec::new();
+    let mut warnings = Vec::new();
     for root in roots {
         let mut files = Vec::new();
         collect_md(&root, &root, &mut files);
@@ -165,11 +186,19 @@ pub fn discover_custom_commands(
                 path,
                 SlashSource::Command,
             );
+            if let Some(prev) = out.iter().find(|c| c.name == cmd.name) {
+                warnings.push(format!(
+                    "zen: warning: command '{}' from {} shadows {}",
+                    cmd.name,
+                    cmd.path.display(),
+                    prev.path.display()
+                ));
+            }
             out.retain(|c| c.name != cmd.name);
             out.push(cmd);
         }
     }
-    out
+    (out, warnings)
 }
 
 pub fn discover_slash_commands(
@@ -615,6 +644,45 @@ mod tests {
         assert_eq!(gc.model.as_deref(), Some("m-x"));
         assert!(gc.disable_model_invocation);
         assert_eq!(gc.body.trim(), "Commit: $0");
+    }
+
+    // Issue #415: `a/b.md` and a file literally named `a:b.md` map to
+    // the same command name `a:b`; the collision must be reported
+    // (naming both files) instead of silently shadowing one of them.
+    #[test]
+    fn issue_415_colon_filename_collision_is_reported() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        write(&proj.join(".zen/commands/a/b.md"), "from subdir");
+        write(&proj.join(".zen/commands/a:b.md"), "from colon file");
+        let (all, warnings) = discover_custom_commands_with_warnings(&proj, Some(&home), true);
+        let named: Vec<&SlashCommand> = all.iter().filter(|c| c.name == "a:b").collect();
+        assert_eq!(named.len(), 1, "exactly one command named a:b must survive");
+        assert_eq!(warnings.len(), 1, "the collision must be reported once");
+        assert!(warnings[0].contains("a:b"), "warning names the command");
+        assert!(
+            warnings[0].contains("a/b.md") && warnings[0].contains("a:b.md"),
+            "warning names both files, got: {}",
+            warnings[0]
+        );
+    }
+
+    // Issue #415: the same warning fires when a project command
+    // overwrites a user command of the same name; the project file
+    // still wins (designed precedence), just no longer silently.
+    #[test]
+    fn issue_415_project_override_of_user_command_is_reported() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        write(&home.join(".zen/commands/hello.md"), "USER");
+        write(&proj.join(".zen/commands/hello.md"), "PROJECT");
+        let (all, warnings) = discover_custom_commands_with_warnings(&proj, Some(&home), true);
+        let hello = all.iter().find(|c| c.name == "hello").unwrap();
+        assert!(hello.body.starts_with("PROJECT"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("hello"));
     }
 
     #[test]
