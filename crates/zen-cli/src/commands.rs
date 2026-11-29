@@ -586,30 +586,49 @@ fn expand_file_refs(body: &str, base: &Path) -> Result<String> {
         if i > 0 {
             out.push('\n');
         }
-        let mut rebuilt: Vec<String> = Vec::new();
-        let leading_ws = line.len() - line.trim_start().len();
-        let (indent, rest) = line.split_at(leading_ws);
-        if rest.starts_with('@') && !rest.trim()[1..].contains(' ') {
-            let path = rest.trim()[1..].trim();
-            if let Some(content) = read_ref(path, base) {
-                out.push_str(indent);
-                out.push_str(&content);
-                continue;
-            }
-        }
-        for token in line.split_whitespace() {
-            if let Some(path) = token.strip_prefix('@')
-                && !path.is_empty()
-                && let Some(content) = read_ref(path, base)
-            {
-                rebuilt.push(content);
-                continue;
-            }
-            rebuilt.push(token.to_string());
-        }
-        out.push_str(&rebuilt.join(" "));
+        out.push_str(&expand_file_refs_in_line(line, base));
     }
     Ok(out)
+}
+
+/// Replace resolvable `@ref` tokens in a line in place, copying every
+/// other character — including all whitespace — verbatim. Lines with no
+/// `@` are returned unchanged, so multiple spaces, tabs and aligned
+/// columns in a command body survive expansion.
+fn expand_file_refs_in_line(line: &str, base: &Path) -> String {
+    if !line.contains('@') {
+        return line.to_string();
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while !rest.is_empty() {
+        let ws_len: usize = rest
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        out.push_str(&rest[..ws_len]);
+        rest = &rest[ws_len..];
+        if rest.is_empty() {
+            break;
+        }
+        let tok_len: usize = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .map(char::len_utf8)
+            .sum();
+        let token = &rest[..tok_len];
+        if let Some(path) = token.strip_prefix('@')
+            && !path.is_empty()
+            && let Some(content) = read_ref(path, base)
+        {
+            out.push_str(&content);
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[tok_len..];
+    }
+    out
 }
 
 fn read_ref(path: &str, base: &Path) -> Option<String> {
@@ -1614,6 +1633,38 @@ mod tests {
         let cmd = CustomCommand::parse("echo", "x$10y and $1").unwrap();
         let out = cmd.expand("a b").unwrap();
         assert_eq!(out, "xy and a");
+    }
+
+    #[test]
+    fn issue_443_whitespace_preserved_on_non_ref_lines() {
+        let body = "a  b\tc\n  indented   x  y\ncol1    col2\tcol3";
+        let cmd = CustomCommand::parse("keep", body).unwrap();
+        let out = cmd.expand("").unwrap();
+        assert_eq!(out, body);
+    }
+
+    #[test]
+    fn issue_443_ref_replacement_keeps_surrounding_spacing() {
+        let tmp = std::env::temp_dir().join(format!("zen_cmd_443_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("data.txt"), "inline-content").unwrap();
+
+        let cmd = CustomCommand::parse("show", "data:   @data.txt\t end").unwrap();
+        let out = cmd.expand_in("", &tmp).unwrap();
+        assert_eq!(out, "data:   inline-content\t end");
+    }
+
+    #[test]
+    fn issue_443_whole_line_ref_with_indent_still_inlines() {
+        let tmp = std::env::temp_dir().join(format!("zen_cmd_443b_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("data.txt"), "inline-content").unwrap();
+
+        let cmd = CustomCommand::parse("show", "  @data.txt").unwrap();
+        let out = cmd.expand_in("", &tmp).unwrap();
+        assert_eq!(out, "  inline-content");
     }
 
     #[test]
