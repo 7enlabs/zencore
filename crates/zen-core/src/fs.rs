@@ -29,10 +29,13 @@ use std::path::{Path, PathBuf};
 /// the project's gitignore rules.
 ///
 /// The descriptor's own path is resolved (`/dev/fd` on Unix,
-/// `GetFinalPathNameByHandle` on Windows) and compared against the
-/// canonical `root`; the path spelling used for the open is never
-/// trusted. Containment, regular-file type and gitignore are all checked
-/// on the resolved descriptor path, after the open. Gitignore is also
+/// `GetFinalPathNameByHandle` on Windows), canonicalized, and compared
+/// against the canonical `root`; the path spelling used for the open is
+/// never trusted. Canonicalizing the resolved path matters on macOS,
+/// where it can keep an intermediate symlink spelling (`/var/...` for a
+/// temp dir whose real path is `/private/var/...`). Containment,
+/// regular-file type and gitignore are all checked on the resolved
+/// descriptor path, after the open. Gitignore is also
 /// checked on the requested spelling (see `requested_path_under_root`),
 /// so a symlink whose own name is ignored cannot leak an unignored
 /// target. Any failure to open, resolve, or verify fails closed.
@@ -47,6 +50,14 @@ pub fn open_file_inside_project(path: &Path, root: &Path) -> Option<File> {
         return None;
     }
     let resolved = resolved_fd_path(&file)?;
+    // The descriptor path can keep an uncanonicalized spelling: on
+    // macOS the temp dir lives under /var, a symlink to /private/var,
+    // so the resolved path spells /var/... while the canonical root
+    // spells /private/var/... and the containment check fails. Compare
+    // canonical forms on both sides; a file deleted after the open
+    // fails closed here.
+    let resolved = std::fs::canonicalize(&resolved).ok()?;
+    let resolved = normalize_verbatim_prefix(resolved);
     let root = std::fs::canonicalize(root).ok()?;
     let root = normalize_verbatim_prefix(root);
     if !resolved.starts_with(&root) {
@@ -441,6 +452,24 @@ mod tests {
         std::fs::write(&p, "inside").unwrap();
         assert!(open_file_inside_project(&p, &dir).is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_file_under_symlinked_root_spelling() {
+        // macOS temp dirs live under /var, a symlink to /private/var:
+        // the descriptor path keeps the /var spelling while the root
+        // canonicalizes to /private/var, so the containment check must
+        // compare canonical forms on both sides. A symlinked root
+        // spelling reproduces that shape on Linux too.
+        let base = tmp("symroot");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("data.txt"), "inside").unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert!(open_file_inside_project(&alias.join("data.txt"), &alias).is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
