@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -376,6 +378,41 @@ impl HookRunner for CommandHooks {
     }
 }
 
+/// Kill a timed-out hook process and its whole process tree (issue
+/// #416). `kill_on_drop` only kills the direct child, so a hook that
+/// spawned its own children — a shell script that backgrounds a job, a
+/// hook that launches a server — would leave orphaned grandchildren
+/// holding files, ports, or locks. The hook runs in its own process
+/// group (`process_group(0)` on Unix, see `run_one`), so signalling
+/// the negative pid kills the group; on Windows `taskkill /T` kills
+/// the tree. The direct child is killed too as a fallback, then
+/// reaped. Same approach as the MCP transport (`zen-mcp`), which
+/// signals the group with `libc::kill` instead of shelling out to
+/// `kill` (minimal images ship no `/bin/kill`).
+async fn kill_hook_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(unix)]
+        {
+            // SAFETY: kill(2) with a negative pid signals the group led
+            // by `pid`. Plain integers, no memory-safety preconditions.
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 async fn run_one(
     spec: &CommandHookSpec,
     stdin_json: &str,
@@ -384,29 +421,38 @@ async fn run_one(
     api_key_env: Option<&str>,
     event: HookEvent,
 ) -> SingleOutcome {
-    let (mut cmd, cmd_display) = match &spec.args {
+    // Build a std command first so the Unix process-group flag can be
+    // set (issue #416), then convert to a tokio command for async I/O.
+    let (mut std_cmd, cmd_display) = match &spec.args {
         Some(args) => {
-            let mut c = Command::new(&spec.command);
+            let mut c = std::process::Command::new(&spec.command);
             c.args(args);
             let display = format!("{} {}", spec.command, args.join(" "));
             (c, display)
         }
         None => {
             let sh = zen_core::resolve_shell("bash");
-            let mut c = Command::new(&sh.program);
+            let mut c = std::process::Command::new(&sh.program);
             let argv = sh.args(&spec.command);
             c.args(&argv);
             let display = format!("{} {}", sh.program, argv.join(" "));
             (c, display)
         }
     };
-    cmd.current_dir(cwd)
+    std_cmd
+        .current_dir(cwd)
         .envs(env)
         .env("ZEN_PROJECT_DIR", cwd.display().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        .stderr(Stdio::piped());
+    // Issue #416: run the hook in its own process group so a timeout
+    // can kill the whole tree (see `kill_hook_tree`); `kill_on_drop`
+    // alone only kills the direct child, leaving grandchildren behind.
+    #[cfg(unix)]
+    std_cmd.process_group(0);
+    let mut cmd = Command::from(std_cmd);
+    cmd.kill_on_drop(true);
 
     for name in zen_core::all_api_key_env_names(api_key_env) {
         cmd.env_remove(name);
@@ -452,8 +498,7 @@ async fn run_one(
             let _ = stdin.shutdown().await;
         };
         if tokio::time::timeout(timeout, write_stdin).await.is_err() {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_hook_tree(&mut child).await;
             return failure(format!(
                 "hook timed out after {}s: {} [hook-diag] {}",
                 spec.timeout_secs,
@@ -463,13 +508,21 @@ async fn run_one(
         }
     }
 
-    match tokio::time::timeout(timeout, wait_with_bounded_output(&mut child)).await {
-        Err(_) => failure(format!(
-            "hook timed out after {}s: {} [hook-diag] {}",
-            spec.timeout_secs,
-            spec.command,
-            hook_diag(spec, &cmd_display, cwd)
-        )),
+    // Awaited separately so the `&mut child` borrow ends before the
+    // timeout arm kills the tree (issue #416): the timed-out wait used
+    // to return without killing anything, leaving the child to
+    // `kill_on_drop` and its grandchildren alive.
+    let waited = tokio::time::timeout(timeout, wait_with_bounded_output(&mut child)).await;
+    match waited {
+        Err(_) => {
+            kill_hook_tree(&mut child).await;
+            failure(format!(
+                "hook timed out after {}s: {} [hook-diag] {}",
+                spec.timeout_secs,
+                spec.command,
+                hook_diag(spec, &cmd_display, cwd)
+            ))
+        }
         Ok(Err(e)) => failure(format!(
             "hook failed to run: {} [hook-diag] {}",
             e,
@@ -1179,6 +1232,33 @@ mod tests {
         .await;
         assert!(out.blocked);
         assert_eq!(out.feedback.as_deref(), Some("not allowed"));
+    }
+
+    // Issue #416: on timeout the whole hook process group must die, not
+    // just the direct child. A grandchild that would write a marker
+    // file after the timeout must never get to run.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn issue_416_timeout_kills_grandchildren_too() {
+        let tmp = TempDir::new();
+        let marker = tmp.path().join("grandchild_alive");
+        let cmd = format!("(sleep 2; echo alive > {}) & sleep 30", shell_path(&marker));
+        let hooks = hooks_with("PostToolUse", None, &cmd, 1);
+        let out = run_ev(
+            &runner(hooks, tmp.path()),
+            HookEvent::PostToolUse,
+            "Bash",
+            json!({}),
+        )
+        .await;
+        assert!(out.failed, "hook should have timed out (failed=true)");
+        // The grandchild would write the marker ~2s after start; the
+        // timeout fired at ~1s, so waiting past 2s proves it died.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the timeout and wrote the marker"
+        );
     }
 
     #[tokio::test]
