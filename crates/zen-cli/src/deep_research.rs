@@ -285,6 +285,27 @@ pub async fn fan_out_research(
             }
         }
     }
+    // A researcher task that panicked leaves no finding of its own, so
+    // fill the gap: the report must still show every requested angle,
+    // marked failed, instead of silently dropping the angle.
+    let mut seen = vec![false; total];
+    for (idx, _) in &indexed {
+        seen[*idx] = true;
+    }
+    for (idx, angle) in angles.iter().enumerate() {
+        if !seen[idx] {
+            indexed.push((
+                idx,
+                ResearchFinding {
+                    angle_name: angle.name.to_string(),
+                    angle_title: angle.title.to_string(),
+                    text: "(researcher task panicked)".to_string(),
+                    ok: false,
+                    elapsed_secs: 0,
+                },
+            ));
+        }
+    }
     indexed.sort_by_key(|(i, _)| *i);
     indexed.into_iter().map(|(_, f)| f).collect()
 }
@@ -548,6 +569,7 @@ mod tests {
         max_inflight: Arc<AtomicUsize>,
         delay_ms: u64,
         fail_substr: Option<String>,
+        panic_substr: Option<String>,
     }
 
     #[async_trait::async_trait]
@@ -578,6 +600,9 @@ mod tests {
                 .get("description")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
+            if self.panic_substr.as_ref().is_some_and(|p| desc.contains(p)) {
+                panic!("mock researcher panic");
+            }
             if self.fail_substr.as_ref().is_some_and(|f| desc.contains(f)) {
                 return zen_core::ToolOutput::err("boom");
             }
@@ -604,6 +629,25 @@ mod tests {
             max_inflight: max_inflight.clone(),
             delay_ms,
             fail_substr,
+            panic_substr: None,
+        });
+        (tool, calls, max_inflight)
+    }
+
+    fn fake_tool_panicking(
+        delay_ms: u64,
+        panic_substr: &str,
+    ) -> (Arc<dyn zen_core::Tool>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_inflight = Arc::new(AtomicUsize::new(0));
+        let tool: Arc<dyn zen_core::Tool> = Arc::new(FakeTask {
+            calls: calls.clone(),
+            inflight: inflight.clone(),
+            max_inflight: max_inflight.clone(),
+            delay_ms,
+            fail_substr: None,
+            panic_substr: Some(panic_substr.to_string()),
         });
         (tool, calls, max_inflight)
     }
@@ -668,6 +712,27 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert!(!findings[0].ok);
         assert!(findings[0].text.contains("timed out"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fan_out_marks_panicked_researcher_failed() {
+        // Issue #448: a researcher task that panics used to leave its
+        // angle out of the report with no trace. The panicked angle must
+        // still produce a failed finding, in angle order.
+        let (tool, calls, _) = fake_tool_panicking(10, "code");
+        let mut opts = test_opts();
+        opts.max_subagents = 2;
+        let findings = fan_out_research(&tool, &test_ctx(), "topic", &opts, &|_| {}).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            findings.len(),
+            2,
+            "a panicked researcher must still produce a finding"
+        );
+        assert!(findings[0].ok, "docs should succeed");
+        assert!(!findings[1].ok, "code should be marked failed");
+        assert_eq!(findings[1].angle_name, "code");
+        assert!(findings[1].text.contains("panicked"));
     }
 
     #[test]
