@@ -502,7 +502,10 @@ pub fn collect_diff(cwd: &Path, scope: &ReviewScope, max_bytes: usize) -> Result
                                 // truncation marker: a review must never
                                 // silently see a partial file as complete.
                                 if s.len() > UNTRACKED_FILE_CAP {
-                                    s.truncate(UNTRACKED_FILE_CAP);
+                                    // Cut on a char boundary: slicing by
+                                    // bytes panics when the cap falls inside
+                                    // a multi-byte char (issue #461).
+                                    s.truncate(s.floor_char_boundary(UNTRACKED_FILE_CAP));
                                     s.push_str("\n[... truncated: file larger than 20k ...]\n");
                                 }
                                 text.push_str(&s);
@@ -532,7 +535,9 @@ pub fn collect_diff(cwd: &Path, scope: &ReviewScope, max_bytes: usize) -> Result
 
     let truncated = text.len() > max_bytes;
     if truncated {
-        text.truncate(max_bytes);
+        // Cut on a char boundary: slicing by bytes panics when the cap
+        // falls inside a multi-byte char (issue #461).
+        text.truncate(text.floor_char_boundary(max_bytes));
         text.push_str("\n[... diff truncated: exceeded --max-diff-bytes ...]\n");
     }
 
@@ -1355,6 +1360,47 @@ mod tests {
             join_reader_until(Some(handle), deadline),
             Some(vec![1, 2, 3])
         );
+    }
+
+    #[test]
+    fn collect_diff_untracked_cap_stays_on_char_boundaries() {
+        // Issue #461: the untracked-file cap sliced by bytes, so a
+        // multi-byte char straddling the 20k cap panicked. The cap must
+        // land on a char boundary instead.
+        let dir = git_repo();
+        let content = format!("{}{}", "a".repeat(19_999), "é");
+        let content = format!("{content}{}", "b".repeat(100));
+        std::fs::write(dir.join("new.rs"), content).unwrap();
+        let diff = collect_diff(&dir, &ReviewScope::Uncommitted, 1_000_000).unwrap();
+        assert!(diff.diff_text.contains("truncated: file larger than 20k"));
+        assert!(diff.diff_text.contains(&"a".repeat(19_999)));
+    }
+
+    #[test]
+    fn collect_diff_untracked_file_at_cap_is_not_truncated() {
+        // A file of exactly UNTRACKED_FILE_CAP bytes is inlined whole:
+        // the cap is `>`, not `>=`. This kills the `>` -> `>=` mutant
+        // on the cap check.
+        let dir = git_repo();
+        let content = "a".repeat(20_000);
+        std::fs::write(dir.join("new.rs"), &content).unwrap();
+        let diff = collect_diff(&dir, &ReviewScope::Uncommitted, 1_000_000).unwrap();
+        assert!(!diff.diff_text.contains("truncated: file larger than 20k"));
+        assert!(diff.diff_text.contains(&content));
+    }
+
+    #[test]
+    fn collect_diff_truncation_stays_on_char_boundaries() {
+        // Issue #461: the diff cap sliced by bytes, so a multi-byte char
+        // straddling the cap panicked. The cap must land on a char
+        // boundary instead.
+        let dir = git_repo();
+        std::fs::write(dir.join("a.txt"), format!("{}\n", "é".repeat(100))).unwrap();
+        let full = collect_diff(&dir, &ReviewScope::Uncommitted, 1_000_000).unwrap();
+        let first_e = full.diff_text.find('é').expect("diff has no é");
+        let diff = collect_diff(&dir, &ReviewScope::Uncommitted, first_e + 1).unwrap();
+        assert!(diff.truncated);
+        assert!(diff.diff_text.contains("truncated"));
     }
 
     #[test]
