@@ -89,6 +89,71 @@ fn ledger_path(home: &Path, session_id: &str) -> std::path::PathBuf {
         .join(format!("{}.json", session_id))
 }
 
+/// Guard holding the per-session ledger lock, released when it drops.
+/// A crashed holder releases the lock with the process, so it can
+/// never stick. The lock file lives next to the ledger
+/// (`<session>.json.lock`); its content is never read or written.
+struct LedgerLock {
+    _file: std::fs::File,
+}
+
+/// Whether a failed `try_lock_exclusive` means the lock is held by
+/// another process (retry until the deadline) rather than a hard error
+/// (fail at once). Unix reports contention as WouldBlock; Windows
+/// reports it as ERROR_LOCK_VIOLATION (raw OS error 33), which std
+/// maps to ErrorKind::Other instead of WouldBlock (issue #319).
+fn is_ledger_lock_contention(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::WouldBlock || e.raw_os_error() == Some(33)
+}
+
+/// Acquire the ledger lock, retrying contention until the deadline
+/// and failing at once on a hard error. The lock attempt is a closure
+/// so the retry decision itself is unit-testable with synthetic errors
+/// (same shape as repl.rs `lock_with_retry`, issue #469): the
+/// `ledger_lock_retry_*` tests inject a hard error and a
+/// contended-then-free sequence, which pins the call-site guard
+/// `is_ledger_lock_contention(&e)` - a mutant replacing that guard
+/// with `true` survives the `ledger_lock_contention_*` tests, because
+/// those only classify the error and never reach the call site.
+fn lock_with_retry(mut attempt: impl FnMut() -> std::io::Result<()>) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match attempt() {
+            Ok(()) => return true,
+            // Contention means retry until the deadline; anything else
+            // is a hard error (see is_ledger_lock_contention).
+            Err(e) if is_ledger_lock_contention(&e) => {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Acquire the per-session ledger lock, waiting a bounded time.
+/// Returns None when the lock cannot be acquired (contended past the
+/// deadline, or a hard error): the caller drops the entry and warns
+/// instead of failing the turn, because cost recording is best effort.
+fn lock_ledger(path: &Path) -> Option<LedgerLock> {
+    use fs2::FileExt;
+    let lock_path = path.with_extension("json.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        // The file only carries the flock; its content is never read
+        // or written, so it must not be truncated on open.
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    if !lock_with_retry(|| file.try_lock_exclusive()) {
+        return None;
+    }
+    Some(LedgerLock { _file: file })
+}
+
 pub fn record(
     home: Option<&Path>,
     session_id: &str,
@@ -102,6 +167,22 @@ pub fn record(
     }
     let Some(home) = home else { return };
     let path = ledger_path(home, session_id);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    // Issue #445: hold the lock across the whole read-modify-write.
+    // Reading first and locking only for the write would still lose
+    // the other writer's entries - the read itself must be inside
+    // the critical section, so every writer sees the previous
+    // writer's entries before adding its own.
+    let Some(_lock) = lock_ledger(&path) else {
+        eprintln!(
+            "cost: ledger for session {session_id} is locked by another process; dropping cost entry"
+        );
+        return;
+    };
     let mut ledger = load(home, session_id).unwrap_or(SessionCost {
         session_id: session_id.to_string(),
         entries: Vec::new(),
@@ -113,13 +194,24 @@ pub fn record(
         output_tokens,
         timestamp: chrono::Utc::now().to_rfc3339(),
     });
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
+    let Ok(json) = serde_json::to_string_pretty(&ledger) else {
+        return;
+    };
+    // Write a sibling temp file and rename it over the live path.
+    // A crash mid-write or a second session saving at the same
+    // moment can no longer leave the ledger torn, which used to
+    // make the next load return None and lose the whole history.
+    // The temp name is unique per write (pid + sequence) so
+    // concurrent writers - threads or processes - never share one
+    // temp file.
+    static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}-{}.tmp", std::process::id(), seq));
+    if std::fs::write(&tmp, json).is_err() {
         return;
     }
-    if let Ok(json) = serde_json::to_string_pretty(&ledger) {
-        let _ = std::fs::write(&path, json);
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -483,6 +575,84 @@ mod tests {
 
         assert!(load(&home, "nope").is_none());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn concurrent_records_keep_all_entries() {
+        // Issue #445: concurrent record() calls for one session must not
+        // lose entries. Each thread records 25 entries; without a lock
+        // across load-append-write the last writer wins and entries go
+        // missing, so the loaded ledger must hold all 200.
+        let home = std::env::temp_dir().join(format!("zen_cost_{}", uuid::Uuid::new_v4()));
+        let threads = 8;
+        let per_thread = 25;
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let home = &home;
+                s.spawn(move || {
+                    for i in 0..per_thread {
+                        record(
+                            Some(home),
+                            "sess-conc",
+                            "model",
+                            "https://openrouter.ai/api/v1",
+                            (t * per_thread + i + 1) as u64,
+                            1,
+                        );
+                    }
+                });
+            }
+        });
+        let loaded = load(&home, "sess-conc").expect("ledger written");
+        assert_eq!(loaded.entries.len(), threads * per_thread);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn ledger_lock_contention_classifies_errors() {
+        assert!(is_ledger_lock_contention(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        // Windows reports contention as ERROR_LOCK_VIOLATION (raw OS
+        // error 33) instead of WouldBlock (issue #319).
+        assert!(is_ledger_lock_contention(
+            &std::io::Error::from_raw_os_error(33)
+        ));
+        assert!(!is_ledger_lock_contention(&std::io::Error::from(
+            std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_ledger_lock_contention(&std::io::Error::from(
+            std::io::ErrorKind::NotFound
+        )));
+    }
+
+    #[test]
+    fn ledger_lock_retry_hard_error_fails_at_once() {
+        // A hard error must fail at once, not retry until the deadline:
+        // the attempt count pins the call-site guard - with the guard
+        // replaced by `true` the loop would retry ~1000 times first.
+        let mut attempts = 0;
+        let ok = lock_with_retry(|| {
+            attempts += 1;
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+        assert!(!ok);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn ledger_lock_retry_contended_then_free() {
+        let mut attempts = 0;
+        let ok = lock_with_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err::<(), _>(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(ok);
+        assert_eq!(attempts, 3);
     }
 
     #[test]
