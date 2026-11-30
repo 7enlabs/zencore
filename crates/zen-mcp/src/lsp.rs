@@ -921,7 +921,17 @@ fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> 
     let message = item.get("message")?.as_str()?.to_string();
     // Severity is optional in LSP; a server that omits it is treated as
     // reporting an error, so the diagnostic is never silently dropped.
-    let severity = item.get("severity").and_then(Value::as_u64).unwrap_or(1) as u8;
+    // A present severity must fit u8 and be in the LSP 1..=4 range:
+    // anything else (256, 0, 5, a string) is a malformed server value,
+    // so the whole diagnostic is skipped instead of being silently
+    // truncated to a wrong severity (#406).
+    let severity = match item.get("severity") {
+        None => 1,
+        Some(v) => {
+            let n = v.as_u64()?;
+            u8::try_from(n).ok().filter(|s| (1..=4).contains(s))?
+        }
+    };
     let source = item
         .get("source")
         .and_then(Value::as_str)
@@ -939,12 +949,20 @@ fn parse_diagnostic(item: &Value, path: Option<&Path>) -> Option<LspDiagnostic> 
                 display_col(&s, end_line0, end_col_utf16),
             )
         }
-        None => ((col_utf16 + 1) as usize, (end_col_utf16 + 1) as usize),
+        // No file to read: fall back to UTF-16 + 1, saturating so
+        // u32::MAX cannot wrap to 0 (#406).
+        None => (
+            (col_utf16 as usize).saturating_add(1),
+            (end_col_utf16 as usize).saturating_add(1),
+        ),
     };
     Some(LspDiagnostic {
-        line: line0 + 1,
+        // `line0 + 1` must not wrap: a u64::MAX line is rejected above
+        // by `range_pos`, but the checked add keeps the 1-based
+        // conversion safe even if that ever changes (#406).
+        line: line0.checked_add(1)?,
         col,
-        end_line: end_line0 + 1,
+        end_line: end_line0.checked_add(1)?,
         end_col,
         severity,
         message,
@@ -988,18 +1006,23 @@ fn parse_location_like(v: &Value) -> Option<LspLocation> {
     Some(LspLocation {
         uri: uri.to_string(),
         path: path.clone(),
-        line: sl + 1,
+        // Checked so a u64::MAX line cannot wrap to line 1 (#406).
+        line: sl.checked_add(1)?,
         col: display_col(&path, sl, sc),
-        end_line: el + 1,
+        end_line: el.checked_add(1)?,
         end_col: display_col(&path, el, ec),
     })
 }
 
 fn range_pos(range: &Value, key: &str) -> Option<(usize, u32)> {
     let p = range.get(key)?;
+    // Server-controlled numbers: checked conversions, never `as`
+    // casts, so a 64-bit value that does not fit is rejected and the
+    // item is skipped instead of being shown at a truncated position
+    // (#406).
     Some((
-        p.get("line")?.as_u64()? as usize,
-        p.get("character")?.as_u64()? as u32,
+        usize::try_from(p.get("line")?.as_u64()?).ok()?,
+        u32::try_from(p.get("character")?.as_u64()?).ok()?,
     ))
 }
 
@@ -1009,7 +1032,8 @@ fn display_col(path: &str, line0: usize, utf16: u32) -> usize {
     {
         return utf16_to_col(line, utf16);
     }
-    (utf16 + 1) as usize
+    // Saturating so u32::MAX cannot wrap to 0 (#406).
+    (utf16 as usize).saturating_add(1)
 }
 
 pub fn render_hover(result: &Value) -> String {
