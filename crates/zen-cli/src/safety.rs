@@ -47,10 +47,6 @@ pub fn doctor_safety_checklist(version: &str) -> String {
     out
 }
 
-pub fn auth_login_safety_summary(provider: &str) -> String {
-    auth_login_warning(provider)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

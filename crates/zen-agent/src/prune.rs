@@ -65,12 +65,6 @@ pub struct PruneStats {
     pub capped_tokens: u64,
 }
 
-impl PruneStats {
-    pub fn total_saved(&self) -> u64 {
-        self.pruned_tokens + self.capped_tokens
-    }
-}
-
 pub fn est_tokens(s: &str) -> u64 {
     (s.len() as u64).div_ceil(4)
 }

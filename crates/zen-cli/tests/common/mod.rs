@@ -115,14 +115,6 @@ impl Reply {
             abrupt: false,
         }
     }
-
-    pub fn abrupt() -> Self {
-        Self {
-            status: 200,
-            body: String::new(),
-            abrupt: true,
-        }
-    }
 }
 
 struct MockState {
