@@ -2814,6 +2814,10 @@ async fn kill_reaps_the_child_process() {
     let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
     assert!(conn.is_alive(), "the server must be alive before kill");
     let pid = conn.child_pid().expect("child pid must be known");
+    assert!(
+        proc_state(pid).is_some(),
+        "server pid {pid} must exist in /proc before kill"
+    );
     assert_ne!(
         proc_state(pid),
         Some('Z'),
@@ -2851,6 +2855,10 @@ async fn kill_kills_the_child_process_group() {
     let conn = setup.manager.connection_for(&setup.main_rs).await.unwrap();
     assert!(conn.is_alive(), "the server must be alive before kill");
     let pid = conn.child_pid().expect("child pid must be known");
+    assert!(
+        proc_state(pid).is_some(),
+        "server pid {pid} must exist in /proc before kill"
+    );
     let gc_pid: u32 = {
         let start = Instant::now();
         loop {
