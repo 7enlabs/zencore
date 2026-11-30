@@ -7506,6 +7506,7 @@ esac
         }
     }
 
+    #[cfg(unix)]
     fn pr_comments_probe_output(review: usize, issue: usize, dir: &Path) -> String {
         let json = serde_json::json!({
             "review": review,
@@ -8545,6 +8546,7 @@ esac
     /// Strip ANSI escape sequences (`ESC [ ... <letter>`) so tests
     /// can assert on colored output without the codes splitting the
     /// text they look for.
+    #[cfg(unix)]
     fn strip_ansi(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars().peekable();
