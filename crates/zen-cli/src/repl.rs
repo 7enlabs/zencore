@@ -1862,7 +1862,8 @@ async fn handle_slash(
                 zen_agent::rategate::quota_command_report(
                     key_url.as_deref(),
                     key,
-                    store.as_deref()
+                    store.as_deref(),
+                    &cfg.rate_gate
                 )
                 .await
             );

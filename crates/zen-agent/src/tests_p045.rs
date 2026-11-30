@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use zen_core::*;
 
 use crate::client::{OpenAiClient, mid_response_error};
-use crate::rategate::{KeyQuota, fetch_key_quota, key_info_url, quota_command_report};
+use crate::rategate::{
+    KeyQuota, RateGateSettings, fetch_key_quota, key_info_url, quota_command_report,
+};
 use crate::safety::ErrorClass;
 use crate::testutil::*;
 
@@ -106,7 +108,13 @@ fn p0_4_key_url_only_for_free_pool() {
 async fn p0_4_quota_shows_used_limit_remaining_from_fake_server() {
     let (base, served, seen) = fake_server(vec![answer(200, "", KEY_BODY)]).await;
     let key_url = format!("{base}/key");
-    let report = quota_command_report(Some(&key_url), Some("sk-test-123"), None).await;
+    let report = quota_command_report(
+        Some(&key_url),
+        Some("sk-test-123"),
+        None,
+        &RateGateSettings::default(),
+    )
+    .await;
     assert!(
         report.contains("free-model requests: used 12 / limit 50 (remaining 38)"),
         "{report}"
@@ -134,7 +142,13 @@ async fn p0_4_quota_lookup_error_is_clear_and_local_counts_still_shown() {
         r#"{"error":{"code":401,"message":"No auth credentials found"}}"#,
     )])
     .await;
-    let report = quota_command_report(Some(&format!("{base}/key")), None, None).await;
+    let report = quota_command_report(
+        Some(&format!("{base}/key")),
+        None,
+        None,
+        &RateGateSettings::default(),
+    )
+    .await;
     assert!(
         report.contains("quota lookup failed: HTTP 401: No auth credentials found"),
         "{report}"
@@ -145,8 +159,13 @@ async fn p0_4_quota_lookup_error_is_clear_and_local_counts_still_shown() {
 
 #[tokio::test]
 async fn p0_4_non_free_pool_quota_makes_no_request() {
-    let report =
-        quota_command_report(key_info_url("http://127.0.0.1:9/v1").as_deref(), None, None).await;
+    let report = quota_command_report(
+        key_info_url("http://127.0.0.1:9/v1").as_deref(),
+        None,
+        None,
+        &RateGateSettings::default(),
+    )
+    .await;
     assert!(report.starts_with("RateGate"), "{report}");
 }
 
