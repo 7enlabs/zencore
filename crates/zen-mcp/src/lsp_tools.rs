@@ -320,7 +320,7 @@ impl Tool for DiagnosticsTool {
             Err(e) => return ToolOutput::err(e.to_string()),
         };
         let path = resolve_file(ctx, &file);
-        match self.manager.cached_diagnostics(&path) {
+        match self.manager.cached_diagnostics(&path).await {
             None => ToolOutput::ok(format!(
                 "diagnostics {}:\n\n(no diagnostics available - no language server running for this file)",
                 path.display()
