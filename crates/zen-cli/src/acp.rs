@@ -2447,8 +2447,14 @@ fn handle_session_list(
         .map(ListedSession::to_json)
         .collect();
     let mut result = json!({ "sessions": page });
-    if offset + SESSION_LIST_PAGE_SIZE < total {
-        result["nextCursor"] = json!((offset + SESSION_LIST_PAGE_SIZE).to_string());
+    // Issue #452: a client-supplied cursor near usize::MAX made
+    // `offset + SESSION_LIST_PAGE_SIZE` overflow (panic in debug,
+    // wrap in release) and the wrapped value was emitted as the
+    // next nextCursor. Saturate: a huge cursor is an empty last
+    // page, so no nextCursor is emitted.
+    let next_offset = offset.saturating_add(SESSION_LIST_PAGE_SIZE);
+    if next_offset < total {
+        result["nextCursor"] = json!(next_offset.to_string());
     }
     Ok(result)
 }
@@ -7184,6 +7190,22 @@ mod tests {
         assert_eq!(err.0, -32602);
         // A cursor past the end is an empty last page, not an error.
         let page = handle_session_list(&state, None, &json!({"cursor": "999"})).unwrap();
+        assert_eq!(page["sessions"], json!([]));
+        assert!(page.get("nextCursor").is_none());
+    }
+
+    #[test]
+    fn session_list_huge_cursor_is_an_empty_last_page() {
+        // Issue #452: a client-supplied cursor near usize::MAX made
+        // `offset + SESSION_LIST_PAGE_SIZE` overflow - panicking in
+        // debug builds, wrapping in release builds - and the wrapped
+        // value was emitted as the next nextCursor, looping pagination
+        // forever. A huge cursor is an empty last page, not an error
+        // and never a wrapped nextCursor.
+        let (state, _buf) = test_state();
+        fake_session(&state, "s1", 0);
+        let page = handle_session_list(&state, None, &json!({ "cursor": usize::MAX.to_string() }))
+            .unwrap();
         assert_eq!(page["sessions"], json!([]));
         assert!(page.get("nextCursor").is_none());
     }
