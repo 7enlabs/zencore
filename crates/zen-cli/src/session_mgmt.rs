@@ -289,13 +289,19 @@ fn move_session_files(src: &Path, dst: &Path) -> Result<()> {
     if src_scratch.is_dir() {
         let dst_scratch = dst.with_extension("");
 
-        if let Err(e) = std::fs::rename(&src_scratch, &dst_scratch) {
-            eprintln!(
-                "warning: archived the transcript but could not move scratch dir {}: {}",
+        // Issue #460: a failed scratch move used to only warn, so the
+        // caller reported success with the session split in two
+        // (transcript moved, scratch left behind). Report the failure
+        // instead; the transcript has already moved at this point, so
+        // the error names the scratch dir that did not move.
+        std::fs::rename(&src_scratch, &dst_scratch).map_err(|e| {
+            anyhow!(
+                "failed to move scratch dir {} to {}: {}",
                 src_scratch.display(),
+                dst_scratch.display(),
                 e
-            );
-        }
+            )
+        })?;
     }
     Ok(())
 }
@@ -438,6 +444,32 @@ mod tests {
         assert!(list_all_sessions(&home, true).is_empty());
 
         assert!(delete_session(&home, "nope").is_err());
+    }
+
+    #[test]
+    fn move_session_files_scratch_failure_is_an_error() {
+        // Issue #460: the scratch-dir rename used to only warn, so the
+        // caller reported success with the session split in two
+        // (transcript moved, scratch left behind). A failed scratch
+        // move must fail the whole move.
+        let home = tmp_home("msf");
+        let src_dir = home.join("src");
+        let dst_dir = home.join("dst");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+        let src = src_dir.join("s.json");
+        fs::write(&src, "{}").unwrap();
+        let src_scratch = src.with_extension("");
+        fs::create_dir_all(&src_scratch).unwrap();
+        fs::write(src_scratch.join("work.txt"), "x").unwrap();
+        // A non-empty dir at the destination makes the scratch rename fail.
+        let dst = dst_dir.join("s.json");
+        let dst_scratch = dst.with_extension("");
+        fs::create_dir_all(&dst_scratch).unwrap();
+        fs::write(dst_scratch.join("stale.txt"), "y").unwrap();
+
+        let err = move_session_files(&src, &dst).unwrap_err();
+        assert!(err.to_string().contains("scratch"), "{err}");
     }
 
     #[test]
