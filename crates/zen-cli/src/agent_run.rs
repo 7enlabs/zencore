@@ -676,7 +676,12 @@ pub fn resolve_auto_compact_threshold(
     match flag_value.as_ref().or(setting) {
         Some(serde_json::Value::Bool(false)) => None,
         Some(serde_json::Value::Bool(true)) | None => Some(context_window * 80 / 100),
-        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        // Issue #451: a threshold of 0 is degenerate - it would make
+        // auto-compaction trigger immediately (or never terminate).
+        // The CLI flag parser rejects 0 (parse_autocompact requires
+        // v > 0), so treat 0 from settings (or a stray flag value)
+        // as off, not as a live zero-token threshold.
+        Some(serde_json::Value::Number(n)) => n.as_u64().filter(|v| *v > 0),
         _ => Some(context_window * 80 / 100),
     }
 }
@@ -2395,6 +2400,28 @@ mod tools_flag_tests {
         assert_eq!(
             resolve_auto_compact_threshold(Some("7000"), Some(&json!(3000)), 100_000),
             Some(7_000)
+        );
+    }
+
+    #[test]
+    fn auto_compact_zero_threshold_is_off() {
+        // Issue #451: a threshold of 0 is degenerate - it would make
+        // auto-compaction trigger immediately (or never terminate).
+        // The CLI flag parser rejects 0 (parse_autocompact requires
+        // v > 0), so the settings path must treat 0 as off too,
+        // instead of passing it through as Some(0).
+        use serde_json::json;
+        assert_eq!(
+            resolve_auto_compact_threshold(None, Some(&json!(0)), 100_000),
+            None
+        );
+        assert_eq!(
+            resolve_auto_compact_threshold(Some("0"), None, 100_000),
+            None
+        );
+        assert_eq!(
+            resolve_auto_compact_threshold(Some("0"), Some(&json!(3000)), 100_000),
+            None
         );
     }
 
