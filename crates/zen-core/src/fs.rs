@@ -28,12 +28,13 @@ use std::path::{Path, PathBuf};
 /// actually opened is a regular file inside `root` and is not ignored by
 /// the project's gitignore rules.
 ///
-/// The descriptor's own path is resolved (`/dev/fd` on Unix,
-/// `GetFinalPathNameByHandle` on Windows), canonicalized, and compared
-/// against the canonical `root`; the path spelling used for the open is
-/// never trusted. Canonicalizing the resolved path matters on macOS,
-/// where it can keep an intermediate symlink spelling (`/var/...` for a
-/// temp dir whose real path is `/private/var/...`). Containment,
+/// The descriptor's own path is resolved (`/dev/fd` on Linux,
+/// `fcntl(F_GETPATH)` on macOS, `GetFinalPathNameByHandle` on Windows),
+/// canonicalized, and compared against the canonical `root`; the path
+/// spelling used for the open is never trusted. Canonicalizing the
+/// resolved path matters on macOS, where it can keep an intermediate
+/// symlink spelling (`/var/...` for a temp dir whose real path is
+/// `/private/var/...`). Containment,
 /// regular-file type and gitignore are all checked on the resolved
 /// descriptor path, after the open. Gitignore is also
 /// checked on the requested spelling (see `requested_path_under_root`),
@@ -374,13 +375,27 @@ fn strip_verbatim_prefix(text: &str) -> String {
 
 /// Resolve the path of the file behind an open descriptor.
 ///
-/// On Unix `/dev/fd/<fd>` is a symlink to the opened file; the kernel
+/// On Linux `/dev/fd/<fd>` is a symlink to the opened file; the kernel
 /// resolves it to the real path, so a symlink swapped in before the open
-/// shows up as the outside target. On Windows the same information comes
-/// from `GetFinalPathNameByHandle`, which returns the final path with
-/// symlinks resolved.
+/// shows up as the outside target. On macOS `/dev/fd/<fd>` is not a
+/// reliable spelling for the opened file (it is exposed for some identity
+/// operations but the spelling is not traversable), so readlink there
+/// does not yield the opened file's path and every file fails closed;
+/// the documented macOS API is `fcntl(fd, F_GETPATH, buf)`. On Windows
+/// the same information comes from `GetFinalPathNameByHandle`, which
+/// returns the final path with symlinks resolved.
 fn resolved_fd_path(file: &File) -> Option<PathBuf> {
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let ret = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if getpath_failed(ret) {
+            return None;
+        }
+        path_from_getpath_buf(&buf)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::os::unix::io::AsRawFd;
         std::fs::read_link(format!("/dev/fd/{}", file.as_raw_fd())).ok()
@@ -407,6 +422,34 @@ fn resolved_fd_path(file: &File) -> Option<PathBuf> {
             String::from_utf16_lossy(&buf[..n as usize]),
         )))
     }
+}
+
+/// Whether `fcntl(fd, F_GETPATH, buf)` failed: any non-zero return.
+///
+/// Only the macOS branch calls this in production; it also exists in
+/// test builds so the check (and its mutants) is testable on Linux,
+/// where the macOS branch never compiles.
+#[cfg(any(target_os = "macos", test))]
+fn getpath_failed(ret: libc::c_int) -> bool {
+    ret != 0
+}
+
+/// Parse the NUL-terminated path buffer `fcntl(fd, F_GETPATH, buf)`
+/// writes on macOS. A buffer with no NUL terminator (a path longer than
+/// the buffer) or an empty path fails closed.
+///
+/// Only the macOS branch calls this in production; it also exists in
+/// test builds so the parsing logic (and its mutants) is testable on
+/// Linux, where the macOS branch never compiles.
+#[cfg(any(target_os = "macos", test))]
+fn path_from_getpath_buf(buf: &[u8]) -> Option<PathBuf> {
+    let end = buf.iter().position(|&b| b == 0)?;
+    if end == 0 {
+        return None;
+    }
+    Some(PathBuf::from(
+        String::from_utf8_lossy(&buf[..end]).into_owned(),
+    ))
 }
 
 /// Strip the `\\?\` verbatim prefix Windows APIs spell paths with, so a
@@ -470,6 +513,55 @@ mod tests {
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         assert!(open_file_inside_project(&alias.join("data.txt"), &alias).is_some());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolved_fd_path_matches_canonical_path() {
+        // Regression test for the macOS CI failure (18 tests): on macOS
+        // readlink("/dev/fd/<fd>") does not yield the opened file's
+        // path, so resolved_fd_path returned None and every file failed
+        // closed. The descriptor must resolve to the canonical path of
+        // the file that was actually opened, on every platform.
+        let dir = tmp("fdpath");
+        let p = dir.join("data.txt");
+        std::fs::write(&p, "x").unwrap();
+        let file = std::fs::File::open(&p).unwrap();
+        let resolved = resolved_fd_path(&file).expect("fd path must resolve");
+        assert_eq!(
+            std::fs::canonicalize(&resolved).unwrap(),
+            std::fs::canonicalize(&p).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn getpath_failed_only_on_nonzero() {
+        assert!(!getpath_failed(0));
+        assert!(getpath_failed(-1));
+        assert!(getpath_failed(1));
+    }
+
+    #[test]
+    fn getpath_buf_parsing() {
+        let mut buf = [0u8; 8];
+        buf[0] = b'/';
+        buf[1] = b'x';
+        buf[2] = 0;
+        buf[3] = b'y'; // bytes after the NUL are ignored
+        assert_eq!(path_from_getpath_buf(&buf), Some(PathBuf::from("/x")));
+        assert_eq!(path_from_getpath_buf(&[0u8; 4]), None);
+        assert_eq!(path_from_getpath_buf(b"/a"), None);
+        // Invalid UTF-8 is lossy-decoded, never a panic: a path from the
+        // kernel is bytes first, and F_GETPATH may spell names the
+        // process locale cannot decode.
+        let mut non_utf8 = [0u8; 4];
+        non_utf8[0] = b'/';
+        non_utf8[1] = 0xff;
+        non_utf8[2] = 0;
+        assert_eq!(
+            path_from_getpath_buf(&non_utf8),
+            Some(PathBuf::from("/\u{fffd}"))
+        );
     }
 
     #[test]
