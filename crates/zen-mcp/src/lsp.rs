@@ -1141,6 +1141,16 @@ pub struct LspManager {
     /// `MAX_CONSECUTIVE_DEAD_SERVERS` the manager refuses to respawn
     /// until `RESPAWN_COOLDOWN` has passed.
     failures: Mutex<HashMap<ServerKey, (u32, Instant)>>,
+
+    /// Serializes `connection_for` (#408): the cache check and the
+    /// insert are separated by the async server start, so without
+    /// this two concurrent calls for the same key would both miss
+    /// the cache and spawn duplicate servers, leaking the loser's
+    /// child process. A tokio mutex (not one of the std mutexes
+    /// above) because it is held across the start await. No caller
+    /// holds it while calling back into `connection_for`, so it
+    /// cannot deadlock re-entrantly.
+    start_lock: tokio::sync::Mutex<()>,
 }
 
 impl LspManager {
@@ -1153,6 +1163,7 @@ impl LspManager {
                 debounce: DIAGNOSTICS_DEBOUNCE,
             }),
             failures: Mutex::new(HashMap::new()),
+            start_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1325,6 +1336,14 @@ impl LspManager {
 
     pub(crate) async fn connection_for(&self, path: &Path) -> anyhow::Result<Arc<LspConnection>> {
         let key = server_key(path)?;
+        // Hold the start lock for the whole check + start + insert
+        // (#408): without it a second concurrent call for the same
+        // key misses the cache while the first is still starting its
+        // server and spawns a duplicate. The waiter then finds the
+        // first caller's connection in the cache. The guard drops on
+        // every return path, including a failed start, so a failure
+        // can never wedge later calls.
+        let _start_guard = self.start_lock.lock().await;
         // Take the cached connection out of the lock first: the evict
         // below re-locks `servers`, so holding the guard from the `if
         // let` scrutinee across it would deadlock the thread. Found by
