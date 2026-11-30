@@ -2008,7 +2008,14 @@ async fn slash_quota(
 }
 
 async fn slash_commit(cwd: &Path, arg: &str) -> Result<LineAction> {
-    let files = crate::git::changed_files(cwd);
+    // #435: `None` means git status could not be probed (timeout or
+    // failure). Refuse to report a clean tree we cannot verify.
+    let Some(files) = crate::git::changed_files(cwd) else {
+        println!(
+            "could not determine changed files (git status timed out or failed); refusing to report a clean tree"
+        );
+        return Ok(LineAction::Continue);
+    };
     if files.is_empty() {
         println!("nothing to commit (working tree clean)");
     } else {
@@ -2174,7 +2181,13 @@ async fn slash_context(
         "{}",
         commands::context_report(
             &agent.config.system_prompt,
-            &zen_ext::memory_prompt_with_root(cwd, home, cwd, cfg.folder_trusted),
+            &zen_ext::memory_prompt_with_root_and_excludes(
+                cwd,
+                home,
+                cwd,
+                &cfg.zen_md_excludes,
+                cfg.folder_trusted,
+            ),
             &agent.tools_for_request(),
             agent.messages(),
             agent.config.context_window,
@@ -2822,7 +2835,13 @@ async fn slash_memory(
     home: Option<&Path>,
     cfg: &mut crate::settings::ResolvedConfig,
 ) -> Result<LineAction> {
-    for (p, _) in zen_ext::memory_files_with_root(cwd, home, cwd, cfg.folder_trusted) {
+    for (p, _) in zen_ext::memory_files_with_root_and_excludes(
+        cwd,
+        home,
+        cwd,
+        &cfg.zen_md_excludes,
+        cfg.folder_trusted,
+    ) {
         println!("{}", p.display());
     }
     Ok(LineAction::Continue)
@@ -2835,7 +2854,13 @@ async fn slash_memories(
 ) -> Result<LineAction> {
     println!(
         "{}",
-        zen_ext::memories_report_with_root(cwd, home, cwd, cfg.folder_trusted)
+        zen_ext::memories_report_with_root_and_excludes(
+            cwd,
+            home,
+            cwd,
+            &cfg.zen_md_excludes,
+            cfg.folder_trusted,
+        )
     );
     Ok(LineAction::Continue)
 }
