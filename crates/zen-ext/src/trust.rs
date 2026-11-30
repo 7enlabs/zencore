@@ -1,7 +1,12 @@
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const TRUST_ENV: &str = "ZEN_TRUST_FOLDER";
+
+/// Per-call counter for trust-store temp-file names, so two calls
+/// in one process never share a temp name (issue #411).
+static TRUST_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn trust_env_set() -> bool {
     std::env::var(TRUST_ENV)
@@ -71,19 +76,54 @@ pub fn trust_folder(cwd: &Path, home: Option<&Path>) -> std::io::Result<()> {
     let store = trust_store_path(home)
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no home directory"))?;
     let entry = canon(cwd).to_string_lossy().into_owned();
+    if let Some(dir) = store.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Issue #411: hold an exclusive lock across the whole
+    // read-modify-write, so two concurrent trusts (two processes,
+    // or two threads in one process) serialize instead of both
+    // reading the same stale list and the last rename silently
+    // dropping the other's entry. Same shape as the settings lock
+    // (issue #319): the lock file sits next to the store because
+    // the store itself may not exist yet.
+    let _lock = acquire_trust_store_lock(&store)?;
     let mut list = read_store(&store);
     if !list.contains(&entry) {
         list.push(entry);
     }
-    if let Some(dir) = store.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let tmp = store.with_extension(format!("json.tmp-{}", std::process::id()));
+    // The temp name is unique per call (pid + a per-process
+    // counter), not just pid-scoped, so two threads in one process
+    // can no longer rename away each other's temp file.
+    let n = TRUST_TMP_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let tmp = store.with_extension(format!("json.tmp-{}-{n}", std::process::id()));
     std::fs::write(
         &tmp,
         serde_json::to_string_pretty(&json!({ "trusted": list }))? + "\n",
     )?;
     std::fs::rename(&tmp, &store)
+}
+
+/// Guard holding the exclusive lock on the trust-store lock file.
+/// The lock is released when the guard drops (closing the file
+/// releases the flock); a crashed holder releases it with the
+/// process, so it can never stick.
+struct TrustStoreLock {
+    _file: std::fs::File,
+}
+
+fn acquire_trust_store_lock(store: &Path) -> std::io::Result<TrustStoreLock> {
+    use fs2::FileExt;
+    // The file only carries the flock; its content is never read
+    // or written, so it must not be truncated on open.
+    let lock_path = store.with_extension("json.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    // Blocking: the holder only does one quick read-modify-write.
+    file.lock_exclusive()?;
+    Ok(TrustStoreLock { _file: file })
 }
 
 pub(crate) fn gated_keys(layer: &Value) -> Vec<&'static str> {
@@ -261,6 +301,48 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::fs;
+
+    // Issue #411: concurrent trust_folder calls must not lose entries.
+    // Without a lock across the read-modify-write cycle, threads that
+    // read the same stale list each append only their own entry and
+    // the last rename wins, dropping the others. The barrier makes
+    // all threads read at the same moment so the race reproduces.
+    #[test]
+    fn concurrent_trust_folder_loses_no_entries() {
+        use std::sync::{Arc, Barrier};
+        let t = TempDir::new();
+        let home = t.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let n = 16;
+        let barrier = Arc::new(Barrier::new(n));
+        let mut handles = Vec::new();
+        for i in 0..n {
+            let proj = t.path().join(format!("proj-{i}"));
+            fs::create_dir_all(&proj).unwrap();
+            let home = home.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                trust_folder(&proj, Some(&home)).unwrap();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let stored = read_store(&trust_store_path(Some(&home)).unwrap());
+        assert_eq!(
+            stored.len(),
+            n,
+            "concurrent trusts lost entries: {stored:?}"
+        );
+        for i in 0..n {
+            let proj = t.path().join(format!("proj-{i}"));
+            assert!(
+                is_folder_trusted(&proj, Some(&home)),
+                "proj-{i} missing from store: {stored:?}"
+            );
+        }
+    }
 
     #[test]
     fn store_roundtrip_and_subfolders() {
