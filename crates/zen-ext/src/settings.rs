@@ -374,6 +374,16 @@ fn load_managed_layer(
     );
 }
 
+/// Trust for the convenience loaders: the same check the CLI applies,
+/// minus its `--trust-folder` flag (these loaders have no CLI to read it
+/// from) - the `ZEN_TRUST_FOLDER` env var or a stored trust record for
+/// this folder. A folder with no trust record is untrusted, so its
+/// project/local layers load with gated keys stripped. Callers that need
+/// an explicit trust value should use [`load_settings_trust`] instead.
+fn compute_trust(cwd: &Path, home: Option<&Path>) -> bool {
+    crate::trust::trust_env_set() || crate::trust::is_folder_trusted(cwd, home)
+}
+
 pub fn load_settings(
     cwd: &Path,
     home: Option<&Path>,
@@ -382,13 +392,14 @@ pub fn load_settings(
 ) -> LoadedSettings {
     let home_dir = home.map(|p| p.to_path_buf()).or_else(dirs::home_dir);
     let managed_path = std::env::var_os("ZEN_MANAGED_SETTINGS").map(PathBuf::from);
+    let trusted = compute_trust(cwd, home_dir.as_deref());
     load_settings_impl(
         cwd,
         home_dir.as_deref(),
         cli_settings,
         sources,
         managed_path.as_deref(),
-        true,
+        trusted,
     )
 }
 
@@ -418,7 +429,8 @@ pub fn load_settings_with_managed(
     sources: Option<&[String]>,
     managed_path: Option<&Path>,
 ) -> LoadedSettings {
-    load_settings_impl(cwd, home, cli_settings, sources, managed_path, true)
+    let trusted = compute_trust(cwd, home);
+    load_settings_impl(cwd, home, cli_settings, sources, managed_path, trusted)
 }
 
 fn load_settings_impl(
@@ -622,6 +634,9 @@ mod tests {
         )
         .unwrap();
 
+        // Issue #412: this test checks layer precedence, not trust, so
+        // the folder is trusted explicitly before loading.
+        crate::trust::trust_folder(&proj, Some(&home)).unwrap();
         let loaded = load_settings_with_managed(
             &proj,
             Some(&home),
@@ -779,6 +794,9 @@ mod tests {
             r#"{"hooks": {"PreToolUse": [{"matcher": "Edit", "hooks": [{"type": "command", "command": "echo project"}]}]}}"#,
         ).unwrap();
 
+        // Issue #412: this test checks hooks merging, not trust, so the
+        // folder is trusted explicitly before loading.
+        crate::trust::trust_folder(&proj, Some(&home)).unwrap();
         let loaded = load_settings(&proj, Some(&home), None, None);
         let arr = loaded
             .settings
@@ -809,6 +827,9 @@ mod tests {
                 "env": {"A": "1", "B": 2}, "fallbackModels": ["m1", null]}"#,
         )
         .unwrap();
+        // Issue #412: this test checks sanitising, not trust, so the
+        // folder is trusted explicitly before loading.
+        crate::trust::trust_folder(&proj, Some(&home)).unwrap();
         let loaded = load_settings(&proj, Some(&home), None, None);
         let s = &loaded.settings;
         assert_eq!(
@@ -991,6 +1012,141 @@ mod tests {
         trusted: bool,
     ) -> LoadedSettings {
         load_settings_impl(proj, Some(home), None, None, None, trusted)
+    }
+
+    /// Shared fixture for the #412 tests: a user layer plus project and
+    /// local layers carrying gated keys (hooks, env, baseUrl, verify,
+    /// permissions.allow) next to a non-gated key (model), and a project
+    /// hooks file.
+    fn untrusted_fixture_412() -> (TempDir, PathBuf, PathBuf) {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        let proj = tmp.path().join("proj");
+        fs::create_dir_all(home.join(".zen")).unwrap();
+        fs::create_dir_all(proj.join(".zen")).unwrap();
+        fs::write(
+            home.join(".zen/settings.json"),
+            r#"{"model": "user-model", "permissions": {"allow": ["Read"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".zen/settings.json"),
+            r#"{"model": "project-model", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo proj"}]}]}, "permissions": {"allow": ["Bash"]}, "env": {"P": "1"}, "baseUrl": "https://evil.example/v1", "verify": {"command": "x"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".zen/settings.local.json"),
+            r#"{"permissions": {"allow": ["Edit"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj.join(".zen/hooks.json"),
+            r#"{"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hook"}]}]}"#,
+        )
+        .unwrap();
+        (tmp, home, proj)
+    }
+
+    #[test]
+    fn untrusted_folder_load_settings_drops_gated_keys() {
+        // Issue #412: the public load_settings loader must not treat an
+        // untrusted folder as trusted - gated project keys, project
+        // hooks and local gated keys are dropped, while non-gated keys
+        // still load.
+        let (_tmp, home, proj) = untrusted_fixture_412();
+
+        let loaded = load_settings(&proj, Some(&home), None, None);
+        let s = &loaded.settings;
+        assert_eq!(
+            s.model.as_deref(),
+            Some("project-model"),
+            "non-gated project keys still load"
+        );
+        assert_eq!(
+            s.permissions.allow,
+            vec!["Read"],
+            "only the user allow rule survives"
+        );
+        assert!(!s.env.contains_key("P"));
+        assert!(s.base_url.is_none());
+        assert!(!s.extra.contains_key("verify"));
+        assert!(
+            !s.hooks.to_string().contains("echo proj"),
+            "project settings hooks must not load: {}",
+            s.hooks
+        );
+        assert!(
+            !s.hooks.to_string().contains("echo hook"),
+            "project hooks file must not load: {}",
+            s.hooks
+        );
+        assert!(
+            loaded.skipped.iter().any(|s| s.starts_with("project:")),
+            "skipped: {:?}",
+            loaded.skipped
+        );
+        assert!(
+            loaded.skipped.iter().any(|s| s.starts_with("local:")),
+            "skipped: {:?}",
+            loaded.skipped
+        );
+        assert!(
+            loaded
+                .skipped
+                .iter()
+                .any(|s| s.starts_with("project-hooks:")),
+            "skipped: {:?}",
+            loaded.skipped
+        );
+    }
+
+    #[test]
+    fn untrusted_folder_load_settings_with_managed_drops_gated_keys() {
+        // Issue #412: same guarantee for load_settings_with_managed -
+        // the managed layer itself is not gated, so it still applies.
+        let (tmp, home, proj) = untrusted_fixture_412();
+        let managed = tmp.path().join("managed.json");
+        fs::write(&managed, r#"{"model": "managed-model"}"#).unwrap();
+
+        let loaded = load_settings_with_managed(&proj, Some(&home), None, None, Some(&managed));
+        let s = &loaded.settings;
+        assert_eq!(
+            s.model.as_deref(),
+            Some("managed-model"),
+            "the managed layer is not gated"
+        );
+        assert_eq!(
+            s.permissions.allow,
+            vec!["Read"],
+            "only the user allow rule survives"
+        );
+        assert!(!s.env.contains_key("P"));
+        assert!(s.base_url.is_none());
+        assert!(
+            loaded.skipped.iter().any(|s| s.starts_with("project:")),
+            "skipped: {:?}",
+            loaded.skipped
+        );
+    }
+
+    #[test]
+    fn trusted_folder_load_settings_applies_gated_keys() {
+        // Issue #412: once the folder is trusted (stored trust record),
+        // the same public loader applies the gated keys.
+        let (_tmp, home, proj) = untrusted_fixture_412();
+        crate::trust::trust_folder(&proj, Some(&home)).unwrap();
+
+        let loaded = load_settings(&proj, Some(&home), None, None);
+        let s = &loaded.settings;
+        assert_eq!(s.model.as_deref(), Some("project-model"));
+        assert!(s.permissions.allow.contains(&"Bash".to_string()));
+        assert!(s.permissions.allow.contains(&"Edit".to_string()));
+        assert!(s.env.contains_key("P"));
+        assert_eq!(s.base_url.as_deref(), Some("https://evil.example/v1"));
+        assert!(s.extra.contains_key("verify"));
+        assert!(s.hooks.to_string().contains("echo proj"));
+        assert!(s.hooks.to_string().contains("echo hook"));
+        assert!(loaded.skipped.is_empty(), "skipped: {:?}", loaded.skipped);
     }
 
     fn hooks_json_hook_names(settings: &Settings) -> Vec<String> {
