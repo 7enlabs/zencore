@@ -224,6 +224,13 @@ impl LoopGuard {
             return;
         }
         let Some((fp, text)) = Self::error_fingerprint(&out.content) else {
+            // Issue #361: an error with nothing comparable is not the
+            // same error as the previous one - it breaks the streak
+            // instead of leaving it standing for the next identical
+            // error to complete into a false trip.
+            self.error_repeat = 0;
+            self.last_error = None;
+            self.last_error_text.clear();
             return;
         };
         if self.last_error == Some(fp) {
@@ -357,6 +364,35 @@ mod tests {
 
     fn err(content: &str) -> ToolOutput {
         ToolOutput::err(content)
+    }
+
+    #[test]
+    fn unfingerprintable_error_breaks_error_streak() {
+        // Issue #361: an error with nothing comparable (empty content)
+        // returned early from observe_error without resetting the
+        // streak, so the errors around it still counted as "in a row"
+        // and the guard tripped on a false streak.
+        let mut g = LoopGuard::new(3);
+        let e = err("error: boom");
+        g.observe_call("Bash", &json!({"command": "a"}), &e);
+        g.observe_call("Bash", &json!({"command": "b"}), &e);
+        assert_eq!(g.take_stuck(), None);
+        g.observe_call("Bash", &json!({"command": "empty"}), &err(""));
+        assert_eq!(g.take_stuck(), None);
+        g.observe_call("Bash", &json!({"command": "c"}), &e);
+        g.observe_call("Bash", &json!({"command": "d"}), &e);
+        assert_eq!(
+            g.take_stuck(),
+            None,
+            "empty error must break the error streak"
+        );
+        // The streak restarts after the break: a third identical
+        // error in a row still trips.
+        g.observe_call("Bash", &json!({"command": "e"}), &e);
+        assert_eq!(
+            g.take_stuck().map(|s| s.kind),
+            Some(LoopStuckKind::RepeatedError)
+        );
     }
 
     #[test]
