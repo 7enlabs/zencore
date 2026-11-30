@@ -2704,6 +2704,7 @@ fn proc_state(pid: u32) -> Option<char> {
 /// Mock server that spawns a `sleep 60` grandchild in its own process
 /// group and records the grandchild pid in argv[3] (#409): killing
 /// only the server must not leave the grandchild behind.
+#[cfg(unix)]
 const MOCK_SERVER_GRANDCHILD: &str = r##"#!/usr/bin/env python3
 import sys, json, subprocess
 
@@ -2754,6 +2755,7 @@ while True:
         break
 "##;
 
+#[cfg(unix)]
 fn mock_grandchild_setup() -> Option<(MockSetup, PathBuf)> {
     let py = find_binary("python3")?;
     let tmp = unique_tmpdir("mock-grandchild");

@@ -601,7 +601,7 @@ impl LspClient {
 
     /// PID of the child server process, if it has not been killed yet
     /// (#409): lets tests observe the child in /proc directly.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn child_pid(&self) -> Option<u32> {
         self.child_pid.lock().ok().and_then(|g| *g)
     }
@@ -697,7 +697,7 @@ impl LspConnection {
 
     /// PID of the child server process, if it has not been killed yet
     /// (#409): lets tests observe the child in /proc directly.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn child_pid(&self) -> Option<u32> {
         self.client.child_pid()
     }
