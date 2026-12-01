@@ -855,4 +855,23 @@ exclude_re = [
   # arm stops returning that value, this mutant stops being equivalent:
   # remove this exclusion and kill it with a test.
   "agent_run\\.rs:678:9: delete match arm Some\\(serde_json::Value::Bool\\(true\\)\\) \\| None in resolve_auto_compact_threshold",
+  # PR #595 (issue #593), repl.rs slash_custom_command
+  # (line 3044, col 43): replace && with || in
+  # `.filter(|m| !m.is_empty() && *m != "inherit")`.
+  # EQUIVALENT (waived by ZC Leader, Telegram tin 26383,
+  # 2026-11-30; verified by the worker, 2026-11-30): the filter
+  # keeps a model pin only when it is non-empty and not "inherit".
+  # With ||, an empty or "inherit" pin passes the filter, but the
+  # switch then refuses the unknown pin and leaves the model
+  # unchanged, so the observable outcome is the same. Verified
+  # experimentally: with && replaced by ||, the inherit-pin test
+  # (`slash_command_model_inherit_pin_does_not_switch`) AND the
+  # full zen-cli lib suite (1299 passed + the 2 pre-existing
+  # baseline failures) still pass, so no test can kill this mutant.
+  # EXPIRY (2027-02-28): if switch_model_with_hooks starts
+  # accepting "inherit" or "" as a real model, or a test is added
+  # asserting the pin is filtered before the switch, this mutant
+  # stops being equivalent: remove this exclusion and kill it with
+  # that test.
+  "repl\\.rs:3044:43: replace && with \\|\\| in slash_custom_command",
 ]

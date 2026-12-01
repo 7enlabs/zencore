@@ -1587,1203 +1587,1510 @@ async fn handle_slash(
     let mut it = line.splitn(2, char::is_whitespace);
     let cmd = it.next().unwrap_or("").to_string();
     let arg = it.next().unwrap_or("").trim().to_string();
-
     match cmd.as_str() {
-        "/exit" | "/quit" => return Ok(LineAction::Exit),
-        "/help" => {
-            println!("Built-in commands:");
-            let catalog = commands::slash_command_catalog();
-            for group in commands::HELP_GROUP_ORDER {
-                println!("{}", repl.theme.paint(repl_polish::ColorRole::Dim, group));
-                for (name, desc) in &catalog {
-                    if commands::help_group(name) == *group {
-                        println!("  {:<16} {}", name, desc);
-                    }
-                }
-            }
+        "/exit" | "/quit" => Ok(LineAction::Exit),
+        "/help" => slash_help(cwd, home, cfg, repl).await,
+        "/clear" => slash_clear(cli, cwd, cfg, repl, agent, session_id).await,
+        "/compact" => slash_compact(cwd, cfg, agent, session_id, &arg).await,
+        "/model" => slash_model(cwd, home, cfg, repl, agent, &arg).await,
+        "/provider" => slash_provider(cwd, home, cfg, repl, agent, &arg).await,
+        "/btw" => slash_btw(cfg, agent, &arg).await,
+        "/cost" => slash_cost(cfg, agent).await,
+        "/flightdeck" => slash_flightdeck(repl).await,
+        "/quota" => slash_quota(home, cfg).await,
+        "/commit" => slash_commit(cwd, &arg).await,
+        "/worktree" => slash_worktree(cwd, cfg, agent, session_id, &arg).await,
+        "/context" => slash_context(cwd, home, cfg, agent).await,
+        "/expand" => slash_expand(repl, &arg).await,
+        "/undo" => slash_undo(repl, agent, &arg).await,
+        "/diff" => slash_diff(cwd, repl, &arg).await,
+        "/terse" => slash_terse(agent).await,
+        "/add-dir" => slash_add_dir(cwd, agent, &arg).await,
+        "/done" => slash_done(cwd, repl, agent).await,
+        "/scope" => slash_scope(cwd, repl, agent, &arg).await,
+        "/export" => slash_export(cwd, agent, session_id, &arg).await,
+        "/rename" => slash_rename(repl, session_id, &arg).await,
+        "/loop" => slash_loop(repl, agent, &arg).await,
+        "/goal" => slash_goal(repl, &arg).await,
+        "/personality" => slash_personality(repl, agent, &arg).await,
+        "/vim" => slash_vim(repl).await,
+        "/theme" => slash_theme(repl, &arg).await,
+        "/review" | "/init" => {
+            slash_review_init(
+                SlashCtx {
+                    cli,
+                    cwd,
+                    home,
+                    cfg,
+                    repl,
+                    agent,
+                },
+                &arg,
+                &cmd,
+                line,
+            )
+            .await
+        }
+        "/map" => slash_map(cli, cwd).await,
+        "/map-refresh" => slash_map_refresh(cli, cwd).await,
+        "/deep-research" => slash_deep_research(repl, agent, &arg).await,
+        "/pr_comments" => slash_pr_comments(cwd, cfg, repl, agent, &arg).await,
+        "/ci-fix" => slash_ci_fix(cwd, cfg, repl, agent).await,
+        "/status" => slash_status(cli, cfg, repl, agent, session_id).await,
+        "/plan" => slash_plan(repl, agent).await,
+        "/permissions" => slash_permissions(cfg).await,
+        "/config" => slash_config(cwd, cfg, agent, &arg).await,
+        "/memory" => slash_memory(cwd, home, cfg).await,
+        "/memories" => slash_memories(cwd, home, cfg).await,
+        "/todos" => slash_todos(agent).await,
+        "/agents" => slash_agents(cli, cwd, home).await,
+        "/mcp" => slash_mcp(repl).await,
+        "/hooks" => slash_hooks(cfg).await,
+        "/skills" => slash_skills(cwd, home, cfg).await,
+        "/resume" | "/continue" => slash_resume_continue(cli, cwd, home, repl, agent, &arg).await,
+        "/recall" => slash_recall(cli, cwd, home, agent, session_id, &arg).await,
+        other => {
+            slash_custom_command(
+                SlashCtx {
+                    cli,
+                    cwd,
+                    home,
+                    cfg,
+                    repl,
+                    agent,
+                },
+                session_id,
+                line,
+                other,
+            )
+            .await
+        }
+    }
+}
 
-            let custom = zen_ext::discover_slash_commands(cwd, home, cfg.folder_trusted);
-            if !custom.is_empty() {
-                println!("Custom commands and skills:");
-                for c in &custom {
-                    match &c.description {
-                        Some(d) => println!("  /{}  {}", c.name, d),
-                        None => println!("  /{}", c.name),
-                    }
-                }
-            }
-        }
-        "/clear" => {
-            // Core-perfect phase 2 (B6): clearing drops the in-memory
-            // conversation. Ask first on a terminal; piped input keeps
-            // the old behaviour (a scripted /clear must not eat the
-            // next scripted line as its answer).
-            if !agent.messages().is_empty()
-                && std::io::IsTerminal::is_terminal(&std::io::stdin())
-                && !prompt_yes_no(
-                    "Clear the conversation and start a new session? The transcript stays on disk and can be resumed with /resume.",
-                )
-            {
-                println!("Kept the current conversation.");
-                return Ok(LineAction::Continue);
-            }
-            crate::agent_run::run_session_end(&agent.hooks, session_id, cwd, cfg, "clear").await;
-            agent.set_messages(vec![]);
+/// The REPL state shared by slash handlers that need most of it.
+/// Issue #593: bundling keeps `slash_review_init` and
+/// `slash_custom_command` under clippy's seven-argument limit without
+/// changing what they receive; handlers that need less keep explicit
+/// parameters.
+struct SlashCtx<'a, 'r> {
+    cli: &'a Cli,
+    cwd: &'a Path,
+    home: Option<&'a Path>,
+    cfg: &'a mut crate::settings::ResolvedConfig,
+    repl: &'a mut ReplState<'r>,
+    agent: &'a mut zen_agent::Agent,
+}
 
-            let new_id = crate::session::new_session_id();
-            if cli.ephemeral {
-                agent.ctx.session_dir = None;
-                *repl.writer = crate::session::TranscriptWriter::ephemeral(&new_id, cwd);
-            } else {
-                let path = repl
-                    .writer
-                    .path
-                    .as_ref()
-                    .expect("non-ephemeral writer always has a path")
-                    .with_file_name(format!("{}.jsonl", new_id));
-                agent.ctx.session_dir = Some(crate::session::session_scratch_dir(&path));
-                if let Some(r) = &repl.recorder {
-                    r.set_path(path.clone());
-                }
-                *repl.writer = crate::session::TranscriptWriter::new(path, &new_id, cwd);
-            }
-            *repl.session_id = new_id.clone();
-            agent.ctx.session_id = new_id.clone();
-            repl.goal = None;
-            repl_session_start(agent, &new_id, cwd, cfg, "clear").await;
-            println!("context cleared, new session: {}", new_id);
-        }
-        "/compact" => {
-            let focus = if arg.is_empty() {
-                None
-            } else {
-                Some(arg.as_str())
-            };
-            match agent.compact(focus, "manual").await {
-                Ok(()) => {
-                    println!("context compacted");
-                    repl_session_start(agent, session_id, cwd, cfg, "compact").await;
-                }
-                Err(e) => eprintln!("compact failed: {}", e),
+async fn slash_help(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+) -> Result<LineAction> {
+    println!("Built-in commands:");
+    let catalog = commands::slash_command_catalog();
+    for group in commands::HELP_GROUP_ORDER {
+        println!("{}", repl.theme.paint(repl_polish::ColorRole::Dim, group));
+        for (name, desc) in &catalog {
+            if commands::help_group(name) == *group {
+                println!("  {:<16} {}", name, desc);
             }
         }
-        "/model" => {
-            let (rows, stale_warning) = available_model_rows(home, &cfg.base_url);
-            // Core-perfect phase 2 (B2): keep the listed rows for
-            // Tab completion of the /model argument.
-            repl.model_rows = rows
-                .iter()
-                .map(|r| (r.short.clone(), r.provider.clone(), r.id.clone()))
-                .collect();
-            if let Some(w) = &stale_warning {
-                eprintln!("{w}");
+    }
+
+    let custom = zen_ext::discover_slash_commands(cwd, home, cfg.folder_trusted);
+    if !custom.is_empty() {
+        println!("Custom commands and skills:");
+        for c in &custom {
+            match &c.description {
+                Some(d) => println!("  /{}  {}", c.name, d),
+                None => println!("  /{}", c.name),
             }
-            if arg.is_empty() {
-                // Bare `/model` on a terminal opens the arrow-key
-                // picker (B2); piped input keeps the numbered list
-                // so a scripted `/model` never blocks on a prompt.
-                if should_open_model_picker(
-                    std::io::IsTerminal::is_terminal(&std::io::stdin()),
-                    &rows,
-                ) {
-                    match run_model_picker(&agent.config.model, &rows) {
-                        Ok(Some(id)) => {
-                            apply_picked_model(&id, cfg, agent, repl, home, cwd).await;
-                        }
-                        Ok(None) => {
-                            println!("model unchanged (still {})", agent.config.model);
-                        }
-                        Err(e) => {
-                            eprintln!("model picker failed ({e}); showing the list instead");
-                            print!(
-                                "{}",
-                                format_model_list(&agent.config.model, &rows, repl.auto_model)
-                            );
-                        }
-                    }
-                } else {
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_clear(
+    cli: &Cli,
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+) -> Result<LineAction> {
+    // Core-perfect phase 2 (B6): clearing drops the in-memory
+    // conversation. Ask first on a terminal; piped input keeps
+    // the old behaviour (a scripted /clear must not eat the
+    // next scripted line as its answer).
+    if !agent.messages().is_empty()
+        && std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && !prompt_yes_no(
+            "Clear the conversation and start a new session? The transcript stays on disk and can be resumed with /resume.",
+        )
+    {
+        println!("Kept the current conversation.");
+        return Ok(LineAction::Continue);
+    }
+    crate::agent_run::run_session_end(&agent.hooks, session_id, cwd, cfg, "clear").await;
+    agent.set_messages(vec![]);
+
+    let new_id = crate::session::new_session_id();
+    if cli.ephemeral {
+        agent.ctx.session_dir = None;
+        *repl.writer = crate::session::TranscriptWriter::ephemeral(&new_id, cwd);
+    } else {
+        let path = repl
+            .writer
+            .path
+            .as_ref()
+            .expect("non-ephemeral writer always has a path")
+            .with_file_name(format!("{}.jsonl", new_id));
+        agent.ctx.session_dir = Some(crate::session::session_scratch_dir(&path));
+        if let Some(r) = &repl.recorder {
+            r.set_path(path.clone());
+        }
+        *repl.writer = crate::session::TranscriptWriter::new(path, &new_id, cwd);
+    }
+    *repl.session_id = new_id.clone();
+    agent.ctx.session_id = new_id.clone();
+    repl.goal = None;
+    repl_session_start(agent, &new_id, cwd, cfg, "clear").await;
+    println!("context cleared, new session: {}", new_id);
+    Ok(LineAction::Continue)
+}
+
+async fn slash_compact(
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+    arg: &str,
+) -> Result<LineAction> {
+    let focus = if arg.is_empty() { None } else { Some(arg) };
+    match agent.compact(focus, "manual").await {
+        Ok(()) => {
+            println!("context compacted");
+            repl_session_start(agent, session_id, cwd, cfg, "compact").await;
+        }
+        Err(e) => eprintln!("compact failed: {}", e),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_model(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    let (rows, stale_warning) = available_model_rows(home, &cfg.base_url);
+    // Core-perfect phase 2 (B2): keep the listed rows for
+    // Tab completion of the /model argument.
+    repl.model_rows = rows
+        .iter()
+        .map(|r| (r.short.clone(), r.provider.clone(), r.id.clone()))
+        .collect();
+    if let Some(w) = &stale_warning {
+        eprintln!("{w}");
+    }
+    if arg.is_empty() {
+        // Bare `/model` on a terminal opens the arrow-key
+        // picker (B2); piped input keeps the numbered list
+        // so a scripted `/model` never blocks on a prompt.
+        if should_open_model_picker(std::io::IsTerminal::is_terminal(&std::io::stdin()), &rows) {
+            match run_model_picker(&agent.config.model, &rows) {
+                Ok(Some(id)) => {
+                    apply_picked_model(&id, cfg, agent, repl, home, cwd).await;
+                }
+                Ok(None) => {
+                    println!("model unchanged (still {})", agent.config.model);
+                }
+                Err(e) => {
+                    eprintln!("model picker failed ({e}); showing the list instead");
                     print!(
                         "{}",
                         format_model_list(&agent.config.model, &rows, repl.auto_model)
                     );
                 }
-            } else if crate::models::is_auto_model(&arg) {
-                // Auto mode back on (Leader tin 7962): the current
-                // provider's best free model.
-                match crate::models::provider_for_base_url(&cfg.base_url)
-                    .and_then(crate::models::provider_default_model)
+            }
+        } else {
+            print!(
+                "{}",
+                format_model_list(&agent.config.model, &rows, repl.auto_model)
+            );
+        }
+    } else if crate::models::is_auto_model(arg) {
+        // Auto mode back on (Leader tin 7962): the current
+        // provider's best free model.
+        match crate::models::provider_for_base_url(&cfg.base_url)
+            .and_then(crate::models::provider_default_model)
+        {
+            Some(entry) => {
+                let id = entry.id.to_string();
+                match switch_model_with_hooks(ModelSwitchRequest {
+                    requested: &id,
+                    source: "command",
+                    cfg,
+                    agent,
+                    repl,
+                    home,
+                })
+                .await
                 {
-                    Some(entry) => {
-                        let id = entry.id.to_string();
-                        match switch_model_with_hooks(ModelSwitchRequest {
-                            requested: &id,
-                            source: "command",
-                            cfg,
-                            agent,
-                            repl,
-                            home,
-                        })
-                        .await
-                        {
-                            Ok(msg) => {
-                                repl.auto_model = true;
-                                report_model_switch(
-                                    cwd,
-                                    true,
-                                    &cfg.model,
-                                    &cfg.base_url,
-                                    &format!("{msg} (auto)"),
-                                );
-                            }
-                            Err(e) => eprintln!("{e}"),
-                        }
-                    }
-                    None => {
-                        eprintln!("auto needs a known provider; the current base URL is custom")
-                    }
-                }
-            } else {
-                match pick_model(&arg, &rows) {
-                    Ok(id) => {
-                        match switch_model_with_hooks(ModelSwitchRequest {
-                            requested: &id,
-                            source: "command",
-                            cfg,
-                            agent,
-                            repl,
-                            home,
-                        })
-                        .await
-                        {
-                            Ok(msg) => {
-                                // A pinned model turns auto off.
-                                repl.auto_model = false;
-                                report_model_switch(cwd, false, &cfg.model, &cfg.base_url, &msg);
-                            }
-                            Err(e) => eprintln!("{e}"),
-                        }
+                    Ok(msg) => {
+                        repl.auto_model = true;
+                        report_model_switch(
+                            cwd,
+                            true,
+                            &cfg.model,
+                            &cfg.base_url,
+                            &format!("{msg} (auto)"),
+                        );
                     }
                     Err(e) => eprintln!("{e}"),
                 }
             }
-        }
-        "/provider" => {
-            // Switch provider (Leader tin 7962): the model resets to
-            // the new provider's best free model, and auto turns on.
-            // apply_model_switch moves base URL, key and backend
-            // together, so the switch cannot strand a model on the
-            // wrong gateway (the PR #71 HTTP 400 bug).
-            if arg.is_empty() {
-                println!(
-                    "usage: /provider <openrouter> — switch provider; model resets to that provider's best free model"
-                );
-            } else {
-                match crate::models::provider_default_model(&arg) {
-                    Some(entry) => {
-                        let id = entry.id.to_string();
-                        match switch_model_with_hooks(ModelSwitchRequest {
-                            requested: &id,
-                            source: "command",
-                            cfg,
-                            agent,
-                            repl,
-                            home,
-                        })
-                        .await
-                        {
-                            Ok(msg) => {
-                                repl.auto_model = true;
-                                // The provider switch also moves the
-                                // base URL; persist it alongside `auto`
-                                // so a restart lands on the same
-                                // provider and its best model.
-                                report_model_switch(
-                                    cwd,
-                                    true,
-                                    &cfg.model,
-                                    &cfg.base_url,
-                                    &format!("{msg} (auto)"),
-                                );
-                            }
-                            Err(e) => eprintln!("{e}"),
-                        }
-                    }
-                    None => eprintln!("unknown provider '{arg}' (openrouter)"),
-                }
+            None => {
+                eprintln!("auto needs a known provider; the current base URL is custom")
             }
         }
-        "/btw" => {
-            if arg.is_empty() {
-                println!(
-                    "usage: /btw <question> \u{2014} ask a quick side question; the main conversation is untouched"
-                );
-            } else {
-                let model = cfg
-                    .btw_model
-                    .clone()
-                    .unwrap_or_else(|| agent.config.model.clone());
-                match crate::btw::run_btw(&agent.llm, &model, &arg).await {
-                    Ok(answer) => {
-                        if answer.trim().is_empty() {
-                            println!("(no answer)");
-                        } else {
-                            println!("{}", answer.trim_end());
-                        }
-                    }
-                    Err(e) => eprintln!("btw failed: {:#}", e),
-                }
-            }
-        }
-        "/cost" => println!(
-            "{}",
-            commands::cost_report(&agent.usage, &agent.config.model, &cfg.base_url)
-        ),
-        "/flightdeck" => {
-            // The viewer owns the terminal while it runs; run it on a
-            // blocking thread so the REPL's runtime keeps working.
-            let state = repl.flightdeck.clone();
-            let gate = repl.flightdeck_gate.clone();
-            match tokio::task::spawn_blocking(move || {
-                zen_flightdeck::run_viewer(state, Some(gate), None)
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("flightdeck error: {e:#}"),
-                Err(e) => eprintln!("flightdeck error: {e:#}"),
-            }
-        }
-        "/quota" => {
-            let store = home.map(zen_agent::RateGate::default_store_path);
-            let key_url = zen_agent::rategate::key_info_url(&cfg.base_url);
-            let key = cfg.api_key();
-            println!(
-                "{}",
-                zen_agent::rategate::quota_command_report(
-                    key_url.as_deref(),
-                    key,
-                    store.as_deref(),
-                    &cfg.rate_gate
-                )
-                .await
-            );
-        }
-        "/commit" => {
-            // #435: `None` means git status could not be probed (timeout
-            // or failure). Refuse to report a clean tree we cannot verify.
-            let Some(files) = crate::git::changed_files(cwd) else {
-                println!(
-                    "could not determine changed files (git status timed out or failed); refusing to report a clean tree"
-                );
-                return Ok(LineAction::Continue);
-            };
-            if files.is_empty() {
-                println!("nothing to commit (working tree clean)");
-            } else {
-                println!("Changed files:");
-                for (status, path) in &files {
-                    println!("  {} {}", status, path);
-                }
-                let (message, confirm) = if let Some(m) = arg.strip_prefix("-m ") {
-                    (m.trim().trim_matches('"').to_string(), false)
-                } else if arg.trim() == "-y" {
-                    (crate::git::suggest_commit_message(&files), false)
-                } else {
-                    (crate::git::suggest_commit_message(&files), true)
-                };
-                if message.trim().is_empty() {
-                    eprintln!("usage: /commit [-y | -m \"message\"]");
-                } else {
-                    println!("Message: {}", message);
-                    let do_commit = !confirm || prompt_yes_no("Commit these changes?");
-                    if do_commit {
-                        match crate::git::stage_and_commit(cwd, &message) {
-                            Ok(summary) => println!("{}", summary),
-                            Err(e) => eprintln!("commit failed: {}", e),
-                        }
-                    } else {
-                        println!("commit cancelled");
-                    }
-                }
-            }
-        }
-        "/worktree" => {
-            let parts: Vec<&str> = arg.split_whitespace().collect();
-            match parts.as_slice() {
-                [] => {
-                    let wts = crate::git::list_worktrees(cwd);
-                    if wts.is_empty() {
-                        println!("no worktrees (or not a git repo)");
-                    } else {
-                        for (p, b, c) in wts {
-                            let label = crate::git::read_isolation_record(std::path::Path::new(&p))
-                                .map(|r| format!("isolated:{}", r.task))
-                                .unwrap_or_else(|| "legacy".to_string());
-                            println!("{} [{}] {} {}", p, b, &c[..7.min(c.len())], label);
-                        }
-                    }
-                }
-                ["rm", name] if crate::git::valid_worktree_name(name) => {
-                    let wt_path = cwd.join(format!(
-                        "../{}-{}",
-                        cwd.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
-                        name
-                    ));
-                    if worktree_hooks_configured(cfg, "WorktreeRemove") {
-                        // A WorktreeRemove hook owns the cleanup: exit 0
-                        // counts as removed; a non-zero exit fails the
-                        // removal when the directory still exists.
-                        let removed = agent
-                            .hooks
-                            .run(
-                                zen_core::HookEvent::WorktreeRemove,
-                                "",
-                                serde_json::json!({
-                                    "worktree_path": wt_path.display().to_string(),
-                                }),
-                            )
-                            .await;
-                        if !removed.failed || !wt_path.exists() {
-                            println!("removed worktree {}", wt_path.display());
-                        } else {
-                            eprintln!("worktree removal failed, kept: {}", wt_path.display());
-                        }
-                    } else {
-                        match crate::git::remove_isolated_worktree(cwd, &wt_path, name) {
-                            Ok(()) => println!("removed worktree {}", wt_path.display()),
-                            Err(e) => eprintln!("failed: {}", e),
-                        }
-                    }
-                }
-                [name] if crate::git::valid_worktree_name(name) && *name != "rm" => {
-                    let repo = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-                    let wt_path = cwd.join(format!("../{}-{}", repo, name));
-                    if worktree_hooks_configured(cfg, "WorktreeCreate") {
-                        // A WorktreeCreate hook replaces the default git
-                        // behavior entirely: the hook creates the worktree
-                        // and returns its path; a failure means no
-                        // worktree is created.
-                        let created = agent
-                            .hooks
-                            .run(
-                                zen_core::HookEvent::WorktreeCreate,
-                                "",
-                                serde_json::json!({ "name": name }),
-                            )
-                            .await;
-                        match created.worktree_path {
-                            Some(p) if !created.blocked && !created.failed => {
-                                let wt = std::path::PathBuf::from(&p);
-                                if !crate::git::is_registered_worktree(cwd, &wt) {
-                                    eprintln!(
-                                        "failed: WorktreeCreate hook returned {p}, which is not a registered worktree of this repo; not marked isolated"
-                                    );
-                                } else if let Some(record) = crate::git::read_isolation_record(&wt)
-                                {
-                                    if record.task == *name {
-                                        println!(
-                                            "created worktree {p} on branch {name}\ncd to it and run zen there for an isolated session"
-                                        );
-                                    } else {
-                                        eprintln!(
-                                            "failed: WorktreeCreate hook returned {p}, isolated for task \"{}\", not \"{name}\"",
-                                            record.task
-                                        );
-                                    }
-                                } else {
-                                    match crate::git::create_isolation_record(
-                                        &wt, name, name, session_id,
-                                    ) {
-                                        Ok(_) => println!(
-                                            "created worktree {p} on branch {name}\ncd to it and run zen there for an isolated session"
-                                        ),
-                                        Err(e) => eprintln!("failed: {e}"),
-                                    }
-                                }
-                            }
-                            _ => {
-                                let reason = created
-                                    .feedback
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| {
-                                        "WorktreeCreate hook did not return a path".into()
-                                    });
-                                eprintln!("failed: {reason}");
-                            }
-                        }
-                    } else {
-                        match crate::git::create_isolated_worktree(
-                            cwd, &wt_path, name, name, session_id,
-                        ) {
-                            Ok(p) => println!(
-                                "created worktree {} on branch {}\ncd to it and run zen there for an isolated session",
-                                p.display(),
-                                name
-                            ),
-                            Err(e) => eprintln!("failed: {}", e),
-                        }
-                    }
-                }
-                _ => eprintln!(
-                    "usage: /worktree [name] | /worktree rm <name>  (name: letters, digits, - _ .)"
-                ),
-            }
-        }
-        "/context" => println!(
-            "{}",
-            commands::context_report(
-                &agent.config.system_prompt,
-                &zen_ext::memory_prompt_with_root_and_excludes(
-                    cwd,
+    } else {
+        match pick_model(arg, &rows) {
+            Ok(id) => {
+                match switch_model_with_hooks(ModelSwitchRequest {
+                    requested: &id,
+                    source: "command",
+                    cfg,
+                    agent,
+                    repl,
                     home,
-                    cwd,
-                    &cfg.zen_md_excludes,
-                    cfg.folder_trusted,
-                ),
-                &agent.tools_for_request(),
-                agent.messages(),
-                agent.config.context_window,
-                agent.last_prompt_tokens,
-            )
-        ),
-        "/expand" => {
-            let parsed = if arg.is_empty() {
-                Ok(None)
-            } else {
-                arg.parse::<usize>()
-                    .map(Some)
-                    .map_err(|_| "usage: /expand [card-number]")
-            };
-            match parsed {
-                Ok(n) => println!("{}", repl.progress.toggle_expand(n)),
-                Err(msg) => println!("{msg}"),
-            }
-        }
-        "/undo" => match arg.as_str() {
-            "" | "--force" => undo_last_turn(repl, agent, arg == "--force"),
-            _ => eprintln!("usage: /undo [--force]"),
-        },
-        "/diff" => {
-            let mut staged = false;
-            let mut stat = false;
-            let mut turn = false;
-            let mut unknown: Option<&str> = None;
-            for tok in arg.split_whitespace() {
-                match tok {
-                    "--staged" => staged = true,
-                    "--stat" => stat = true,
-                    "--turn" | "--last" => turn = true,
-                    _ => unknown = Some(tok),
-                }
-            }
-            if let Some(flag) = unknown {
-                eprintln!("unknown flag '{flag}'; usage: /diff [--staged] [--stat] [--turn]");
-            } else if turn {
-                match repl
-                    .checkpoints
-                    .diff_last_turn(&zen_tools::canonicalize_lenient(cwd))
+                })
+                .await
                 {
-                    None => println!("(no turn has changed files with Write/Edit/MultiEdit yet)"),
-                    Some((t, diff)) => {
-                        println!("Turn {} ({}): {} file(s)", t.id, t.label, t.entries.len());
-                        print!("{diff}");
+                    Ok(msg) => {
+                        // A pinned model turns auto off.
+                        repl.auto_model = false;
+                        report_model_switch(cwd, false, &cfg.model, &cfg.base_url, &msg);
                     }
-                }
-            } else if !crate::git::is_git_repo(cwd) {
-                eprintln!(
-                    "not a git repository: {}\n/diff needs a git repo; read files directly or run `!git ...` instead.",
-                    cwd.display()
-                );
-            } else {
-                let mode = if stat {
-                    crate::git::DiffMode::Stat
-                } else if staged {
-                    crate::git::DiffMode::Staged
-                } else {
-                    crate::git::DiffMode::WorkingTree
-                };
-                let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
-                    && !crate::repl_polish::Theme::colors_disabled();
-                match crate::git::git_diff(cwd, mode, color) {
-                    Some(out) if !out.trim().is_empty() => print!("{out}"),
-                    _ => println!("(no changes)"),
-                }
-
-                if !staged && !stat {
-                    match crate::git::untracked_files(cwd) {
-                        Some(u) if !u.is_empty() => {
-                            println!("\nUntracked files ({}):", u.len());
-                            for f in u {
-                                println!("  {f}");
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        "/terse" => {
-            let sp = std::mem::take(&mut agent.config.system_prompt);
-            if crate::system_prompt::has_terse_style(&sp) {
-                agent.config.system_prompt = crate::system_prompt::without_terse_style(&sp);
-                println!("terse mode off");
-            } else {
-                agent.config.system_prompt = crate::system_prompt::with_terse_style(&sp);
-                println!("terse mode on");
-            }
-        }
-        "/add-dir" => {
-            if arg.is_empty() {
-                eprintln!("usage: /add-dir <path>");
-            } else {
-                let p = cwd.join(&arg);
-                match p.canonicalize() {
-                    Ok(dir) if dir.is_dir() => {
-                        if !agent.ctx.extra_dirs.contains(&dir) {
-                            agent.ctx.extra_dirs.push(dir.clone());
-                            println!("added working directory {}", dir.display());
-                            // `DirectoryAdded`: the add already completed;
-                            // the hook cannot block it. Its systemMessage
-                            // becomes context for the next turn.
-                            let added = agent
-                                .hooks
-                                .run(
-                                    zen_core::HookEvent::DirectoryAdded,
-                                    "slash_command",
-                                    serde_json::json!({
-                                        "directory": dir.display().to_string(),
-                                        "source": "slash_command",
-                                    }),
-                                )
-                                .await;
-                            if let Some(text) =
-                                added.system_message.filter(|s| !s.trim().is_empty())
-                            {
-                                agent.pending_hook_context.push(text);
-                            }
-                        } else {
-                            println!("added working directory {}", dir.display());
-                        }
-                    }
-                    _ => eprintln!("not a directory: {}", p.display()),
-                }
-            }
-        }
-        "/done" => {
-            let todos = lock_or_recover(&agent.ctx.todos, "todos").clone();
-            let checks = crate::doneguard::run_done_checks(cwd, &todos).await;
-            let changed = crate::doneguard::changed_files(cwd);
-            let violations = repl.scope.violations(&changed);
-            let yagni = crate::doneguard::yagni_scan(cwd);
-            println!(
-                "{}",
-                crate::doneguard::format_report(
-                    cwd,
-                    &crate::doneguard::DoneReport {
-                        checks,
-                        changed,
-                        scope: repl.scope.declared.clone(),
-                        scope_violations: violations,
-                        yagni,
-                    }
-                )
-            );
-        }
-        "/scope" => {
-            if arg == "clear" {
-                repl.scope.clear();
-                agent.config.done_scope.clear();
-                println!("scope cleared");
-            } else if arg.is_empty() {
-                if repl.scope.declared.is_empty() {
-                    println!(
-                        "(no declared scope - /scope <glob>... to set one, e.g. /scope src/**)"
-                    );
-                } else {
-                    println!("scope: {}", repl.scope.declared.join(" "));
-                    let changed = crate::doneguard::changed_files(cwd);
-                    let violations = repl.scope.violations(&changed);
-                    if violations.is_empty() {
-                        println!("all {} changed file(s) within scope", changed.len());
-                    } else {
-                        println!("outside scope: {}", violations.join(", "));
-                    }
-                }
-            } else {
-                repl.scope
-                    .set(arg.split_whitespace().map(|s| s.to_string()).collect());
-                repl.scope_seeded = true;
-                agent.config.done_scope = repl.scope.declared.clone();
-                println!("scope set: {}", repl.scope.declared.join(" "));
-            }
-        }
-        "/export" => {
-            let file = if arg.is_empty() {
-                format!("zen-session-{}.md", session_id)
-            } else {
-                arg.clone()
-            };
-            let path = cwd.join(&file);
-            match std::fs::write(
-                &path,
-                commands::transcript_markdown(session_id, agent.messages()),
-            ) {
-                Ok(()) => println!("conversation exported to {}", path.display()),
-                Err(e) => eprintln!("export failed: {}", e),
-            }
-        }
-        "/rename" => {
-            if arg.is_empty() {
-                eprintln!("usage: /rename <name>");
-            } else {
-                match repl.writer.path.as_ref() {
-                    Some(p) => match crate::session::append_title(p, session_id, &arg) {
-                        Ok(()) => println!("session renamed to {}", arg),
-                        Err(e) => eprintln!("rename failed: {}", e),
-                    },
-                    None => println!("session rename is unavailable in ephemeral mode"),
-                }
-            }
-        }
-        "/loop" => match repl_polish::parse_loop_args(&arg) {
-            Ok((n, prompt)) => {
-                for i in 1..=n {
-                    println!(
-                        "{}",
-                        repl.theme
-                            .paint(repl_polish::ColorRole::Accent, &format!("[loop {i}/{n}]"))
-                    );
-                    let result =
-                        run_turn_interruptible(agent, &prompt, repl.interrupts.as_deref_mut())
-                            .await;
-                    let failed = result.as_ref().map(|r| r.is_error).unwrap_or(true);
-                    print_turn(result);
-                    if failed {
-                        eprintln!("loop stopped: iteration {i} failed");
-                        break;
-                    }
+                    Err(e) => eprintln!("{e}"),
                 }
             }
             Err(e) => eprintln!("{e}"),
-        },
-        "/goal" => {
-            if arg.is_empty() {
-                match &repl.goal {
-                    Some(g) => println!("session goal: {g}"),
-                    None => println!("(no session goal; set one with /goal <text>)"),
-                }
-            } else if arg == "clear" {
-                repl.goal = None;
-                println!("session goal cleared");
-            } else {
-                repl.goal = Some(arg.clone());
-                println!("session goal set: {arg}");
-            }
         }
-        "/personality" => {
-            if arg.is_empty() {
-                println!("personality: {}", repl.personality.name());
-            } else {
-                match repl_polish::Personality::parse(&arg) {
-                    Some(p) => {
-                        repl.personality = p;
-                        agent.config.system_prompt =
-                            format!("{}{}", repl.base_system_prompt, p.system_suffix());
-                        println!("personality set to {}", p.name());
-                    }
-                    None => eprintln!("unknown personality {arg:?} (concise | normal | detailed)"),
-                }
-            }
-        }
-        "/vim" => {
-            repl.vim_mode = !repl.vim_mode;
-            if repl.vim_mode {
-                println!("vim keybindings: on (vi editing at the prompt on a terminal)");
-            } else {
-                println!("vim keybindings: off");
-            }
-        }
-        "/theme" => {
-            if arg.is_empty() {
-                let note = if repl_polish::Theme::colors_disabled() {
-                    " (NO_COLOR is set: colors disabled)"
-                } else {
-                    ""
-                };
-                println!("theme: {}{}", repl.theme.name(), note);
-            } else {
-                match repl_polish::Theme::parse(&arg) {
-                    Some(t) => {
-                        repl.theme = t;
-                        if repl_polish::Theme::colors_disabled() && t != repl_polish::Theme::None {
-                            println!(
-                                "theme set to {}; note: NO_COLOR is set, colors stay disabled",
-                                t.name()
-                            );
-                        } else {
-                            println!("theme set to {}", t.name());
-                        }
-                    }
-                    None => eprintln!("unknown theme {arg:?} (dark | light | none)"),
-                }
-            }
-        }
-        "/review" | "/init" => {
-            // `UserPromptExpansion`: a typed slash command expands into a
-            // prompt before it reaches the model. A hook may block the
-            // expansion or inject context for it.
-            let command_name = cmd.trim_start_matches('/');
-            let expansion = agent
-                .hooks
-                .run(
-                    zen_core::HookEvent::UserPromptExpansion,
-                    command_name,
-                    serde_json::json!({
-                        "expansion_type": "slash_command",
-                        "command_name": command_name,
-                        "command_args": arg,
-                        "prompt": line,
-                    }),
-                )
-                .await;
-            if expansion.blocked {
-                eprintln!(
-                    "{}",
-                    expansion
-                        .feedback
-                        .unwrap_or_else(|| format!("/{command_name} blocked by hook"))
-                );
-                return Ok(LineAction::Continue);
-            }
-            let prompt = if cmd == "/review" {
-                commands::review_prompt(&arg)
-            } else {
-                init_prompt_with_import_offer(cwd)
-            };
-            let mut prompt = prompt;
-            if let Some(extra) = expansion.feedback.filter(|s| !s.trim().is_empty()) {
-                prompt.push_str("\n\n");
-                prompt.push_str(&extra);
-            }
-            let usage_before = agent.usage.clone();
-            let result =
-                run_turn_interruptible(agent, &prompt, repl.interrupts.as_deref_mut()).await;
-            record_turn_cost(home, repl.session_id.as_str(), cfg, agent, &usage_before);
-            refresh_flightdeck_after_turn(
-                home,
-                repl.session_id.as_str(),
-                &agent.usage,
-                &repl.flightdeck,
-            );
-            print_turn(result);
-        }
-        "/map" => match crate::repomap::repo_map(cwd, cli.map_tokens) {
-            Some(map) => println!("{}", map.text()),
-            None => println!("no repo map (no Rust files found, or --repomap-budget 0)"),
-        },
-        "/map-refresh" => match crate::repomap::repo_map(cwd, cli.map_tokens) {
-            Some(map) => {
-                println!("{}", map.text());
-                if map.truncated {
-                    println!("[increase --repomap-budget to see more]");
-                }
-            }
-            None => println!("no repo map (no Rust files found, or --repomap-budget 0)"),
-        },
-        "/deep-research" => {
-            use crate::deep_research as dr;
-            match dr::parse_deep_research_args(&arg) {
-                Err(e) => eprintln!("{e}"),
-                Ok(mut opts) => {
-                    if opts.max_budget_usd.is_none() {
-                        opts.max_budget_usd = dr::resolve_budget_usd(None);
-                    }
-                    if let Err(e) = dr::check_budget_usd(opts.max_budget_usd, opts.max_subagents) {
-                        eprintln!("deep-research: {e}");
-                        return Ok(LineAction::Continue);
-                    }
-                    let Some(task) = agent.tools.get("Task") else {
-                        eprintln!(
-                            "deep-research needs the Task tool (sub-agents are disabled in this session)"
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_provider(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    // Switch provider (Leader tin 7962): the model resets to
+    // the new provider's best free model, and auto turns on.
+    // apply_model_switch moves base URL, key and backend
+    // together, so the switch cannot strand a model on the
+    // wrong gateway (the PR #71 HTTP 400 bug).
+    if arg.is_empty() {
+        println!(
+            "usage: /provider <openrouter> — switch provider; model resets to that provider's best free model"
+        );
+    } else {
+        match crate::models::provider_default_model(arg) {
+            Some(entry) => {
+                let id = entry.id.to_string();
+                match switch_model_with_hooks(ModelSwitchRequest {
+                    requested: &id,
+                    source: "command",
+                    cfg,
+                    agent,
+                    repl,
+                    home,
+                })
+                .await
+                {
+                    Ok(msg) => {
+                        repl.auto_model = true;
+                        // The provider switch also moves the
+                        // base URL; persist it alongside `auto`
+                        // so a restart lands on the same
+                        // provider and its best model.
+                        report_model_switch(
+                            cwd,
+                            true,
+                            &cfg.model,
+                            &cfg.base_url,
+                            &format!("{msg} (auto)"),
                         );
-                        return Ok(LineAction::Continue);
-                    };
-                    let angles = dr::research_angles(opts.max_subagents);
-                    println!(
-                        "deep-research: spawning {} researcher(s) on \"{}\"",
-                        angles.len(),
-                        opts.topic
-                    );
-                    let ctx = agent.ctx.clone();
-                    let model = agent.config.model.clone();
-                    let findings = dr::fan_out_research(
-                        &task,
-                        &ctx,
-                        &opts.topic,
-                        &opts,
-                        &(|s: String| println!("deep-research {s}")),
-                    )
-                    .await;
-                    let ok_count = findings.iter().filter(|f| f.ok).count();
-                    println!(
-                        "deep-research: {ok_count}/{} researchers finished ok; synthesizing…",
-                        findings.len()
-                    );
-                    let synth_prompt = dr::synthesis_prompt(&opts.topic, &findings);
-                    let turn = run_turn_interruptible(
-                        agent,
-                        &synth_prompt,
-                        repl.interrupts.as_deref_mut(),
-                    )
-                    .await;
-                    let report = match turn {
-                        Some(r) if !r.is_error && !r.result.trim().is_empty() => {
-                            dr::render_report(&opts.topic, &model, &opts, &findings, &r.result)
-                        }
-                        Some(r) => dr::render_fallback_report(
-                            &opts.topic,
-                            &model,
-                            &opts,
-                            &findings,
-                            &format!(
-                                "synthesis turn failed: {}",
-                                r.result.chars().take(160).collect::<String>()
-                            ),
-                        ),
-                        None => dr::render_fallback_report(
-                            &opts.topic,
-                            &model,
-                            &opts,
-                            &findings,
-                            "interrupted",
-                        ),
-                    };
-                    println!("\n{report}");
+                    }
+                    Err(e) => eprintln!("{e}"),
+                }
+            }
+            None => eprintln!("unknown provider '{arg}' (openrouter)"),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_btw(
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    if arg.is_empty() {
+        println!(
+            "usage: /btw <question> \u{2014} ask a quick side question; the main conversation is untouched"
+        );
+    } else {
+        let model = cfg
+            .btw_model
+            .clone()
+            .unwrap_or_else(|| agent.config.model.clone());
+        match crate::btw::run_btw(&agent.llm, &model, arg).await {
+            Ok(answer) => {
+                if answer.trim().is_empty() {
+                    println!("(no answer)");
+                } else {
+                    println!("{}", answer.trim_end());
+                }
+            }
+            Err(e) => eprintln!("btw failed: {:#}", e),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_cost(
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+) -> Result<LineAction> {
+    println!(
+        "{}",
+        commands::cost_report(&agent.usage, &agent.config.model, &cfg.base_url)
+    );
+    Ok(LineAction::Continue)
+}
+
+async fn slash_flightdeck(repl: &mut ReplState<'_>) -> Result<LineAction> {
+    // The viewer owns the terminal while it runs; run it on a
+    // blocking thread so the REPL's runtime keeps working.
+    let state = repl.flightdeck.clone();
+    let gate = repl.flightdeck_gate.clone();
+    match tokio::task::spawn_blocking(move || zen_flightdeck::run_viewer(state, Some(gate), None))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => eprintln!("flightdeck error: {e:#}"),
+        Err(e) => eprintln!("flightdeck error: {e:#}"),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_quota(
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+) -> Result<LineAction> {
+    let store = home.map(zen_agent::RateGate::default_store_path);
+    let key_url = zen_agent::rategate::key_info_url(&cfg.base_url);
+    let key = cfg.api_key();
+    println!(
+        "{}",
+        zen_agent::rategate::quota_command_report(
+            key_url.as_deref(),
+            key,
+            store.as_deref(),
+            &cfg.rate_gate
+        )
+        .await
+    );
+    Ok(LineAction::Continue)
+}
+
+async fn slash_commit(cwd: &Path, arg: &str) -> Result<LineAction> {
+    // #435: `None` means git status could not be probed (timeout or
+    // failure). Refuse to report a clean tree we cannot verify.
+    let Some(files) = crate::git::changed_files(cwd) else {
+        println!(
+            "could not determine changed files (git status timed out or failed); refusing to report a clean tree"
+        );
+        return Ok(LineAction::Continue);
+    };
+    if files.is_empty() {
+        println!("nothing to commit (working tree clean)");
+    } else {
+        println!("Changed files:");
+        for (status, path) in &files {
+            println!("  {} {}", status, path);
+        }
+        let (message, confirm) = if let Some(m) = arg.strip_prefix("-m ") {
+            (m.trim().trim_matches('"').to_string(), false)
+        } else if arg.trim() == "-y" {
+            (crate::git::suggest_commit_message(&files), false)
+        } else {
+            (crate::git::suggest_commit_message(&files), true)
+        };
+        if message.trim().is_empty() {
+            eprintln!("usage: /commit [-y | -m \"message\"]");
+        } else {
+            println!("Message: {}", message);
+            let do_commit = !confirm || prompt_yes_no("Commit these changes?");
+            if do_commit {
+                match crate::git::stage_and_commit(cwd, &message) {
+                    Ok(summary) => println!("{}", summary),
+                    Err(e) => eprintln!("commit failed: {}", e),
+                }
+            } else {
+                println!("commit cancelled");
+            }
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_worktree(
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+    arg: &str,
+) -> Result<LineAction> {
+    let parts: Vec<&str> = arg.split_whitespace().collect();
+    match parts.as_slice() {
+        [] => {
+            let wts = crate::git::list_worktrees(cwd);
+            if wts.is_empty() {
+                println!("no worktrees (or not a git repo)");
+            } else {
+                for (p, b, c) in wts {
+                    let label = crate::git::read_isolation_record(std::path::Path::new(&p))
+                        .map(|r| format!("isolated:{}", r.task))
+                        .unwrap_or_else(|| "legacy".to_string());
+                    println!("{} [{}] {} {}", p, b, &c[..7.min(c.len())], label);
                 }
             }
         }
-        "/pr_comments" => {
-            let pr_arg = if arg.is_empty() {
-                None
+        ["rm", name] if crate::git::valid_worktree_name(name) => {
+            let wt_path = cwd.join(format!(
+                "../{}-{}",
+                cwd.file_name().and_then(|n| n.to_str()).unwrap_or("repo"),
+                name
+            ));
+            if worktree_hooks_configured(cfg, "WorktreeRemove") {
+                // A WorktreeRemove hook owns the cleanup: exit 0
+                // counts as removed; a non-zero exit fails the
+                // removal when the directory still exists.
+                let removed = agent
+                    .hooks
+                    .run(
+                        zen_core::HookEvent::WorktreeRemove,
+                        "",
+                        serde_json::json!({
+                            "worktree_path": wt_path.display().to_string(),
+                        }),
+                    )
+                    .await;
+                if !removed.failed || !wt_path.exists() {
+                    println!("removed worktree {}", wt_path.display());
+                } else {
+                    eprintln!("worktree removal failed, kept: {}", wt_path.display());
+                }
             } else {
-                Some(arg.as_str())
-            };
-            match crate::github::fetch_pr_comments(cwd, pr_arg) {
-                Ok(fetched) => {
-                    println!("{}", crate::github::format_comments_text(&fetched));
-                    if fetched.total() > 0 {
-                        offer_fix_turn(
-                            &crate::github::pr_fix_prompt(&fetched),
-                            "these comments",
-                            cfg,
-                            repl,
-                            agent,
-                        )
-                        .await;
+                match crate::git::remove_isolated_worktree(cwd, &wt_path, name) {
+                    Ok(()) => println!("removed worktree {}", wt_path.display()),
+                    Err(e) => eprintln!("failed: {}", e),
+                }
+            }
+        }
+        [name] if crate::git::valid_worktree_name(name) && *name != "rm" => {
+            let repo = cwd.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
+            let wt_path = cwd.join(format!("../{}-{}", repo, name));
+            if worktree_hooks_configured(cfg, "WorktreeCreate") {
+                // A WorktreeCreate hook replaces the default git
+                // behavior entirely: the hook creates the worktree
+                // and returns its path; a failure means no
+                // worktree is created.
+                let created = agent
+                    .hooks
+                    .run(
+                        zen_core::HookEvent::WorktreeCreate,
+                        "",
+                        serde_json::json!({ "name": name }),
+                    )
+                    .await;
+                match created.worktree_path {
+                    Some(p) if !created.blocked && !created.failed => {
+                        let wt = std::path::PathBuf::from(&p);
+                        if !crate::git::is_registered_worktree(cwd, &wt) {
+                            eprintln!(
+                                "failed: WorktreeCreate hook returned {p}, which is not a registered worktree of this repo; not marked isolated"
+                            );
+                        } else if let Some(record) = crate::git::read_isolation_record(&wt) {
+                            if record.task == *name {
+                                println!(
+                                    "created worktree {p} on branch {name}\ncd to it and run zen there for an isolated session"
+                                );
+                            } else {
+                                eprintln!(
+                                    "failed: WorktreeCreate hook returned {p}, isolated for task \"{}\", not \"{name}\"",
+                                    record.task
+                                );
+                            }
+                        } else {
+                            match crate::git::create_isolation_record(&wt, name, name, session_id) {
+                                Ok(_) => println!(
+                                    "created worktree {p} on branch {name}\ncd to it and run zen there for an isolated session"
+                                ),
+                                Err(e) => eprintln!("failed: {e}"),
+                            }
+                        }
+                    }
+                    _ => {
+                        let reason = created
+                            .feedback
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| "WorktreeCreate hook did not return a path".into());
+                        eprintln!("failed: {reason}");
                     }
                 }
-                Err(e) => eprintln!("pr_comments failed: {:#}", e),
-            }
-        }
-        "/ci-fix" => match crate::github::fetch_ci_status(cwd) {
-            Ok(status) => {
-                if status.failing.is_empty() {
-                    println!("all CI checks passing on branch {}", status.branch);
-                } else {
-                    println!("{}", crate::github::format_ci_text(&status));
-                    offer_fix_turn(
-                        &crate::github::ci_fix_prompt(&status),
-                        "these failures",
-                        cfg,
-                        repl,
-                        agent,
-                    )
-                    .await;
-                }
-            }
-            Err(e) => eprintln!("ci-fix failed: {:#}", e),
-        },
-        "/status" => {
-            println!("model: {}", agent.config.model);
-            println!("base_url: {}", cfg.base_url);
-            println!("permission_mode: {}", cfg.permission_mode);
-            println!("session_id: {}", session_id);
-            println!("goal: {}", repl.goal.as_deref().unwrap_or("(none)"));
-            println!("personality: {}", repl.personality.name());
-            println!("theme: {}", repl.theme.name());
-            println!("vim_mode: {}", repl.vim_mode);
-            println!("ephemeral: {}", cli.ephemeral);
-            if cfg.loaded_sources.is_empty() {
-                println!("settings: (none)");
             } else {
-                for s in &cfg.loaded_sources {
-                    println!("settings: {}", s);
-                }
-            }
-        }
-        "/plan" => {
-            if agent.config.permission_mode == zen_core::PermissionMode::Plan {
-                let restore = repl.pre_plan_mode;
-                crate::planmode::set_permission_mode(
-                    &mut agent.config,
-                    restore,
-                    &repl.base_system_prompt,
-                );
-                repl.pending_plan = None;
-                println!("plan mode OFF - permission mode: {}", restore.as_str());
-            } else {
-                repl.pre_plan_mode = agent.config.permission_mode;
-                crate::planmode::set_permission_mode(
-                    &mut agent.config,
-                    zen_core::PermissionMode::Plan,
-                    &repl.base_system_prompt,
-                );
-                repl.pending_plan = None;
-                println!(
-                    "plan mode ON - read-only. Research with the available tools, then present \
-                     a plan ending with `ExitPlanMode`. /plan again to exit without approving."
-                );
-            }
-        }
-        "/permissions" => {
-            println!("allow: {:?}", cfg.permissions.allow);
-            println!("ask:   {:?}", cfg.permissions.ask);
-            println!("deny:  {:?}", cfg.permissions.deny);
-            println!("mode:  {}", cfg.permission_mode);
-        }
-        "/config" => {
-            if arg.is_empty() {
-                println!("model: {}", agent.config.model);
-                println!("permission_mode: {}", cfg.permission_mode);
-                println!("base_url: {}", cfg.base_url);
-                println!(
-                    "autoCompact: {}",
-                    cfg.auto_compact
-                        .as_ref()
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| "true".into())
-                );
-                println!("set a value with /config key=value (saved to .zen/settings.local.json)");
-            } else if let Some((k, v)) = arg.split_once('=') {
-                match save_local_setting(cwd, k.trim(), v.trim()) {
+                match crate::git::create_isolated_worktree(cwd, &wt_path, name, name, session_id) {
                     Ok(p) => println!(
-                        "saved {} = {} to {} (applies to new sessions)",
-                        k.trim(),
-                        v.trim(),
-                        p.display()
+                        "created worktree {} on branch {}\ncd to it and run zen there for an isolated session",
+                        p.display(),
+                        name
                     ),
-                    Err(e) => eprintln!("could not save setting: {}", e),
+                    Err(e) => eprintln!("failed: {}", e),
                 }
-            } else {
-                eprintln!("usage: /config key=value");
             }
         }
-        "/memory" => {
-            for (p, _) in zen_ext::memory_files_with_root_and_excludes(
+        _ => eprintln!(
+            "usage: /worktree [name] | /worktree rm <name>  (name: letters, digits, - _ .)"
+        ),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_context(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+) -> Result<LineAction> {
+    println!(
+        "{}",
+        commands::context_report(
+            &agent.config.system_prompt,
+            &zen_ext::memory_prompt_with_root_and_excludes(
                 cwd,
                 home,
                 cwd,
                 &cfg.zen_md_excludes,
                 cfg.folder_trusted,
-            ) {
-                println!("{}", p.display());
+            ),
+            &agent.tools_for_request(),
+            agent.messages(),
+            agent.config.context_window,
+            agent.last_prompt_tokens,
+        )
+    );
+    Ok(LineAction::Continue)
+}
+
+async fn slash_expand(repl: &mut ReplState<'_>, arg: &str) -> Result<LineAction> {
+    let parsed = if arg.is_empty() {
+        Ok(None)
+    } else {
+        arg.parse::<usize>()
+            .map(Some)
+            .map_err(|_| "usage: /expand [card-number]")
+    };
+    match parsed {
+        Ok(n) => println!("{}", repl.progress.toggle_expand(n)),
+        Err(msg) => println!("{msg}"),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_undo(
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    match arg {
+        "" | "--force" => undo_last_turn(repl, agent, arg == "--force"),
+        _ => eprintln!("usage: /undo [--force]"),
+    };
+    Ok(LineAction::Continue)
+}
+
+async fn slash_diff(cwd: &Path, repl: &mut ReplState<'_>, arg: &str) -> Result<LineAction> {
+    let mut staged = false;
+    let mut stat = false;
+    let mut turn = false;
+    let mut unknown: Option<&str> = None;
+    for tok in arg.split_whitespace() {
+        match tok {
+            "--staged" => staged = true,
+            "--stat" => stat = true,
+            "--turn" | "--last" => turn = true,
+            _ => unknown = Some(tok),
+        }
+    }
+    if let Some(flag) = unknown {
+        eprintln!("unknown flag '{flag}'; usage: /diff [--staged] [--stat] [--turn]");
+    } else if turn {
+        match repl
+            .checkpoints
+            .diff_last_turn(&zen_tools::canonicalize_lenient(cwd))
+        {
+            None => println!("(no turn has changed files with Write/Edit/MultiEdit yet)"),
+            Some((t, diff)) => {
+                println!("Turn {} ({}): {} file(s)", t.id, t.label, t.entries.len());
+                print!("{diff}");
             }
         }
-        "/memories" => {
-            println!(
-                "{}",
-                zen_ext::memories_report_with_root_and_excludes(
-                    cwd,
-                    home,
-                    cwd,
-                    &cfg.zen_md_excludes,
-                    cfg.folder_trusted,
-                )
-            );
+    } else if !crate::git::is_git_repo(cwd) {
+        eprintln!(
+            "not a git repository: {}\n/diff needs a git repo; read files directly or run `!git ...` instead.",
+            cwd.display()
+        );
+    } else {
+        let mode = if stat {
+            crate::git::DiffMode::Stat
+        } else if staged {
+            crate::git::DiffMode::Staged
+        } else {
+            crate::git::DiffMode::WorkingTree
+        };
+        let color = std::io::IsTerminal::is_terminal(&std::io::stdout())
+            && !crate::repl_polish::Theme::colors_disabled();
+        match crate::git::git_diff(cwd, mode, color) {
+            Some(out) if !out.trim().is_empty() => print!("{out}"),
+            _ => println!("(no changes)"),
         }
-        "/todos" => {
-            let todos = lock_or_recover(&agent.ctx.todos, "todos").clone();
-            if todos.is_empty() {
-                println!("(no todos)");
-            } else {
-                println!("● Todos");
-                for t in todos {
-                    let box_char = if t.status == "completed" {
-                        "☑"
-                    } else {
-                        "□"
-                    };
-                    println!("└ {box_char} {}", t.content);
+
+        if !staged && !stat {
+            match crate::git::untracked_files(cwd) {
+                Some(u) if !u.is_empty() => {
+                    println!("\nUntracked files ({}):", u.len());
+                    for f in u {
+                        println!("  {f}");
+                    }
                 }
+                _ => {}
             }
         }
-        "/agents" => {
-            let agents = zen_mcp::load_agents(cwd, home, cli.agents.as_deref())?;
-            for a in agents {
-                println!("{}: {}", a.name, a.description);
-            }
-        }
-        "/mcp" => println!("{}", commands::mcp_report(&repl.mcp_status)),
-        "/hooks" => {
-            if cfg.hooks.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-                println!("(no hooks)");
-            } else {
-                println!("{}", serde_json::to_string_pretty(&cfg.hooks)?);
-            }
-        }
-        "/skills" => {
-            let skills = zen_ext::discover_skills(cwd, home, cfg.folder_trusted);
-            if skills.is_empty() {
-                println!("(no skills)");
-            } else {
-                for s in skills {
-                    println!("{}: {}", s.name, s.description);
-                }
-            }
-        }
-        "/resume" | "/continue" => {
-            if cli.ephemeral {
-                println!("cannot resume sessions in ephemeral mode (nothing is persisted)");
-                return Ok(LineAction::Continue);
-            }
-            let home_dir = home
-                .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir);
-            let sessions = crate::session::list_sessions_for_cwd(&home_dir, cwd);
-            if arg.is_empty() {
-                if sessions.is_empty() {
-                    println!("(no previous sessions)");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_terse(agent: &mut zen_agent::Agent) -> Result<LineAction> {
+    let sp = std::mem::take(&mut agent.config.system_prompt);
+    if crate::system_prompt::has_terse_style(&sp) {
+        agent.config.system_prompt = crate::system_prompt::without_terse_style(&sp);
+        println!("terse mode off");
+    } else {
+        agent.config.system_prompt = crate::system_prompt::with_terse_style(&sp);
+        println!("terse mode on");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_add_dir(cwd: &Path, agent: &mut zen_agent::Agent, arg: &str) -> Result<LineAction> {
+    if arg.is_empty() {
+        eprintln!("usage: /add-dir <path>");
+    } else {
+        let p = cwd.join(arg);
+        match p.canonicalize() {
+            Ok(dir) if dir.is_dir() => {
+                if !agent.ctx.extra_dirs.contains(&dir) {
+                    agent.ctx.extra_dirs.push(dir.clone());
+                    println!("added working directory {}", dir.display());
+                    // `DirectoryAdded`: the add already completed;
+                    // the hook cannot block it. Its systemMessage
+                    // becomes context for the next turn.
+                    let added = agent
+                        .hooks
+                        .run(
+                            zen_core::HookEvent::DirectoryAdded,
+                            "slash_command",
+                            serde_json::json!({
+                                "directory": dir.display().to_string(),
+                                "source": "slash_command",
+                            }),
+                        )
+                        .await;
+                    if let Some(text) = added.system_message.filter(|s| !s.trim().is_empty()) {
+                        agent.pending_hook_context.push(text);
+                    }
                 } else {
-                    println!("Available sessions (/resume <id|name>):");
-                    for (id, path) in sessions {
-                        match crate::session::session_title(&path) {
-                            Some(t) => println!("  {}  {}", id, t),
-                            None => println!("  {}", id),
-                        }
-                    }
+                    println!("added working directory {}", dir.display());
                 }
+            }
+            _ => eprintln!("not a directory: {}", p.display()),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_done(
+    cwd: &Path,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+) -> Result<LineAction> {
+    let todos = lock_or_recover(&agent.ctx.todos, "todos").clone();
+    let checks = crate::doneguard::run_done_checks(cwd, &todos).await;
+    let changed = crate::doneguard::changed_files(cwd);
+    let violations = repl.scope.violations(&changed);
+    let yagni = crate::doneguard::yagni_scan(cwd);
+    println!(
+        "{}",
+        crate::doneguard::format_report(
+            cwd,
+            &crate::doneguard::DoneReport {
+                checks,
+                changed,
+                scope: repl.scope.declared.clone(),
+                scope_violations: violations,
+                yagni,
+            }
+        )
+    );
+    Ok(LineAction::Continue)
+}
+
+async fn slash_scope(
+    cwd: &Path,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    if arg == "clear" {
+        repl.scope.clear();
+        agent.config.done_scope.clear();
+        println!("scope cleared");
+    } else if arg.is_empty() {
+        if repl.scope.declared.is_empty() {
+            println!("(no declared scope - /scope <glob>... to set one, e.g. /scope src/**)");
+        } else {
+            println!("scope: {}", repl.scope.declared.join(" "));
+            let changed = crate::doneguard::changed_files(cwd);
+            let violations = repl.scope.violations(&changed);
+            if violations.is_empty() {
+                println!("all {} changed file(s) within scope", changed.len());
             } else {
-                let found = crate::session::find_session_path(&home_dir, &arg).or_else(|| {
-                    sessions
-                        .into_iter()
-                        .find(|(_, p)| {
-                            crate::session::session_title(p).as_deref() == Some(arg.as_str())
-                        })
-                        .map(|(_, p)| p)
-                });
-                match found {
-                    Some(path) => {
-                        resume_into(path, cwd, agent, repl)?;
-                    }
-                    None => eprintln!("no session found: {}", arg),
+                println!("outside scope: {}", violations.join(", "));
+            }
+        }
+    } else {
+        repl.scope
+            .set(arg.split_whitespace().map(|s| s.to_string()).collect());
+        repl.scope_seeded = true;
+        agent.config.done_scope = repl.scope.declared.clone();
+        println!("scope set: {}", repl.scope.declared.join(" "));
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_export(
+    cwd: &Path,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+    arg: &str,
+) -> Result<LineAction> {
+    let file = if arg.is_empty() {
+        format!("zen-session-{}.md", session_id)
+    } else {
+        arg.to_string()
+    };
+    let path = cwd.join(&file);
+    match std::fs::write(
+        &path,
+        commands::transcript_markdown(session_id, agent.messages()),
+    ) {
+        Ok(()) => println!("conversation exported to {}", path.display()),
+        Err(e) => eprintln!("export failed: {}", e),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_rename(repl: &mut ReplState<'_>, session_id: &str, arg: &str) -> Result<LineAction> {
+    if arg.is_empty() {
+        eprintln!("usage: /rename <name>");
+    } else {
+        match repl.writer.path.as_ref() {
+            Some(p) => match crate::session::append_title(p, session_id, arg) {
+                Ok(()) => println!("session renamed to {}", arg),
+                Err(e) => eprintln!("rename failed: {}", e),
+            },
+            None => println!("session rename is unavailable in ephemeral mode"),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_loop(
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    match repl_polish::parse_loop_args(arg) {
+        Ok((n, prompt)) => {
+            for i in 1..=n {
+                println!(
+                    "{}",
+                    repl.theme
+                        .paint(repl_polish::ColorRole::Accent, &format!("[loop {i}/{n}]"))
+                );
+                let result =
+                    run_turn_interruptible(agent, &prompt, repl.interrupts.as_deref_mut()).await;
+                let failed = result.as_ref().map(|r| r.is_error).unwrap_or(true);
+                print_turn(result);
+                if failed {
+                    eprintln!("loop stopped: iteration {i} failed");
+                    break;
                 }
             }
         }
-        "/recall" => {
-            if cli.ephemeral {
-                println!("cannot recall sessions in ephemeral mode (nothing is persisted)");
+        Err(e) => eprintln!("{e}"),
+    };
+    Ok(LineAction::Continue)
+}
+
+async fn slash_goal(repl: &mut ReplState<'_>, arg: &str) -> Result<LineAction> {
+    if arg.is_empty() {
+        match &repl.goal {
+            Some(g) => println!("session goal: {g}"),
+            None => println!("(no session goal; set one with /goal <text>)"),
+        }
+    } else if arg == "clear" {
+        repl.goal = None;
+        println!("session goal cleared");
+    } else {
+        repl.goal = Some(arg.to_string());
+        println!("session goal set: {arg}");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_personality(
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    if arg.is_empty() {
+        println!("personality: {}", repl.personality.name());
+    } else {
+        match repl_polish::Personality::parse(arg) {
+            Some(p) => {
+                repl.personality = p;
+                agent.config.system_prompt =
+                    format!("{}{}", repl.base_system_prompt, p.system_suffix());
+                println!("personality set to {}", p.name());
+            }
+            None => eprintln!("unknown personality {arg:?} (concise | normal | detailed)"),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_vim(repl: &mut ReplState<'_>) -> Result<LineAction> {
+    repl.vim_mode = !repl.vim_mode;
+    if repl.vim_mode {
+        println!("vim keybindings: on (vi editing at the prompt on a terminal)");
+    } else {
+        println!("vim keybindings: off");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_theme(repl: &mut ReplState<'_>, arg: &str) -> Result<LineAction> {
+    if arg.is_empty() {
+        let note = if repl_polish::Theme::colors_disabled() {
+            " (NO_COLOR is set: colors disabled)"
+        } else {
+            ""
+        };
+        println!("theme: {}{}", repl.theme.name(), note);
+    } else {
+        match repl_polish::Theme::parse(arg) {
+            Some(t) => {
+                repl.theme = t;
+                if repl_polish::Theme::colors_disabled() && t != repl_polish::Theme::None {
+                    println!(
+                        "theme set to {}; note: NO_COLOR is set, colors stay disabled",
+                        t.name()
+                    );
+                } else {
+                    println!("theme set to {}", t.name());
+                }
+            }
+            None => eprintln!("unknown theme {arg:?} (dark | light | none)"),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_review_init(
+    ctx: SlashCtx<'_, '_>,
+    arg: &str,
+    cmd: &str,
+    line: &str,
+) -> Result<LineAction> {
+    let SlashCtx {
+        cwd,
+        home,
+        cfg,
+        repl,
+        agent,
+        ..
+    } = ctx;
+    // `UserPromptExpansion`: a typed slash command expands into a
+    // prompt before it reaches the model. A hook may block the
+    // expansion or inject context for it.
+    let command_name = cmd.trim_start_matches('/');
+    let expansion = agent
+        .hooks
+        .run(
+            zen_core::HookEvent::UserPromptExpansion,
+            command_name,
+            serde_json::json!({
+                "expansion_type": "slash_command",
+                "command_name": command_name,
+                "command_args": arg,
+                "prompt": line,
+            }),
+        )
+        .await;
+    if expansion.blocked {
+        eprintln!(
+            "{}",
+            expansion
+                .feedback
+                .unwrap_or_else(|| format!("/{command_name} blocked by hook"))
+        );
+        return Ok(LineAction::Continue);
+    }
+    let prompt = if cmd == "/review" {
+        commands::review_prompt(arg)
+    } else {
+        init_prompt_with_import_offer(cwd)
+    };
+    let mut prompt = prompt;
+    if let Some(extra) = expansion.feedback.filter(|s| !s.trim().is_empty()) {
+        prompt.push_str("\n\n");
+        prompt.push_str(&extra);
+    }
+    let usage_before = agent.usage.clone();
+    let result = run_turn_interruptible(agent, &prompt, repl.interrupts.as_deref_mut()).await;
+    record_turn_cost(home, repl.session_id.as_str(), cfg, agent, &usage_before);
+    refresh_flightdeck_after_turn(
+        home,
+        repl.session_id.as_str(),
+        &agent.usage,
+        &repl.flightdeck,
+    );
+    print_turn(result);
+    Ok(LineAction::Continue)
+}
+
+async fn slash_map(cli: &Cli, cwd: &Path) -> Result<LineAction> {
+    match crate::repomap::repo_map(cwd, cli.map_tokens) {
+        Some(map) => println!("{}", map.text()),
+        None => println!("no repo map (no Rust files found, or --repomap-budget 0)"),
+    };
+    Ok(LineAction::Continue)
+}
+
+async fn slash_map_refresh(cli: &Cli, cwd: &Path) -> Result<LineAction> {
+    match crate::repomap::repo_map(cwd, cli.map_tokens) {
+        Some(map) => {
+            println!("{}", map.text());
+            if map.truncated {
+                println!("[increase --repomap-budget to see more]");
+            }
+        }
+        None => println!("no repo map (no Rust files found, or --repomap-budget 0)"),
+    };
+    Ok(LineAction::Continue)
+}
+
+async fn slash_deep_research(
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    use crate::deep_research as dr;
+    match dr::parse_deep_research_args(arg) {
+        Err(e) => eprintln!("{e}"),
+        Ok(mut opts) => {
+            if opts.max_budget_usd.is_none() {
+                opts.max_budget_usd = dr::resolve_budget_usd(None);
+            }
+            if let Err(e) = dr::check_budget_usd(opts.max_budget_usd, opts.max_subagents) {
+                eprintln!("deep-research: {e}");
                 return Ok(LineAction::Continue);
             }
-            let n = match crate::recall::parse_recall_count(&arg) {
-                Ok(n) => n,
-                Err(e) => {
+            let Some(task) = agent.tools.get("Task") else {
+                eprintln!(
+                    "deep-research needs the Task tool (sub-agents are disabled in this session)"
+                );
+                return Ok(LineAction::Continue);
+            };
+            let angles = dr::research_angles(opts.max_subagents);
+            println!(
+                "deep-research: spawning {} researcher(s) on \"{}\"",
+                angles.len(),
+                opts.topic
+            );
+            let ctx = agent.ctx.clone();
+            let model = agent.config.model.clone();
+            let findings = dr::fan_out_research(
+                &task,
+                &ctx,
+                &opts.topic,
+                &opts,
+                &(|s: String| println!("deep-research {s}")),
+            )
+            .await;
+            let ok_count = findings.iter().filter(|f| f.ok).count();
+            println!(
+                "deep-research: {ok_count}/{} researchers finished ok; synthesizing…",
+                findings.len()
+            );
+            let synth_prompt = dr::synthesis_prompt(&opts.topic, &findings);
+            let turn =
+                run_turn_interruptible(agent, &synth_prompt, repl.interrupts.as_deref_mut()).await;
+            let report = match turn {
+                Some(r) if !r.is_error && !r.result.trim().is_empty() => {
+                    dr::render_report(&opts.topic, &model, &opts, &findings, &r.result)
+                }
+                Some(r) => dr::render_fallback_report(
+                    &opts.topic,
+                    &model,
+                    &opts,
+                    &findings,
+                    &format!(
+                        "synthesis turn failed: {}",
+                        r.result.chars().take(160).collect::<String>()
+                    ),
+                ),
+                None => {
+                    dr::render_fallback_report(&opts.topic, &model, &opts, &findings, "interrupted")
+                }
+            };
+            println!("\n{report}");
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_pr_comments(
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    let pr_arg = if arg.is_empty() { None } else { Some(arg) };
+    match crate::github::fetch_pr_comments(cwd, pr_arg) {
+        Ok(fetched) => {
+            println!("{}", crate::github::format_comments_text(&fetched));
+            if fetched.total() > 0 {
+                offer_fix_turn(
+                    &crate::github::pr_fix_prompt(&fetched),
+                    "these comments",
+                    cfg,
+                    repl,
+                    agent,
+                )
+                .await;
+            }
+        }
+        Err(e) => eprintln!("pr_comments failed: {:#}", e),
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_ci_fix(
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+) -> Result<LineAction> {
+    match crate::github::fetch_ci_status(cwd) {
+        Ok(status) => {
+            if status.failing.is_empty() {
+                println!("all CI checks passing on branch {}", status.branch);
+            } else {
+                println!("{}", crate::github::format_ci_text(&status));
+                offer_fix_turn(
+                    &crate::github::ci_fix_prompt(&status),
+                    "these failures",
+                    cfg,
+                    repl,
+                    agent,
+                )
+                .await;
+            }
+        }
+        Err(e) => eprintln!("ci-fix failed: {:#}", e),
+    };
+    Ok(LineAction::Continue)
+}
+
+async fn slash_status(
+    cli: &Cli,
+    cfg: &mut crate::settings::ResolvedConfig,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+) -> Result<LineAction> {
+    println!("model: {}", agent.config.model);
+    println!("base_url: {}", cfg.base_url);
+    println!("permission_mode: {}", cfg.permission_mode);
+    println!("session_id: {}", session_id);
+    println!("goal: {}", repl.goal.as_deref().unwrap_or("(none)"));
+    println!("personality: {}", repl.personality.name());
+    println!("theme: {}", repl.theme.name());
+    println!("vim_mode: {}", repl.vim_mode);
+    println!("ephemeral: {}", cli.ephemeral);
+    if cfg.loaded_sources.is_empty() {
+        println!("settings: (none)");
+    } else {
+        for s in &cfg.loaded_sources {
+            println!("settings: {}", s);
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_plan(repl: &mut ReplState<'_>, agent: &mut zen_agent::Agent) -> Result<LineAction> {
+    if agent.config.permission_mode == zen_core::PermissionMode::Plan {
+        let restore = repl.pre_plan_mode;
+        crate::planmode::set_permission_mode(&mut agent.config, restore, &repl.base_system_prompt);
+        repl.pending_plan = None;
+        println!("plan mode OFF - permission mode: {}", restore.as_str());
+    } else {
+        repl.pre_plan_mode = agent.config.permission_mode;
+        crate::planmode::set_permission_mode(
+            &mut agent.config,
+            zen_core::PermissionMode::Plan,
+            &repl.base_system_prompt,
+        );
+        repl.pending_plan = None;
+        println!(
+            "plan mode ON - read-only. Research with the available tools, then present \
+             a plan ending with `ExitPlanMode`. /plan again to exit without approving."
+        );
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_permissions(cfg: &mut crate::settings::ResolvedConfig) -> Result<LineAction> {
+    println!("allow: {:?}", cfg.permissions.allow);
+    println!("ask:   {:?}", cfg.permissions.ask);
+    println!("deny:  {:?}", cfg.permissions.deny);
+    println!("mode:  {}", cfg.permission_mode);
+    Ok(LineAction::Continue)
+}
+
+async fn slash_config(
+    cwd: &Path,
+    cfg: &mut crate::settings::ResolvedConfig,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    if arg.is_empty() {
+        println!("model: {}", agent.config.model);
+        println!("permission_mode: {}", cfg.permission_mode);
+        println!("base_url: {}", cfg.base_url);
+        println!(
+            "autoCompact: {}",
+            cfg.auto_compact
+                .as_ref()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "true".into())
+        );
+        println!("set a value with /config key=value (saved to .zen/settings.local.json)");
+    } else if let Some((k, v)) = arg.split_once('=') {
+        match save_local_setting(cwd, k.trim(), v.trim()) {
+            Ok(p) => println!(
+                "saved {} = {} to {} (applies to new sessions)",
+                k.trim(),
+                v.trim(),
+                p.display()
+            ),
+            Err(e) => eprintln!("could not save setting: {}", e),
+        }
+    } else {
+        eprintln!("usage: /config key=value");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_memory(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+) -> Result<LineAction> {
+    for (p, _) in zen_ext::memory_files_with_root_and_excludes(
+        cwd,
+        home,
+        cwd,
+        &cfg.zen_md_excludes,
+        cfg.folder_trusted,
+    ) {
+        println!("{}", p.display());
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_memories(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+) -> Result<LineAction> {
+    println!(
+        "{}",
+        zen_ext::memories_report_with_root_and_excludes(
+            cwd,
+            home,
+            cwd,
+            &cfg.zen_md_excludes,
+            cfg.folder_trusted,
+        )
+    );
+    Ok(LineAction::Continue)
+}
+
+async fn slash_todos(agent: &mut zen_agent::Agent) -> Result<LineAction> {
+    let todos = lock_or_recover(&agent.ctx.todos, "todos").clone();
+    if todos.is_empty() {
+        println!("(no todos)");
+    } else {
+        println!("● Todos");
+        for t in todos {
+            let box_char = if t.status == "completed" {
+                "☑"
+            } else {
+                "□"
+            };
+            println!("└ {box_char} {}", t.content);
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_agents(cli: &Cli, cwd: &Path, home: Option<&Path>) -> Result<LineAction> {
+    let agents = zen_mcp::load_agents(cwd, home, cli.agents.as_deref())?;
+    for a in agents {
+        println!("{}: {}", a.name, a.description);
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_mcp(repl: &mut ReplState<'_>) -> Result<LineAction> {
+    println!("{}", commands::mcp_report(&repl.mcp_status));
+    Ok(LineAction::Continue)
+}
+
+async fn slash_hooks(cfg: &mut crate::settings::ResolvedConfig) -> Result<LineAction> {
+    if cfg.hooks.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+        println!("(no hooks)");
+    } else {
+        println!("{}", serde_json::to_string_pretty(&cfg.hooks)?);
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_skills(
+    cwd: &Path,
+    home: Option<&Path>,
+    cfg: &mut crate::settings::ResolvedConfig,
+) -> Result<LineAction> {
+    let skills = zen_ext::discover_skills(cwd, home, cfg.folder_trusted);
+    if skills.is_empty() {
+        println!("(no skills)");
+    } else {
+        for s in skills {
+            println!("{}: {}", s.name, s.description);
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_resume_continue(
+    cli: &Cli,
+    cwd: &Path,
+    home: Option<&Path>,
+    repl: &mut ReplState<'_>,
+    agent: &mut zen_agent::Agent,
+    arg: &str,
+) -> Result<LineAction> {
+    if cli.ephemeral {
+        println!("cannot resume sessions in ephemeral mode (nothing is persisted)");
+        return Ok(LineAction::Continue);
+    }
+    let home_dir = home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let sessions = crate::session::list_sessions_for_cwd(&home_dir, cwd);
+    if arg.is_empty() {
+        if sessions.is_empty() {
+            println!("(no previous sessions)");
+        } else {
+            println!("Available sessions (/resume <id|name>):");
+            for (id, path) in sessions {
+                match crate::session::session_title(&path) {
+                    Some(t) => println!("  {}  {}", id, t),
+                    None => println!("  {}", id),
+                }
+            }
+        }
+    } else {
+        let found = crate::session::find_session_path(&home_dir, arg).or_else(|| {
+            sessions
+                .into_iter()
+                .find(|(_, p)| crate::session::session_title(p).as_deref() == Some(arg))
+                .map(|(_, p)| p)
+        });
+        match found {
+            Some(path) => {
+                resume_into(path, cwd, agent, repl)?;
+            }
+            None => eprintln!("no session found: {}", arg),
+        }
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_recall(
+    cli: &Cli,
+    cwd: &Path,
+    home: Option<&Path>,
+    agent: &mut zen_agent::Agent,
+    session_id: &str,
+    arg: &str,
+) -> Result<LineAction> {
+    if cli.ephemeral {
+        println!("cannot recall sessions in ephemeral mode (nothing is persisted)");
+        return Ok(LineAction::Continue);
+    }
+    let n = match crate::recall::parse_recall_count(arg) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{e}");
+            return Ok(LineAction::Continue);
+        }
+    };
+    let home_dir = home
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let summaries = crate::recall::recall_summaries(&home_dir, cwd, n, Some(session_id));
+    if let Some(block) = crate::recall::recall_block(&summaries) {
+        let mut msgs = vec![zen_core::ChatMessage::user(block)];
+        msgs.extend(agent.messages().iter().cloned());
+        agent.set_messages(msgs);
+        println!(
+            "recalled summaries of {} previous session(s)",
+            summaries.len()
+        );
+    } else {
+        println!("(no previous session summaries to recall)");
+    }
+    Ok(LineAction::Continue)
+}
+
+async fn slash_custom_command(
+    ctx: SlashCtx<'_, '_>,
+    session_id: &str,
+    line: &str,
+    other: &str,
+) -> Result<LineAction> {
+    let SlashCtx {
+        cli,
+        cwd,
+        home,
+        cfg,
+        repl,
+        agent,
+    } = ctx;
+    let name = other.trim_start_matches('/');
+
+    if zen_ext::find_slash_command(cwd, home, cfg.folder_trusted, name).is_some() {
+        let (expanded, slash_cmd) =
+            crate::agent_run::expand_slash_prompt_cmd(cli, cwd, home, line, cfg, session_id)?;
+
+        let saved_model = agent.config.model.clone();
+        let saved_perms = agent.permissions.clone();
+        // A slash `model:` pin routes for this turn only; the
+        // startup route is restored after the turn (below).
+        let saved_base_url = cfg.base_url.clone();
+        let saved_api_key = cfg.api_key.clone();
+        let saved_cfg_model = cfg.model.clone();
+        let saved_llm = agent.llm.clone();
+        if let Some(c) = &slash_cmd {
+            if let Some(m) = c
+                .model
+                .as_ref()
+                .filter(|m| !m.is_empty() && *m != "inherit")
+            {
+                // Route the pin like /model for this turn only:
+                // model + base URL + key + live backend together.
+                // A refused route (the provider key is unset)
+                // prints the reason and skips the turn instead
+                // of sending the id to the wrong gateway.
+                if let Err(e) = switch_model_with_hooks(ModelSwitchRequest {
+                    requested: m,
+                    source: "command",
+                    cfg,
+                    agent,
+                    repl,
+                    home,
+                })
+                .await
+                {
                     eprintln!("{e}");
                     return Ok(LineAction::Continue);
                 }
-            };
-            let home_dir = home
-                .map(Path::to_path_buf)
-                .unwrap_or_else(std::env::temp_dir);
-            let summaries = crate::recall::recall_summaries(&home_dir, cwd, n, Some(session_id));
-            if let Some(block) = crate::recall::recall_block(&summaries) {
-                let mut msgs = vec![zen_core::ChatMessage::user(block)];
-                msgs.extend(agent.messages().iter().cloned());
-                agent.set_messages(msgs);
-                println!(
-                    "recalled summaries of {} previous session(s)",
-                    summaries.len()
-                );
-            } else {
-                println!("(no previous session summaries to recall)");
+            }
+            if !c.allowed_tools.is_empty() {
+                agent.permissions =
+                    crate::agent_run::build_permissions_with(cwd, cfg, cli, &c.allowed_tools);
             }
         }
-        other => {
-            let name = other.trim_start_matches('/');
-
-            if zen_ext::find_slash_command(cwd, home, cfg.folder_trusted, name).is_some() {
-                let (expanded, slash_cmd) = crate::agent_run::expand_slash_prompt_cmd(
-                    cli, cwd, home, line, cfg, session_id,
-                )?;
-
-                let saved_model = agent.config.model.clone();
-                let saved_perms = agent.permissions.clone();
-                // A slash `model:` pin routes for this turn only; the
-                // startup route is restored after the turn (below).
-                let saved_base_url = cfg.base_url.clone();
-                let saved_api_key = cfg.api_key.clone();
-                let saved_cfg_model = cfg.model.clone();
-                let saved_llm = agent.llm.clone();
-                if let Some(c) = &slash_cmd {
-                    if let Some(m) = c
-                        .model
-                        .as_ref()
-                        .filter(|m| !m.is_empty() && *m != "inherit")
-                    {
-                        // Route the pin like /model for this turn only:
-                        // model + base URL + key + live backend together.
-                        // A refused route (the provider key is unset)
-                        // prints the reason and skips the turn instead
-                        // of sending the id to the wrong gateway.
-                        if let Err(e) = switch_model_with_hooks(ModelSwitchRequest {
-                            requested: m,
-                            source: "command",
-                            cfg,
-                            agent,
-                            repl,
-                            home,
-                        })
-                        .await
-                        {
-                            eprintln!("{e}");
-                            return Ok(LineAction::Continue);
-                        }
-                    }
-                    if !c.allowed_tools.is_empty() {
-                        agent.permissions = crate::agent_run::build_permissions_with(
-                            cwd,
-                            cfg,
-                            cli,
-                            &c.allowed_tools,
-                        );
-                    }
-                }
-                let usage_before = agent.usage.clone();
-                let result =
-                    run_turn_interruptible(agent, &expanded, repl.interrupts.as_deref_mut()).await;
-                record_turn_cost(home, repl.session_id.as_str(), cfg, agent, &usage_before);
-                refresh_flightdeck_after_turn(
-                    home,
-                    repl.session_id.as_str(),
-                    &agent.usage,
-                    &repl.flightdeck,
-                );
-                let pinned = agent.config.model.clone();
-                cfg.base_url = saved_base_url;
-                cfg.api_key = saved_api_key;
-                cfg.model = saved_cfg_model;
-                agent.llm = saved_llm;
-                agent.config.model = saved_model.clone();
-                agent.permissions = saved_perms;
-                // Restoring the startup route is an automatic model
-                // change: PostModelSwitch only, no Pre hook.
-                if pinned != saved_model {
-                    fire_post_model_switch(agent, &pinned, &saved_model, "auto").await;
-                }
-                print_turn(result);
-            } else {
-                eprintln!("unknown command: {}", other);
-            }
+        let usage_before = agent.usage.clone();
+        let result = run_turn_interruptible(agent, &expanded, repl.interrupts.as_deref_mut()).await;
+        record_turn_cost(home, repl.session_id.as_str(), cfg, agent, &usage_before);
+        refresh_flightdeck_after_turn(
+            home,
+            repl.session_id.as_str(),
+            &agent.usage,
+            &repl.flightdeck,
+        );
+        let pinned = agent.config.model.clone();
+        cfg.base_url = saved_base_url;
+        cfg.api_key = saved_api_key;
+        cfg.model = saved_cfg_model;
+        agent.llm = saved_llm;
+        agent.config.model = saved_model.clone();
+        agent.permissions = saved_perms;
+        // Restoring the startup route is an automatic model
+        // change: PostModelSwitch only, no Pre hook.
+        if pinned != saved_model {
+            fire_post_model_switch(agent, &pinned, &saved_model, "auto").await;
         }
+        print_turn(result);
+    } else {
+        eprintln!("unknown command: {}", other);
     }
     Ok(LineAction::Continue)
 }
@@ -5058,6 +5365,8 @@ mod pr208_mutant_tests {
     use super::*;
     use crate::settings::{ENV_LOCK, EnvGuard};
     use clap::Parser;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(prefix: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
@@ -5274,7 +5583,12 @@ mod pr208_mutant_tests {
             .env(env_key, env_val);
         let out = match stdin_data {
             Some(data) => {
+                // Pipe stdout/stderr too: without this the child
+                // inherits the parent's stdio and wait_with_output
+                // returns empty output, so callers see nothing.
                 cmd.stdin(std::process::Stdio::piped());
+                cmd.stdout(std::process::Stdio::piped());
+                cmd.stderr(std::process::Stdio::piped());
                 let mut child = cmd.spawn().unwrap();
                 child.stdin.take().unwrap().write_all(data).unwrap();
                 // Dropping the stdin handle closes the pipe, so the
@@ -5628,6 +5942,8 @@ mod pr208_mutant_tests {
         drop(_env);
         let line = if op == "rm" {
             format!("/worktree rm {name}")
+        } else if op == "rm-bare" {
+            "/worktree rm".to_string()
         } else if op == "list" {
             "/worktree".to_string()
         } else {
@@ -6142,6 +6458,85 @@ mod pr208_mutant_tests {
         .unwrap();
     }
 
+    /// Issue #593: the thin `handle_slash` dispatcher must route every
+    /// builtin to its extracted `slash_*` handler. Read-only dispatches
+    /// (no turn, no network, no prompt) go through the dispatcher and
+    /// must all return `Continue`; `/exit` returns `Exit` and an
+    /// unknown command stays `Continue`. Commands that need a turn,
+    /// a terminal, the network or a git repo are excluded here and
+    /// stay covered by their own tests (`/worktree`, `/add-dir`,
+    /// `/review`, custom `/probe`).
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: ENV_LOCK held across await on purpose, env must not change mid-test
+    async fn slash_dispatch_builtins_return_continue() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_fix593_dispatch");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        for line in [
+            "/help",
+            "/cost",
+            "/context",
+            "/status",
+            "/permissions",
+            "/memory",
+            "/memories",
+            "/todos",
+            "/mcp",
+            "/skills",
+            "/hooks",
+            "/theme",
+            "/personality",
+            "/goal",
+            "/vim",
+            "/terse",
+            "/plan",
+            "/scope",
+            "/done",
+            "/expand",
+            "/diff",
+            "/config",
+            "/rename",
+            "/commit",
+            "/map",
+            "/map-refresh",
+            "/export",
+        ] {
+            let action = handle_slash(line, &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+                .await
+                .unwrap();
+            assert!(
+                matches!(action, LineAction::Continue),
+                "{line} should continue"
+            );
+        }
+        let action = handle_slash("/exit", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Exit));
+        let action = handle_slash(
+            "/no-such-command",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // Mutant #29 (repl.rs:2598, the restore call in `handle_slash`)
     // and #45 (repl.rs:2597, `if pinned != saved_model`): after a
     // slash command with a model pin runs its turn, the startup route
@@ -6392,6 +6787,1815 @@ mod pr208_mutant_tests {
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&home).ok();
         }
+    }
+
+    // ---- Issue #595: kill the mutants CI reported in the `slash_*`
+    // handlers split out of `handle_slash` by #593. Probes run as
+    // subprocesses (see `run_probe`) so the parent can assert on the
+    // `println!` / `eprintln!` output; handlers whose effect is
+    // visible in `ReplState` / `Agent` state are tested in-process.
+
+    fn git_ok(args: &[&str], dir: &Path) {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {} failed in {}", args.join(" "), dir.display());
+    }
+
+    fn git_output(args: &[&str], dir: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// Init a repo at `dir` with one committed `file.txt` ("line1"),
+    /// then modify it in the working tree. Local user config is set
+    /// so `stage_and_commit` (plain `git commit`, no `-c` flags) works.
+    fn setup_diff_repo(dir: &Path) {
+        git_ok(&["init", "-q", "-b", "main"], dir);
+        git_ok(&["config", "user.email", "t@t"], dir);
+        git_ok(&["config", "user.name", "t"], dir);
+        std::fs::write(dir.join("file.txt"), "line1\n").unwrap();
+        git_ok(&["add", "file.txt"], dir);
+        git_ok(&["commit", "-q", "-m", "init"], dir);
+        std::fs::write(dir.join("file.txt"), "line1\nline2 changed\n").unwrap();
+    }
+
+    /// Probe for the `/diff` mutants (#595), run as a subprocess so
+    /// the parent can assert on the printed diff. Without
+    /// `PR595_DIFF_JSON` it is a no-op. The JSON carries
+    /// `{"scenario": ..., "cwd": ...}`.
+    #[tokio::test]
+    async fn __pr595_probe_diff() {
+        let Ok(json) = std::env::var("PR595_DIFF_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let scenario = v["scenario"].as_str().unwrap();
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        match scenario {
+            "working" | "staged" | "stat" => {
+                setup_diff_repo(&cwd);
+                std::fs::write(cwd.join("new.txt"), "untracked\n").unwrap();
+                if scenario == "staged" {
+                    git_ok(&["add", "file.txt"], &cwd);
+                }
+            }
+            "unknown" | "turn-empty" | "clean" => {
+                setup_diff_repo(&cwd);
+                if scenario == "clean" {
+                    git_ok(&["checkout", "--", "file.txt"], &cwd);
+                }
+            }
+            "turn" | "last" => {
+                setup_diff_repo(&cwd);
+                // The checkpoint turn itself is recorded after
+                // `make_repl`, below.
+            }
+            "not-repo" => {}
+            _ => panic!("unknown PR595 diff scenario: {scenario}"),
+        }
+        // Colors on: the color mutants only differ when colors are
+        // enabled, so force a color-capable terminal setting.
+        unsafe {
+            std::env::remove_var("NO_COLOR");
+            std::env::set_var("TERM", "xterm-256color");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        if scenario == "turn" || scenario == "last" {
+            use zen_core::FileCheckpoints;
+            let file = cwd.join("file.txt");
+            repl.checkpoints.start_turn("probe turn");
+            repl.checkpoints.before_write(&file);
+            std::fs::write(&file, "line1\nline2 changed\nline3 turned\n").unwrap();
+            repl.checkpoints
+                .after_write(&file, b"line1\nline2 changed\nline3 turned\n");
+        }
+        drop(_env);
+        let args = match scenario {
+            "staged" => "--staged",
+            "stat" => "--stat",
+            "unknown" => "--bogus",
+            "turn" | "turn-empty" => "--turn",
+            "last" => "--last",
+            _ => "",
+        };
+        let line = if args.is_empty() {
+            "/diff".to_string()
+        } else {
+            format!("/diff {args}")
+        };
+        let action = handle_slash(&line, &cli, &cwd, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+    }
+
+    fn diff_probe_output(scenario: &str, dir: &Path) -> String {
+        let json = serde_json::json!({
+            "scenario": scenario,
+            "cwd": dir.display().to_string(),
+        });
+        run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_diff",
+            "PR595_DIFF_JSON",
+            &json.to_string(),
+        )
+    }
+
+    // Mutants in `slash_diff` (repl.rs:2213-2215, 2248, 2252, 2254):
+    // each flag arm, each diff/untracked guard, and the empty-diff
+    // fallback must be reached by a case that separates it.
+    #[test]
+    fn diff_working_tree_shows_diff_and_untracked_without_color() {
+        let dir = temp_dir("zen_pr595_diff_working");
+        let out = diff_probe_output("working", &dir);
+        assert!(
+            out.contains("+line2 changed"),
+            "working diff must show the change, got:\n{out}"
+        );
+        assert!(
+            out.contains("Untracked files (1):"),
+            "working diff must list the untracked file, got:\n{out}"
+        );
+        assert!(out.contains("new.txt"), "untracked name, got:\n{out}");
+        assert!(
+            !out.contains("\u{1b}["),
+            "piped stdout is not a terminal, so no ANSI color, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_staged_shows_staged_change_only() {
+        let dir = temp_dir("zen_pr595_diff_staged");
+        let out = diff_probe_output("staged", &dir);
+        assert!(
+            out.contains("+line2 changed"),
+            "staged diff must show the staged change, got:\n{out}"
+        );
+        assert!(
+            !out.contains("unknown flag"),
+            "--staged must be a known flag, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "staged diff hides the untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_stat_shows_stat_without_hunks_or_untracked() {
+        let dir = temp_dir("zen_pr595_diff_stat");
+        let out = diff_probe_output("stat", &dir);
+        assert!(
+            out.contains("file.txt"),
+            "stat must name the file, got:\n{out}"
+        );
+        assert!(
+            out.contains('|'),
+            "stat output must have the | column, got:\n{out}"
+        );
+        assert!(
+            !out.contains("+line2 changed"),
+            "stat must not show hunks, got:\n{out}"
+        );
+        assert!(
+            !out.contains("unknown flag"),
+            "--stat must be a known flag, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "stat diff hides the untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_unknown_flag_is_reported() {
+        let dir = temp_dir("zen_pr595_diff_unknown");
+        let out = diff_probe_output("unknown", &dir);
+        assert!(
+            out.contains("unknown flag '--bogus'"),
+            "unknown flag must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_turn_shows_last_turn_diff() {
+        let dir = temp_dir("zen_pr595_diff_turn");
+        let out = diff_probe_output("turn", &dir);
+        assert!(
+            out.contains("Turn 1"),
+            "--turn must show the last turn, got:\n{out}"
+        );
+        assert!(
+            out.contains("+line3 turned"),
+            "turn diff must show the turn's change, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_last_alias_shows_last_turn_diff() {
+        let dir = temp_dir("zen_pr595_diff_last");
+        let out = diff_probe_output("last", &dir);
+        assert!(
+            out.contains("Turn 1"),
+            "--last must show the last turn, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_turn_without_turns_reports_empty() {
+        let dir = temp_dir("zen_pr595_diff_turn_empty");
+        let out = diff_probe_output("turn-empty", &dir);
+        assert!(
+            out.contains("(no turn has changed files"),
+            "no turns yet must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_outside_repo_reports_not_a_repo() {
+        let dir = temp_dir("zen_pr595_diff_notrepo");
+        let out = diff_probe_output("not-repo", &dir);
+        assert!(
+            out.contains("not a git repository"),
+            "outside a repo must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn diff_clean_repo_reports_no_changes() {
+        let dir = temp_dir("zen_pr595_diff_clean");
+        let out = diff_probe_output("clean", &dir);
+        assert!(
+            out.contains("(no changes)"),
+            "clean repo must report no changes, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Untracked files"),
+            "clean repo has no untracked section, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Probe for the `/commit` mutants (#595), run as a subprocess
+    /// so the parent can assert on the printed message. Without
+    /// `PR595_COMMIT_JSON` it is a no-op. The JSON carries
+    /// `{"scenario": ..., "cwd": ...}`; stdin is null (EOF) unless
+    /// the parent feeds an answer.
+    #[tokio::test]
+    async fn __pr595_probe_commit() {
+        let Ok(json) = std::env::var("PR595_COMMIT_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let scenario = v["scenario"].as_str().unwrap();
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        setup_diff_repo(&cwd);
+        if scenario == "clean" {
+            git_ok(&["checkout", "--", "file.txt"], &cwd);
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        drop(_env);
+        let line = match scenario {
+            "msg" => "/commit -m \"test msg\"",
+            "y" => "/commit -y",
+            "decline" | "accept" | "clean" => "/commit",
+            _ => panic!("unknown PR595 commit scenario: {scenario}"),
+        };
+        let action = handle_slash(line, &cli, &cwd, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        let log = git_output(&["log", "--oneline"], &cwd);
+        let status = git_output(&["status", "--porcelain"], &cwd);
+        match scenario {
+            "msg" => {
+                assert!(
+                    log.contains("test msg"),
+                    "msg commit must land, log:\n{log}"
+                );
+                assert!(
+                    status.trim().is_empty(),
+                    "msg commit must leave a clean tree, status:\n{status}"
+                );
+            }
+            "y" => {
+                assert_eq!(
+                    log.lines().count(),
+                    2,
+                    "-y must add one commit on top of init, log:\n{log}"
+                );
+                assert!(
+                    status.trim().is_empty(),
+                    "-y must leave a clean tree, status:\n{status}"
+                );
+            }
+            "decline" => {
+                assert!(
+                    status.contains("file.txt"),
+                    "declined commit must leave the change, status:\n{status}"
+                );
+            }
+            "accept" => {
+                assert!(
+                    status.trim().is_empty(),
+                    "accepted commit must land, status:\n{status}"
+                );
+            }
+            "clean" => {}
+            _ => unreachable!(),
+        }
+    }
+
+    fn commit_probe_output(scenario: &str, dir: &Path, stdin_data: Option<&[u8]>) -> String {
+        let json = serde_json::json!({
+            "scenario": scenario,
+            "cwd": dir.display().to_string(),
+        });
+        match stdin_data {
+            Some(data) => run_probe_with_stdin(
+                "repl::pr208_mutant_tests::__pr595_probe_commit",
+                "PR595_COMMIT_JSON",
+                &json.to_string(),
+                Some(data),
+            ),
+            None => run_probe(
+                "repl::pr208_mutant_tests::__pr595_probe_commit",
+                "PR595_COMMIT_JSON",
+                &json.to_string(),
+            ),
+        }
+    }
+
+    // Mutants in `slash_commit` (repl.rs:2013, 2022): `-m` commits
+    // without asking, `-y` commits with the suggested message, and
+    // a bare `/commit` asks first. Each case runs with stdin at EOF,
+    // so only the no-prompt paths may commit.
+    #[test]
+    fn commit_with_message_commits_without_prompt() {
+        let dir = temp_dir("zen_pr595_commit_msg");
+        let out = commit_probe_output("msg", &dir, None);
+        assert!(
+            out.contains("Message: test msg"),
+            "-m must print the given message, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_yes_commits_with_suggested_message() {
+        let dir = temp_dir("zen_pr595_commit_y");
+        let out = commit_probe_output("y", &dir, None);
+        assert!(
+            out.contains("Message: "),
+            "-y must print the suggested message, got:\n{out}"
+        );
+        assert!(
+            !out.contains("commit cancelled"),
+            "-y must not ask, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_without_answer_cancels() {
+        let dir = temp_dir("zen_pr595_commit_decline");
+        let out = commit_probe_output("decline", &dir, None);
+        assert!(
+            out.contains("commit cancelled"),
+            "EOF on the prompt must cancel, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_with_yes_answer_commits() {
+        let dir = temp_dir("zen_pr595_commit_accept");
+        let out = commit_probe_output("accept", &dir, Some(b"y\n"));
+        assert!(
+            out.contains("Message: "),
+            "answering yes must commit, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn commit_clean_tree_reports_nothing_to_commit() {
+        let dir = temp_dir("zen_pr595_commit_clean");
+        let out = commit_probe_output("clean", &dir, None);
+        assert!(
+            out.contains("nothing to commit"),
+            "clean tree must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Backend whose chat always fails, so a turn ends as an error
+    /// result with a non-empty message.
+    struct FailingBackend;
+
+    #[async_trait::async_trait]
+    impl zen_core::LlmBackend for FailingBackend {
+        async fn chat(
+            &self,
+            _req: zen_core::ChatRequest,
+        ) -> anyhow::Result<zen_core::ChatResponse> {
+            Err(anyhow::anyhow!("synth boom"))
+        }
+    }
+
+    /// A `Task` tool that answers every researcher prompt with canned
+    /// text, so fan-out finishes without sub-agents.
+    struct FakeTaskTool {
+        reply: String,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::Tool for FakeTaskTool {
+        fn name(&self) -> &str {
+            "Task"
+        }
+
+        fn description(&self) -> &str {
+            "fake researcher for tests"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
+        fn is_read_only(&self) -> bool {
+            true
+        }
+
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &zen_core::ToolContext,
+        ) -> zen_core::ToolOutput {
+            zen_core::ToolOutput::ok(self.reply.clone())
+        }
+    }
+
+    fn test_agent_with_task_tool<L>(
+        llm: std::sync::Arc<L>,
+        hooks: std::sync::Arc<dyn zen_core::HookRunner>,
+    ) -> zen_agent::Agent
+    where
+        L: zen_core::LlmBackend + 'static,
+    {
+        let dir = temp_dir("zen_pr595_task_ctx");
+        let ctx = zen_core::ToolContext::new(dir, "test-session");
+        let config = zen_agent::AgentConfig {
+            model: "google/gemini-4-argon:free".to_string(),
+            ..Default::default()
+        };
+        let mut registry = zen_core::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(FakeTaskTool {
+            reply: "canned finding".into(),
+        }));
+        zen_agent::Agent::new(
+            llm,
+            registry,
+            std::sync::Arc::new(AllowAll),
+            None,
+            hooks,
+            std::sync::Arc::new(zen_core::NullSink),
+            ctx,
+            config,
+        )
+    }
+
+    /// Probe for the `/deep-research` synthesis-guard mutants (#595).
+    /// Without `PR595_DEEP_RESEARCH_JSON` it is a no-op. The JSON
+    /// carries `{"mode": "good" | "error"}`: a good synthesis turn
+    /// renders the report, a failing one renders the fallback.
+    #[tokio::test]
+    async fn __pr595_probe_deep_research() {
+        let Ok(json) = std::env::var("PR595_DEEP_RESEARCH_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let mode = v["mode"].as_str().unwrap();
+        unsafe {
+            std::env::remove_var("ZEN_MAX_BUDGET_USD");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut agent = match mode {
+            "good" => test_agent_with_task_tool(
+                std::sync::Arc::new(RecordingBackend {
+                    models: std::sync::Mutex::new(vec![]),
+                }),
+                std::sync::Arc::new(zen_core::NoHooks),
+            ),
+            "error" => test_agent_with_task_tool(
+                std::sync::Arc::new(FailingBackend),
+                std::sync::Arc::new(zen_core::NoHooks),
+            ),
+            _ => panic!("unknown PR595 deep-research mode: {mode}"),
+        };
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_deep");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/deep-research test topic --max-subagents 1",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_deep_research` (repl.rs:2645): the synthesis
+    // guard `!r.is_error && !r.result.trim().is_empty()`. The good
+    // case separates the guard forced false and both `!` deletions;
+    // the error case separates the guard forced true and the `&&`
+    // flipped to `||`.
+    #[test]
+    fn deep_research_good_synthesis_renders_report() {
+        let json = serde_json::json!({"mode": "good"});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_deep_research",
+            "PR595_DEEP_RESEARCH_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("# Deep Research: test topic"),
+            "good synthesis must render the report, got:\n{out}"
+        );
+        assert!(
+            out.contains("1/1 researchers finished ok"),
+            "the one researcher must finish ok, got:\n{out}"
+        );
+        assert!(
+            !out.contains("Automated synthesis unavailable"),
+            "good synthesis must not fall back, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn deep_research_failed_synthesis_renders_fallback() {
+        let json = serde_json::json!({"mode": "error"});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_deep_research",
+            "PR595_DEEP_RESEARCH_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("Automated synthesis unavailable (synthesis turn failed: synth boom)"),
+            "failed synthesis must fall back with the reason, got:\n{out}"
+        );
+    }
+
+    /// Fake `gh` for `/pr_comments`: answers the four calls
+    /// `fetch_pr_comments` makes from fixture files in
+    /// `$PR595_GH_DIR`. Same shape as the fake in `github.rs` tests.
+    #[cfg(unix)]
+    fn write_fake_gh_pr595(bindir: &Path) {
+        std::fs::create_dir_all(bindir).unwrap();
+        let script = bindir.join("gh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+args="$*"
+case "$args" in
+  *'repo view'*) printf '{"nameWithOwner":"7enlabs/zencore"}\n'; exit 0 ;;
+  *'pulls/42/comments'*) cat "$PR595_GH_DIR/review.json"; exit 0 ;;
+  *'issues/42/comments'*) cat "$PR595_GH_DIR/issue.json"; exit 0 ;;
+  *'pulls/42'*) printf '{"number":42,"title":"Fix thing","url":"https://github.com/7enlabs/zencore/pull/42"}\n'; exit 0 ;;
+  *'auth status'*) exit 0 ;;
+  *) echo "unexpected gh call: $args" >&2; exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Probe for the `/pr_comments` mutants (#595). Without
+    /// `PR595_PR_COMMENTS_JSON` it is a no-op. The JSON carries
+    /// `{"review": n, "issue": n, "cwd": ...}`: the fake gh answers
+    /// with that many review/issue comments. Stdin answers the fix
+    /// offer, so the probe can tell whether a fix turn ran.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn __pr595_probe_pr_comments() {
+        let Ok(json) = std::env::var("PR595_PR_COMMENTS_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let review_n = v["review"].as_u64().unwrap() as usize;
+        let issue_n = v["issue"].as_u64().unwrap() as usize;
+        let cwd = std::path::PathBuf::from(v["cwd"].as_str().unwrap());
+        let bindir = cwd.join("fakebin");
+        write_fake_gh_pr595(&bindir);
+        let fixture = cwd.join("fixtures");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let reviews: Vec<serde_json::Value> = (0..review_n)
+            .map(|i| {
+                serde_json::json!({"id": i + 1, "body": "security issue here", "path": "src/a.rs", "line": 10, "diff_hunk": "@@", "created_at": "2026-01-01", "html_url": "https://example/r1", "user": {"login": "alice"}})
+            })
+            .collect();
+        std::fs::write(
+            fixture.join("review.json"),
+            serde_json::to_string(&reviews).unwrap(),
+        )
+        .unwrap();
+        let issues: Vec<serde_json::Value> = (0..issue_n)
+            .map(|i| {
+                serde_json::json!({"id": 100 + i, "body": "general note", "created_at": "", "html_url": "", "user": {"login": "bob"}})
+            })
+            .collect();
+        std::fs::write(
+            fixture.join("issue.json"),
+            serde_json::to_string(&issues).unwrap(),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("PR595_GH_DIR", fixture.as_os_str());
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{}", bindir.display(), old_path));
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prompts = std::sync::Arc::new(PromptRecordingBackend {
+            prompts: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent =
+            test_agent_with_hooks(prompts.clone(), std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
+        let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
+        drop(_env);
+        let action = handle_slash(
+            "/pr_comments 42",
+            &cli,
+            &cwd,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        let recorded = prompts.prompts.lock().unwrap().clone();
+        let total = review_n + issue_n;
+        if total > 0 {
+            assert!(
+                !recorded.is_empty(),
+                "a fix turn must run for {total} comment(s)"
+            );
+            assert!(
+                recorded
+                    .iter()
+                    .any(|p| p.contains("security issue here") || p.contains("general note")),
+                "fix prompt must carry the comment text, recorded: {recorded:?}"
+            );
+        } else {
+            assert!(
+                recorded.is_empty(),
+                "no fix turn may run for zero comments, recorded: {recorded:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn pr_comments_probe_output(review: usize, issue: usize, dir: &Path) -> String {
+        let json = serde_json::json!({
+            "review": review,
+            "issue": issue,
+            "cwd": dir.display().to_string(),
+        });
+        run_probe_with_stdin(
+            "repl::pr208_mutant_tests::__pr595_probe_pr_comments",
+            "PR595_PR_COMMENTS_JSON",
+            &json.to_string(),
+            Some(b"y\n"),
+        )
+    }
+
+    // Mutants in `slash_pr_comments` (repl.rs:2679): the fix turn is
+    // offered exactly when `fetched.total() > 0`. Two comments
+    // separate `>` from `==` and `<`; zero comments separate it
+    // from `>=`. Both cases answer the offer with "y".
+    #[cfg(unix)]
+    #[test]
+    fn pr_comments_with_comments_offers_fix_turn() {
+        let dir = temp_dir("zen_pr595_prc2");
+        let out = pr_comments_probe_output(2, 0, &dir);
+        assert!(
+            out.contains("PR #42: Fix thing"),
+            "comments must print, got:\n{out}"
+        );
+        assert!(
+            out.contains("2 comment(s):"),
+            "two comments must be counted, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_comments_without_comments_offers_no_fix_turn() {
+        let dir = temp_dir("zen_pr595_prc0");
+        let out = pr_comments_probe_output(0, 0, &dir);
+        assert!(
+            out.contains("No review comments."),
+            "zero comments must be reported, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Probe for the `/help` mutants (#595). Without `PR595_HELP` it
+    /// is a no-op; the parent asserts on the printed catalog.
+    #[tokio::test]
+    async fn __pr595_probe_help() {
+        if std::env::var("PR595_HELP").is_err() {
+            return;
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_help");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/help", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_help` (repl.rs:1688, 1695): each command
+    // prints exactly once, under its own group, and an empty custom
+    // list prints no custom section.
+    #[test]
+    fn help_lists_each_command_once_under_its_group() {
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_help",
+            "PR595_HELP",
+            "1",
+        );
+        assert!(
+            out.contains("Built-in commands:"),
+            "help must print the catalog, got:\n{out}"
+        );
+        for name in ["/diff", "/commit"] {
+            let rows = out
+                .lines()
+                .filter(|l| l.starts_with(&format!("  {name} ")))
+                .count();
+            assert_eq!(rows, 1, "{name} must appear exactly once, got:\n{out}");
+        }
+        assert!(
+            !out.contains("Custom commands"),
+            "no custom commands in an empty dir, got:\n{out}"
+        );
+    }
+
+    /// Probe for the `/theme` mutants (#595). Without
+    /// `PR595_THEME_JSON` it is a no-op. The JSON carries
+    /// `{"theme": "dark" | "none", "no_color": bool}`.
+    #[tokio::test]
+    async fn __pr595_probe_theme() {
+        let Ok(json) = std::env::var("PR595_THEME_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let theme = v["theme"].as_str().unwrap();
+        let no_color = v["no_color"].as_bool().unwrap();
+        unsafe {
+            if no_color {
+                std::env::set_var("NO_COLOR", "1");
+            } else {
+                std::env::remove_var("NO_COLOR");
+            }
+            std::env::set_var("TERM", "xterm-256color");
+        }
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_theme");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            &format!("/theme {theme}"),
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn theme_probe_output(theme: &str, no_color: bool) -> String {
+        let json = serde_json::json!({"theme": theme, "no_color": no_color});
+        run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_theme",
+            "PR595_THEME_JSON",
+            &json.to_string(),
+        )
+    }
+
+    // Mutants in `slash_theme` (repl.rs:2499): the NO_COLOR note
+    // prints exactly when colors are disabled and the new theme is
+    // not `none`.
+    #[test]
+    fn theme_set_without_no_color_prints_plain_confirmation() {
+        let out = theme_probe_output("dark", false);
+        assert!(
+            out.contains("theme set to dark"),
+            "dark theme must be confirmed, got:\n{out}"
+        );
+        assert!(
+            !out.contains("NO_COLOR"),
+            "no NO_COLOR note without NO_COLOR set, got:\n{out}"
+        );
+    }
+
+    #[test]
+    fn theme_none_with_no_color_prints_plain_confirmation() {
+        let out = theme_probe_output("none", true);
+        assert!(
+            out.contains("theme set to none"),
+            "none theme must be confirmed, got:\n{out}"
+        );
+        assert!(
+            !out.contains("note: NO_COLOR"),
+            "none theme needs no NO_COLOR note, got:\n{out}"
+        );
+    }
+
+    /// Probe for the `/todos` mutant (#595). Without
+    /// `PR595_TODOS_JSON` it is a no-op. The JSON carries
+    /// `{"todos": [[content, status], ...]}`.
+    #[tokio::test]
+    async fn __pr595_probe_todos() {
+        let Ok(json) = std::env::var("PR595_TODOS_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        {
+            let mut todos = agent.ctx.todos.lock().unwrap();
+            for t in v["todos"].as_array().unwrap() {
+                todos.push(zen_core::TodoItem {
+                    content: t[0].as_str().unwrap().to_string(),
+                    status: t[1].as_str().unwrap().to_string(),
+                    active_form: None,
+                });
+            }
+        }
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_todos");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/todos", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_todos` (repl.rs:2842): a completed todo gets
+    // the checked box, an open one the empty box.
+    #[test]
+    fn todos_show_completed_with_checked_box() {
+        let json =
+            serde_json::json!({"todos": [["done thing", "completed"], ["open thing", "pending"]]});
+        let out = run_probe(
+            "repl::pr208_mutant_tests::__pr595_probe_todos",
+            "PR595_TODOS_JSON",
+            &json.to_string(),
+        );
+        assert!(
+            out.contains("☑ done thing"),
+            "completed todo must be checked, got:\n{out}"
+        );
+        assert!(
+            out.contains("□ open thing"),
+            "open todo must be unchecked, got:\n{out}"
+        );
+    }
+
+    fn slash_test_setup(
+        dir_prefix: &str,
+    ) -> (
+        crate::settings::ResolvedConfig,
+        zen_agent::Agent,
+        String,
+        crate::session::TranscriptWriter,
+        std::path::PathBuf,
+        crate::cli::Cli,
+    ) {
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        let cfg = test_cfg();
+        let dir = temp_dir(dir_prefix);
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let session_id = crate::session::new_session_id();
+        let writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let session_id = writer.session_id.clone();
+        (cfg, agent, session_id, writer, dir, cli)
+    }
+
+    // Mutants in `slash_clear` (repl.rs:1720-1721): clearing with a
+    // non-empty conversation drops the messages and starts a new
+    // session. With piped stdin the prompt is skipped, so the `||`
+    // mutants (which take the "kept" branch on non-empty messages)
+    // leave the messages in place.
+    #[tokio::test]
+    async fn clear_with_messages_clears_conversation_and_starts_new_session() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_clear");
+        agent.set_messages(vec![zen_core::ChatMessage::user("hello".to_string())]);
+        let before = session_id.clone();
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        repl.goal = Some("keep me".into());
+        drop(_env);
+        let action = handle_slash("/clear", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            agent.messages().is_empty(),
+            "clear must drop the conversation"
+        );
+        assert_ne!(*repl.session_id, before, "clear must start a new session");
+        assert!(repl.goal.is_none(), "clear must drop the session goal");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_scope` (repl.rs:2348): `/scope clear` empties
+    // the declared scope.
+    #[tokio::test]
+    async fn scope_clear_empties_declared_scope() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_scope");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/scope src/**",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(repl.scope.declared, vec!["src/**".to_string()]);
+        assert_eq!(agent.config.done_scope, vec!["src/**".to_string()]);
+        let action = handle_slash(
+            "/scope clear",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            repl.scope.declared.is_empty(),
+            "clear must empty the scope, got: {:?}",
+            repl.scope.declared
+        );
+        assert!(
+            agent.config.done_scope.is_empty(),
+            "clear must empty the done scope"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_goal` (repl.rs:2446): `/goal clear` drops the
+    // session goal.
+    #[tokio::test]
+    async fn goal_clear_drops_session_goal() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_goal");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/goal ship it",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(repl.goal.as_deref(), Some("ship it"));
+        let action = handle_slash(
+            "/goal clear",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            repl.goal.is_none(),
+            "clear must drop the goal, got: {:?}",
+            repl.goal
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_vim` (repl.rs:2478): `/vim` toggles vim mode.
+    #[tokio::test]
+    async fn vim_toggles_vim_mode() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_vim");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        assert!(!repl.vim_mode);
+        let action = handle_slash("/vim", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(repl.vim_mode, "/vim must turn vim mode on");
+        let action = handle_slash("/vim", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(!repl.vim_mode, "/vim again must turn vim mode off");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_plan` (repl.rs:2749): `/plan` turns plan mode
+    // on from the default mode, and off again.
+    #[tokio::test]
+    async fn plan_toggles_plan_mode() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_plan");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Default
+        );
+        let action = handle_slash("/plan", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Plan,
+            "/plan must turn plan mode on"
+        );
+        let action = handle_slash("/plan", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            agent.config.permission_mode,
+            zen_core::PermissionMode::Default,
+            "/plan again must turn plan mode off"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_add_dir` (repl.rs:2285-2286): a file is not a
+    // directory, and adding the same directory twice keeps one entry.
+    #[tokio::test]
+    async fn add_dir_rejects_non_directory() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_adddir_file");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("note.txt");
+        std::fs::write(&file, "x").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            &format!("/add-dir {}", file.display()),
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            agent.ctx.extra_dirs.is_empty(),
+            "a file must not be added as a working directory: {:?}",
+            agent.ctx.extra_dirs
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn add_dir_twice_keeps_single_entry() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_adddir_twice");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let new_dir = dir.join("newdir");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        drop(_env);
+        for _ in 0..2 {
+            let action = handle_slash(
+                &format!("/add-dir {}", new_dir.display()),
+                &cli,
+                &dir,
+                None,
+                &mut cfg,
+                &mut repl,
+                &mut agent,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(action, LineAction::Continue));
+        }
+        let canonical = new_dir.canonicalize().unwrap();
+        assert_eq!(
+            agent
+                .ctx
+                .extra_dirs
+                .iter()
+                .filter(|d| **d == canonical)
+                .count(),
+            1,
+            "adding the same dir twice must not duplicate it: {:?}",
+            agent.ctx.extra_dirs
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn record_checkpoint_turn(repl: &mut ReplState<'_>, file: &Path, after: &str) {
+        use zen_core::FileCheckpoints;
+        repl.checkpoints.start_turn("probe turn");
+        repl.checkpoints.before_write(file);
+        std::fs::write(file, after).unwrap();
+        repl.checkpoints.after_write(file, after.as_bytes());
+    }
+
+    // Mutants in `slash_undo` (repl.rs:2200): `/undo` restores the
+    // last turn's files, and `/undo --force` restores them even when
+    // they changed again after the turn.
+    #[tokio::test]
+    async fn undo_restores_last_turn_files() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_undo");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        record_checkpoint_turn(&mut repl, &file, "v2\n");
+        drop(_env);
+        let action = handle_slash("/undo", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "v1\n",
+            "undo must restore the file"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn undo_force_restores_files_modified_after_turn() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_undo_force");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let file = dir.join("file.txt");
+        std::fs::write(&file, "v1\n").unwrap();
+        record_checkpoint_turn(&mut repl, &file, "v2\n");
+        std::fs::write(&file, "v3\n").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            "/undo --force",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "v1\n",
+            "--force must restore even a file changed after the turn"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_custom_command` (repl.rs:3005): a `model:
+    // inherit` pin is not a switch, so the turn runs on the startup
+    // model and no automatic `PostModelSwitch` fires.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: ENV_LOCK held across await on purpose, env must not change mid-test
+    async fn slash_command_model_inherit_pin_does_not_switch() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let hooks = ScriptedHooks::new(|event, _, payload| match event {
+            zen_core::HookEvent::PostModelSwitch
+                if payload.get("source").and_then(|s| s.as_str()) == Some("auto") =>
+            {
+                zen_core::HookOutcome {
+                    feedback: Some("auto-restore ctx".into()),
+                    ..Default::default()
+                }
+            }
+            _ => zen_core::HookOutcome::default(),
+        });
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend.clone(), hooks);
+        let mut cfg = test_cfg();
+        // Issue #330: the probe is a project command, so it only
+        // loads (and its model pin only fires) in a trusted folder.
+        cfg.folder_trusted = true;
+        let dir = temp_dir("zen_pr595_pin_inherit");
+        write_probe_command(&dir, "inherit");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        // The env lock stays held across the await: the switch reads
+        // config from the env during the await, and a sibling test
+        // changing it mid-await flakes this test (see the allow).
+        let action = handle_slash(
+            "/probe hi",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            backend.models.lock().unwrap().len(),
+            1,
+            "the turn must run once"
+        );
+        assert_eq!(agent.config.model, "google/gemini-4-argon:free");
+        assert!(
+            agent.pending_hook_context.is_empty(),
+            "an inherit pin must not switch, so no auto Post hook may fire: {:?}",
+            agent.pending_hook_context
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A mutating test tool for the `/probe` allow-list mutant
+    /// (#595). It counts its calls so the test can tell whether the
+    /// turn really ran it.
+    struct FakeMutTool {
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::Tool for FakeMutTool {
+        fn name(&self) -> &str {
+            "MutTool"
+        }
+
+        fn description(&self) -> &str {
+            "fake mutating tool for tests"
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({})
+        }
+
+        fn is_read_only(&self) -> bool {
+            false
+        }
+
+        async fn call(
+            &self,
+            _args: serde_json::Value,
+            _ctx: &zen_core::ToolContext,
+        ) -> zen_core::ToolOutput {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            zen_core::ToolOutput::ok("mutated".to_string())
+        }
+    }
+
+    /// Backend for the allow-list mutant test: the first turn asks
+    /// for one `MutTool` call, later turns answer plain text, so a
+    /// denied call ends the turn after one follow-up.
+    struct ToolCallBackend {
+        chats: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::LlmBackend for ToolCallBackend {
+        async fn chat(
+            &self,
+            _req: zen_core::ChatRequest,
+        ) -> anyhow::Result<zen_core::ChatResponse> {
+            let n = self.chats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(zen_core::ChatResponse {
+                    message: zen_core::ChatMessage::assistant(
+                        None,
+                        Some(vec![zen_core::ToolCall {
+                            id: "call_1".to_string(),
+                            call_type: "function".to_string(),
+                            function: zen_core::FunctionCall {
+                                name: "MutTool".to_string(),
+                                arguments: "{}".to_string(),
+                            },
+                        }]),
+                    ),
+                    usage: zen_core::Usage::default(),
+                    finish_reason: None,
+                })
+            } else {
+                Ok(zen_core::ChatResponse {
+                    message: zen_core::ChatMessage::assistant(Some("ok".into()), None),
+                    usage: zen_core::Usage::default(),
+                    finish_reason: None,
+                })
+            }
+        }
+    }
+
+    fn test_agent_with_mut_tool<L>(
+        llm: std::sync::Arc<L>,
+        calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> zen_agent::Agent
+    where
+        L: zen_core::LlmBackend + 'static,
+    {
+        let dir = temp_dir("zen_pr595_mut_ctx");
+        let ctx = zen_core::ToolContext::new(dir, "test-session");
+        let config = zen_agent::AgentConfig {
+            model: "google/gemini-4-argon:free".to_string(),
+            ..Default::default()
+        };
+        let mut registry = zen_core::ToolRegistry::new();
+        registry.register(std::sync::Arc::new(FakeMutTool { calls }));
+        zen_agent::Agent::new(
+            llm,
+            registry,
+            std::sync::Arc::new(AllowAll),
+            None,
+            std::sync::Arc::new(zen_core::NoHooks),
+            std::sync::Arc::new(zen_core::NullSink),
+            ctx,
+            config,
+        )
+    }
+
+    // Mutant in `slash_custom_command` (repl.rs:3026): a command
+    // that declares `allowed-tools` rebuilds the agent permissions
+    // for its turn, so a tool outside the list is denied. Skipping
+    // the rebuild keeps the startup checker and the tool runs.
+    #[tokio::test]
+    async fn slash_command_allowed_tools_rebuild_denies_unlisted_tool() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chats = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = std::sync::Arc::new(ToolCallBackend {
+            chats: chats.clone(),
+        });
+        let mut agent = test_agent_with_mut_tool(backend, calls.clone());
+        let mut cfg = test_cfg();
+        // Issue #330: the probe is a project command, so it only
+        // loads (and its allow-list only fires) in a trusted folder.
+        cfg.folder_trusted = true;
+        let dir = temp_dir("zen_pr595_allow_tools");
+        let cmd_dir = dir.join(".zen").join("commands");
+        std::fs::create_dir_all(&cmd_dir).unwrap();
+        std::fs::write(
+            cmd_dir.join("probe.md"),
+            "---\nallowed-tools: Read\n---\nSay hi.\n",
+        )
+        .unwrap();
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash(
+            "/probe hi",
+            &cli,
+            &dir,
+            None,
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert!(
+            chats.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the turn must run"
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "MutTool is outside the command allow-list, so the turn must not run it"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutant in `slash_resume_continue` (repl.rs:2923): `/resume`
+    // finds a session by its title.
+    #[tokio::test]
+    async fn resume_finds_session_by_title() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
+            slash_test_setup("zen_pr595_resume");
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        let home = temp_dir("zen_pr595_resume_home");
+        let proj = crate::session::project_dir(&home, &crate::session::encode_cwd(&dir));
+        std::fs::create_dir_all(&proj).unwrap();
+        let prev = proj.join("sess-abc.jsonl");
+        let _prev_writer = crate::session::TranscriptWriter::new(prev.clone(), "sess-abc", &dir);
+        crate::session::append_title(&prev, "sess-abc", "my title").unwrap();
+        drop(_env);
+        let action = handle_slash(
+            "/resume my title",
+            &cli,
+            &dir,
+            Some(&home),
+            &mut cfg,
+            &mut repl,
+            &mut agent,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        assert_eq!(
+            *repl.session_id, "sess-abc",
+            "resume by title must switch to the titled session"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    // Mutants in `slash_worktree` (repl.rs:2058, 2090): an invalid
+    // worktree name prints usage and never reaches the hook or git
+    // path; a bare `/worktree rm` prints usage and never creates a
+    // worktree literally named "rm".
+    #[test]
+    fn worktree_remove_invalid_name_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbad_rm");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "rm",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "bad!",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "invalid rm name must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("removed worktree"),
+            "invalid rm name must not remove anything, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "bad!");
+    }
+
+    #[test]
+    fn worktree_create_invalid_name_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbad_create");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "create",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "bad!",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "invalid create name must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("created worktree"),
+            "invalid create name must not create anything, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "bad!");
+    }
+
+    #[test]
+    fn worktree_bare_rm_prints_usage() {
+        let dir = temp_dir("zen_pr595_wtbare_rm");
+        let out = worktree_probe_output(WorktreeScenario {
+            op: "rm-bare",
+            failed: false,
+            blocked: false,
+            worktree_path: None,
+            feedback: None,
+            exists: false,
+            cwd: &dir,
+            name: "feat1",
+        });
+        assert!(
+            out.contains("usage: /worktree"),
+            "bare /worktree rm must print usage, got:\n{out}"
+        );
+        assert!(
+            !out.contains("created worktree"),
+            "bare /worktree rm must not create a worktree named rm, got:\n{out}"
+        );
+        worktree_probe_cleanup(&dir, "feat1");
+    }
+
+    /// Like `run_probe`, but the child runs under `script(1)` so its
+    /// stdin/stdout are a terminal: `/clear` and `/diff` only take
+    /// the terminal path (`prompt_yes_no`, `is_terminal`) when stdin
+    /// / stdout really is one. Linux-only: `script -qec` is GNU-only
+    /// (macOS BSD `script` rejects `-c`), and there is no stable
+    /// Windows equivalent.
+    #[cfg(target_os = "linux")]
+    fn run_probe_pty(test_path: &str, env_key: &str, env_val: &str, stdin_data: &[u8]) -> String {
+        use std::io::Write;
+        let exe = std::env::current_exe().unwrap();
+        let cmd = format!("\"{}\" {test_path} --exact --nocapture", exe.display());
+        let mut child = std::process::Command::new("script")
+            .args(["-qec", &cmd, "/dev/null"])
+            .env(env_key, env_val)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(stdin_data).unwrap();
+        // Keep stdin open until the child exits: closing `script`'s
+        // stdin forwards EOF to the pty, which would SIGHUP the child
+        // before it finishes reading its answer.
+        let out = child.wait_with_output().unwrap();
+        drop(stdin);
+        assert!(
+            out.status.success(),
+            "probe {test_path} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+        combined.push_str(&String::from_utf8_lossy(&out.stderr));
+        combined
+    }
+
+    /// Probe for the `/clear` terminal-guard mutants (#595). Without
+    /// `PR595_CLEAR_JSON` it is a no-op. The JSON carries
+    /// `{"expect": "kept" | "cleared"}`: with a non-empty conversation
+    /// on a terminal, declining keeps it and accepting clears it. The
+    /// parent runs this probe under a pty (see `run_probe_pty`) and
+    /// feeds the answer on stdin.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn __pr595_probe_clear() {
+        let Ok(json) = std::env::var("PR595_CLEAR_JSON") else {
+            return;
+        };
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let expect = v["expect"].as_str().unwrap();
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let backend = std::sync::Arc::new(RecordingBackend {
+            models: std::sync::Mutex::new(vec![]),
+        });
+        let mut agent = test_agent_with_hooks(backend, std::sync::Arc::new(zen_core::NoHooks));
+        agent.set_messages(vec![zen_core::ChatMessage::user("hello".to_string())]);
+        let mut cfg = test_cfg();
+        let dir = temp_dir("zen_pr595_clearpty");
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut session_id = crate::session::new_session_id();
+        let mut writer =
+            crate::session::TranscriptWriter::new(dir.join("session.jsonl"), &session_id, &dir);
+        let before = session_id.clone();
+        let mut repl = make_repl(&mut session_id, &mut writer, &dir);
+        drop(_env);
+        let action = handle_slash("/clear", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
+            .await
+            .unwrap();
+        assert!(matches!(action, LineAction::Continue));
+        match expect {
+            "kept" => {
+                assert!(
+                    !agent.messages().is_empty(),
+                    "declining the clear prompt must keep the conversation"
+                );
+                assert_eq!(*repl.session_id, before, "declining must keep the session");
+            }
+            "cleared" => {
+                assert!(
+                    agent.messages().is_empty(),
+                    "accepting the clear prompt must drop the conversation"
+                );
+                assert_ne!(
+                    *repl.session_id, before,
+                    "accepting must start a new session"
+                );
+            }
+            _ => panic!("unknown PR595 clear expectation: {expect}"),
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // Mutants in `slash_clear` (repl.rs:1719, 1721): on a terminal,
+    // `/clear` asks first, and the answer decides. Declining keeps
+    // the conversation; accepting clears it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_on_terminal_decline_keeps_conversation() {
+        let json = serde_json::json!({"expect": "kept"});
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_clear",
+            "PR595_CLEAR_JSON",
+            &json.to_string(),
+            b"n\n",
+        );
+        assert!(
+            out.contains("Kept the current conversation."),
+            "decline must report keeping, got:\n{out}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clear_on_terminal_accept_clears_conversation() {
+        let json = serde_json::json!({"expect": "cleared"});
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_clear",
+            "PR595_CLEAR_JSON",
+            &json.to_string(),
+            b"y\n",
+        );
+        assert!(
+            out.contains("context cleared, new session:"),
+            "accept must report clearing, got:\n{out}"
+        );
+    }
+
+    // Mutant in `slash_diff` (repl.rs:2246): on a terminal, the diff
+    // is colored. The piped-stdout test above separates the `&&`
+    // flipped to `||`; this one separates the deleted `!` in
+    // `!colors_disabled()`, which only differs when stdout is a
+    // terminal and colors are enabled.
+    /// Strip ANSI escape sequences (`ESC [ ... <letter>`) so tests
+    /// can assert on colored output without the codes splitting the
+    /// text they look for.
+    #[cfg(target_os = "linux")]
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\u{1b}' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c2 in chars.by_ref() {
+                    if c2.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn diff_on_terminal_uses_color() {
+        let dir = temp_dir("zen_pr595_diff_pty");
+        let json = serde_json::json!({
+            "scenario": "working",
+            "cwd": dir.display().to_string(),
+        });
+        let out = run_probe_pty(
+            "repl::pr208_mutant_tests::__pr595_probe_diff",
+            "PR595_DIFF_JSON",
+            &json.to_string(),
+            b"",
+        );
+        let plain = strip_ansi(&out);
+        assert!(
+            plain.contains("+line2 changed"),
+            "terminal diff must show the change, got:\n{out}"
+        );
+        assert!(
+            out.contains("\u{1b}["),
+            "terminal stdout must get a colored diff, got:\n{out}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
 
