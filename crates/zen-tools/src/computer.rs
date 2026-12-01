@@ -147,6 +147,22 @@ fn window_info_from(
     })
 }
 
+/// Monitor bounds from the four per-field reads, or the zero-size
+/// sentinel when any field is unreadable (a zero-size monitor can
+/// never hold a region origin).
+#[cfg(not(target_env = "musl"))]
+fn monitor_bounds_or_sentinel(
+    x: Option<i32>,
+    y: Option<i32>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> (i32, i32, u32, u32) {
+    match (x, y, width, height) {
+        (Some(mx), Some(my), Some(mw), Some(mh)) => (mx, my, mw, mh),
+        _ => (0, 0, 0, 0),
+    }
+}
+
 /// Index of the monitor whose bounds hold the absolute-screen point
 /// (x, y), or `None` when the point is outside every monitor. Bounds
 /// are (x, y, width, height); a zero-size entry never matches.
@@ -214,9 +230,8 @@ impl ScreenBackend for XcapScreenBackend {
         // that can never hold an origin.
         let bounds: Vec<(i32, i32, u32, u32)> = mons
             .iter()
-            .map(|m| match (m.x(), m.y(), m.width(), m.height()) {
-                (Ok(mx), Ok(my), Ok(mw), Ok(mh)) => (mx, my, mw, mh),
-                _ => (0, 0, 0, 0),
+            .map(|m| {
+                monitor_bounds_or_sentinel(m.x().ok(), m.y().ok(), m.width().ok(), m.height().ok())
             })
             .collect();
         let index = monitor_holding_origin(&bounds, x, y)
@@ -1004,11 +1019,33 @@ mod tests {
         assert!(b.capture_monitor(usize::MAX).is_err());
         assert!(b.capture_window(u32::MAX).is_err());
         assert!(b.capture_region(10_000_000, 10_000_000, 10, 10).is_err());
-        // Headless CI (the mutants job) has no display server, so
-        // listing windows must error there; headed runs may list.
-        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        // Headless Linux CI (the mutants job) has no display server,
+        // so listing windows must error there. Windows and macOS
+        // enumerate windows without a DISPLAY variable, so the strict
+        // assert is Linux-only; headed runs may list everywhere.
+        if cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none()
+        {
             assert!(b.windows().is_err(), "headless windows() must error");
         }
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn monitor_bounds_or_sentinel_keeps_readable_bounds() {
+        assert_eq!(
+            monitor_bounds_or_sentinel(Some(100), Some(50), Some(1280), Some(800)),
+            (100, 50, 1280, 800)
+        );
+        assert_eq!(
+            monitor_bounds_or_sentinel(None, Some(50), Some(1280), Some(800)),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(
+            monitor_bounds_or_sentinel(Some(100), Some(50), Some(1280), None),
+            (0, 0, 0, 0)
+        );
     }
 
     #[cfg(not(target_env = "musl"))]
