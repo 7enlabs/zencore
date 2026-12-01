@@ -935,7 +935,19 @@ impl RulePermissions {
                 } else {
                     ctx.session_id.clone()
                 };
-                let mark = crate::computer::classify_computer_call(tool_name, &session_key);
+                let chord = if tool_name == crate::computer::COMPUTER_KEY {
+                    input
+                        .get("key")
+                        .and_then(|v| v.as_str())
+                        .and_then(|k| crate::computer::parse_key_chord(k).ok())
+                } else {
+                    None
+                };
+                let mark = crate::computer::classify_computer_call(
+                    tool_name,
+                    &session_key,
+                    chord.as_ref(),
+                );
                 if mark.password {
                     return (
                         PermissionDecision::Ask,
@@ -951,6 +963,15 @@ impl RulePermissions {
                         GateInfo {
                             bucket: GateBucket::Classifier,
                             reason_code: "computer.destructive".into(),
+                        },
+                    );
+                }
+                if mark.unclassified {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.unclassified".into(),
                         },
                     );
                 }
@@ -3141,6 +3162,20 @@ mod permission_tests {
     #[test]
     fn computer_input_tools_ask_in_bypass() {
         let (dir, ctx) = browser_ctx();
+        crate::computer::seed_focused_window_for_test(
+            "perm-session",
+            crate::computer::WindowInfo {
+                id: 11,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+
         let p = browser_perms(PermissionMode::BypassPermissions, &[], &[], &[]);
         for tool in COMPUTER_INPUT_TOOLS {
             let (d, info) = p.gate_decision(tool, &computer_input(tool), false, &ctx);
@@ -3176,6 +3211,20 @@ mod permission_tests {
     #[test]
     fn computer_input_allow_rule_allows_plain_click_in_default() {
         let (dir, ctx) = browser_ctx();
+        crate::computer::seed_focused_window_for_test(
+            "perm-session",
+            crate::computer::WindowInfo {
+                id: 11,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+
         let p = browser_perms(PermissionMode::Default, &["ComputerClick"], &[], &[]);
         let d = p.check(
             "computer_click",
@@ -3193,6 +3242,20 @@ mod permission_tests {
     #[test]
     fn computer_input_dontask_denies_despite_allow_rule() {
         let (dir, ctx) = browser_ctx();
+        crate::computer::seed_focused_window_for_test(
+            "perm-session",
+            crate::computer::WindowInfo {
+                id: 11,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+
         let p = browser_perms(PermissionMode::DontAsk, &["ComputerClick"], &[], &[]);
         let d = p.check(
             "computer_click",
@@ -3240,6 +3303,95 @@ mod permission_tests {
             "dontAsk password target: expected Ask, got {d:?}"
         );
         assert_eq!(info.reason_code, "computer.password");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_unclassified_window_asks_despite_allow_rule() {
+        // M2: an empty (unreadable) title blinds classification,
+        // so the target asks for its own approval even with an
+        // allow rule, like a password target.
+        let dir = tmpdir("computer-unclassified-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-unclassified-test");
+        crate::computer::seed_focused_window_for_test(
+            "computer-unclassified-test",
+            crate::computer::WindowInfo {
+                id: 31,
+                title: String::new(),
+                app: "xmessage".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+                focused: true,
+            },
+        );
+        let p = browser_perms(PermissionMode::Default, &["ComputerType"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_type",
+            &computer_input("computer_type"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "unclassified target: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.unclassified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_no_focused_window_asks_despite_allow_rule() {
+        // M1: with no focused window known, the target is
+        // unclassified and asks; an allow rule must not pass it.
+        let dir = tmpdir("computer-nofocus-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-nofocus-test");
+        let p = browser_perms(PermissionMode::Default, &["ComputerClick"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_click",
+            &computer_input("computer_click"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "no-focus target: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.unclassified");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_destructive_chord_asks_as_destructive() {
+        // M4: alt+f4 closes the window by itself, so it needs
+        // the destructive-action approval even in a plain window.
+        let dir = tmpdir("computer-chord-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-chord-test");
+        crate::computer::seed_focused_window_for_test(
+            "computer-chord-test",
+            crate::computer::WindowInfo {
+                id: 41,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        let p = browser_perms(PermissionMode::Default, &["ComputerKey"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_key",
+            &serde_json::json!({"key": "alt+f4"}),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "alt+f4: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.destructive");
+        // A plain chord in the same window is not destructive.
+        let (d2, info2) = p.gate_decision(
+            "computer_key",
+            &serde_json::json!({"key": "ctrl+c"}),
+            false,
+            &ctx,
+        );
+        assert_ne!(info2.reason_code, "computer.destructive", "ctrl+c: {d2:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

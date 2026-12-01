@@ -961,6 +961,11 @@ pub fn point_in_bounds(bounds: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 pub struct ComputerMark {
     pub password: bool,
     pub destructive: bool,
+    /// The focused window could not be classified: none was
+    /// focused, or its title could not be read. Such a target
+    /// needs its own approval like a password target; an allow
+    /// rule never auto-allows it (security review M1/M2).
+    pub unclassified: bool,
     /// The focused window the gate classified. A password or
     /// destructive approval covers that window only: if focus
     /// moves before the input lands, the runtime re-check refuses
@@ -973,6 +978,7 @@ pub struct ComputerMark {
 pub struct ComputerRuntimeFlags {
     pub password: bool,
     pub destructive: bool,
+    pub unclassified: bool,
 }
 
 static GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
@@ -1013,6 +1019,11 @@ pub fn password_hint(text: &str) -> bool {
         "authentication",
         "one-time code",
         "verification code",
+        // Vietnamese login wording (security review L4).
+        "đăng nhập",
+        "mật khẩu",
+        "dang nhap",
+        "mat khau",
     ]
     .iter()
     .any(|k| l.contains(k))
@@ -1023,6 +1034,30 @@ pub fn flags_for_window(w: &WindowInfo) -> ComputerRuntimeFlags {
     ComputerRuntimeFlags {
         password: password_hint(&text),
         destructive: crate::browser::text_hints_destructive(&text),
+        // An unreadable (empty) title blinds the password and
+        // destructive heuristics above, so the window counts as
+        // unclassified and needs its own approval (M2).
+        unclassified: w.title.trim().is_empty(),
+    }
+}
+
+/// Chords that close, quit or lock by themselves, whatever window
+/// they land in. They always need the destructive-action approval,
+/// even in a plain window (security review M4). Modifier matching
+/// is by subset: ctrl+shift+q still quits, so extra modifiers do
+/// not wash the classification off.
+pub fn chord_is_destructive(chord: &KeyChord) -> bool {
+    let has = |m: Modifier| chord.modifiers.contains(&m);
+    match chord.key {
+        NamedKey::F(4) => has(Modifier::Alt),
+        NamedKey::Char(c) => match c.to_ascii_lowercase() {
+            // quit / close tab or window
+            'q' | 'w' => has(Modifier::Control),
+            // lock screen (super+l)
+            'l' => has(Modifier::Meta),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -1123,7 +1158,11 @@ fn runtime_flags_for(session_key: &str, signature: &str) -> Option<ComputerRunti
 /// Uses the focused window's title/app plus any runtime flags an
 /// earlier refusal recorded for the same target signature. Writes
 /// the mark for the runtime re-check and returns it.
-pub(crate) fn classify_computer_call(tool_name: &str, session_key: &str) -> ComputerMark {
+pub(crate) fn classify_computer_call(
+    tool_name: &str,
+    session_key: &str,
+    chord: Option<&KeyChord>,
+) -> ComputerMark {
     let focused = focused_window_for(session_key);
     let fid = focused.as_ref().map(|w| w.id).unwrap_or(0);
     let sig = mark_signature(tool_name, fid);
@@ -1131,14 +1170,27 @@ pub(crate) fn classify_computer_call(tool_name: &str, session_key: &str) -> Comp
         window_id: fid,
         ..ComputerMark::default()
     };
-    if let Some(w) = &focused {
-        let f = flags_for_window(w);
-        mark.password = f.password;
-        mark.destructive = f.destructive;
+    match &focused {
+        Some(w) => {
+            let f = flags_for_window(w);
+            mark.password = f.password;
+            mark.destructive = f.destructive;
+            mark.unclassified = f.unclassified;
+        }
+        // No focused window known: the target cannot be
+        // classified, so it needs its own approval instead of
+        // passing on an allow rule (M1, fail-closed).
+        None => mark.unclassified = true,
     }
     if let Some(f) = runtime_flags_for(session_key, &sig) {
         mark.password |= f.password;
         mark.destructive |= f.destructive;
+        mark.unclassified |= f.unclassified;
+    }
+    if let Some(c) = chord
+        && chord_is_destructive(c)
+    {
+        mark.destructive = true;
     }
     record_gate_mark(session_key, &sig, mark);
     record_last_gate_mark(session_key, tool_name, mark);
@@ -1178,7 +1230,20 @@ pub(crate) fn check_computer_gate_mark(
             gm.window_id
         ));
     }
-    if !runtime.password && !runtime.destructive {
+    // Vanish guard: the gate classified a real window, but no
+    // window is focused now. Input would land on an unknown
+    // target, so refuse instead of failing open (M1).
+    if fid == 0
+        && let Some(gm) = last_gate_mark(session_key, tool_name)
+        && gm.window_id != 0
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        return Err(format!(
+            "refused: no window is focused now, but the gate classified window {}. Input on an unknown target is refused; focus the target window, ask the user to approve again, then retry the same call.",
+            gm.window_id
+        ));
+    }
+    if !runtime.password && !runtime.destructive && !runtime.unclassified {
         return Ok(());
     }
     let mark = gate_mark_for(session_key, &sig);
@@ -1188,6 +1253,10 @@ pub(crate) fn check_computer_gate_mark(
     }
     if runtime.destructive && !mark.destructive {
         missing.push("a separate approval for a destructive action");
+    }
+    if runtime.unclassified && !mark.unclassified {
+        missing
+            .push("a separate approval for an unclassified window (its title could not be read)");
     }
     if missing.is_empty() {
         return Ok(());
@@ -1421,8 +1490,63 @@ impl ComputerSession {
         detail: &str,
         focused: Option<&WindowInfo>,
         shot: &ShotInfo,
-    ) {
-        self.audit_input(tool, &format!("{detail} outcome=error"), focused, shot);
+    ) -> String {
+        self.audit_input(tool, &format!("{detail} outcome=error"), focused, shot)
+    }
+
+    /// Post-input focus re-read (security review M3): focus can
+    /// move between the pre-flight check and the input landing (a
+    /// popup steals focus, the user alt-tabs). The input cannot be
+    /// taken back, but the result must say so instead of silently
+    /// claiming the input landed in the window the gate
+    /// classified. Returns the warning text and the window focus
+    /// moved to.
+    fn focus_change_note(
+        &self,
+        before: Option<&WindowInfo>,
+    ) -> Option<(String, Option<WindowInfo>)> {
+        let before = before?;
+        let after = self.focused_window();
+        match &after {
+            Some(a) if a.id == before.id => None,
+            Some(a) => Some((
+                format!(
+                    "focus changed after input: was window {}, now window {}",
+                    before.id, a.id
+                ),
+                after,
+            )),
+            None => Some((
+                format!(
+                    "focus changed after input: was window {}, now no window is focused",
+                    before.id
+                ),
+                after,
+            )),
+        }
+    }
+
+    /// Append the post-input focus warning (M3) to a successful
+    /// result, auditing the change against the window focus
+    /// moved to.
+    fn with_focus_change_note(
+        &self,
+        tool: &str,
+        detail: &str,
+        before: Option<&WindowInfo>,
+        shot: &ShotInfo,
+        mut out: String,
+    ) -> String {
+        if let Some((note, after)) = self.focus_change_note(before) {
+            self.audit_input(
+                tool,
+                &format!("{detail} outcome=focus_changed_after_input"),
+                after.as_ref(),
+                shot,
+            );
+            out.push_str(&format!("; warning: {note}"));
+        }
+        out
     }
 
     /// Shared pre-flight for coordinate input: validate the point
@@ -1504,16 +1628,18 @@ impl ComputerSession {
             );
             return Err(e);
         }
-        self.audit_input(
+        let detail = format!("x={x} y={y}");
+        self.audit_input(COMPUTER_MOVE, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
             COMPUTER_MOVE,
-            &format!("x={x} y={y}"),
+            &detail,
             focused.as_ref(),
             &shot,
-        );
-        Ok(format!(
-            "moved pointer to ({x}, {y}); {}; {}",
-            Self::shot_reference(&shot),
-            Self::focused_reference(focused.as_ref())
+            format!(
+                "moved pointer to ({x}, {y}); {}; {}",
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
         ))
     }
 
@@ -1545,11 +1671,17 @@ impl ComputerSession {
             return Err(e);
         }
         self.audit_input(COMPUTER_CLICK, &detail, focused.as_ref(), &shot);
-        Ok(format!(
-            "clicked {} x{count} at ({x}, {y}); {}; {}",
-            button.as_str(),
-            Self::shot_reference(&shot),
-            Self::focused_reference(focused.as_ref())
+        Ok(self.with_focus_change_note(
+            COMPUTER_CLICK,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "clicked {} x{count} at ({x}, {y}); {}; {}",
+                button.as_str(),
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
         ))
     }
 
@@ -1565,10 +1697,16 @@ impl ComputerSession {
             return Err(e);
         }
         self.audit_input(COMPUTER_SCROLL, &detail, focused.as_ref(), &shot);
-        Ok(format!(
-            "scrolled ({delta_x}, {delta_y}) wheel clicks at ({x}, {y}); {}; {}",
-            Self::shot_reference(&shot),
-            Self::focused_reference(focused.as_ref())
+        Ok(self.with_focus_change_note(
+            COMPUTER_SCROLL,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "scrolled ({delta_x}, {delta_y}) wheel clicks at ({x}, {y}); {}; {}",
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
         ))
     }
 
@@ -1584,16 +1722,18 @@ impl ComputerSession {
             );
             return Err(e);
         }
-        self.audit_input(
+        let detail = format!("chars={chars}");
+        self.audit_input(COMPUTER_TYPE, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
             COMPUTER_TYPE,
-            &format!("chars={chars}"),
+            &detail,
             focused.as_ref(),
             &shot,
-        );
-        Ok(format!(
-            "typed {chars} characters into {}; {}",
-            Self::focused_reference(focused.as_ref()),
-            Self::shot_reference(&shot)
+            format!(
+                "typed {chars} characters into {}; {}",
+                Self::focused_reference(focused.as_ref()),
+                Self::shot_reference(&shot)
+            ),
         ))
     }
 
@@ -1635,17 +1775,19 @@ impl ComputerSession {
             );
             return Err(e);
         }
-        self.audit_input(
+        let detail = format!("key={}", chord.describe());
+        self.audit_input(COMPUTER_KEY, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
             COMPUTER_KEY,
-            &format!("key={}", chord.describe()),
+            &detail,
             focused.as_ref(),
             &shot,
-        );
-        Ok(format!(
-            "pressed {} in {}; {}",
-            chord.describe(),
-            Self::focused_reference(focused.as_ref()),
-            Self::shot_reference(&shot)
+            format!(
+                "pressed {} in {}; {}",
+                chord.describe(),
+                Self::focused_reference(focused.as_ref()),
+                Self::shot_reference(&shot)
+            ),
         ))
     }
 
@@ -1976,6 +2118,12 @@ fn parse_scroll_args(args: &Value) -> Result<ScrollArgs, String> {
     })
 }
 
+/// Longest text one computer_type call may type. Typing is
+/// per-keystroke input with no timeout at this layer, so an
+/// unbounded text would hold the desktop for as long as it takes
+/// to type (security review L2).
+pub const MAX_TYPE_CHARS: usize = 10_000;
+
 fn parse_type_args(args: &Value) -> Result<TypeArgs, String> {
     let text = args
         .get("text")
@@ -1986,6 +2134,11 @@ fn parse_type_args(args: &Value) -> Result<TypeArgs, String> {
     }
     if text.contains('\0') {
         return Err("text must not contain NUL bytes".to_string());
+    }
+    if text.chars().count() > MAX_TYPE_CHARS {
+        return Err(format!(
+            "text must be at most {MAX_TYPE_CHARS} characters; split longer text into several computer_type calls"
+        ));
     }
     let window_id = match args.get("window_id") {
         None => None,
@@ -2288,6 +2441,11 @@ mod tests {
         image: RgbaImage,
         windows: Vec<WindowInfo>,
         monitors: Vec<MonitorInfo>,
+        /// Focus-switch scripting for the M3 post-input re-read:
+        /// after `after_calls` windows() calls, later calls return
+        /// the switched list (a popup stealing focus mid-call).
+        windows_calls: std::sync::atomic::AtomicUsize,
+        windows_switch: Option<(usize, Vec<WindowInfo>)>,
     }
 
     impl FakeScreenBackend {
@@ -2296,6 +2454,22 @@ mod tests {
                 image,
                 windows,
                 monitors: canned_monitors(),
+                windows_calls: std::sync::atomic::AtomicUsize::new(0),
+                windows_switch: None,
+            }
+        }
+
+        fn switching(
+            windows: Vec<WindowInfo>,
+            after_calls: usize,
+            switched: Vec<WindowInfo>,
+        ) -> Self {
+            Self {
+                image: RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])),
+                windows,
+                monitors: canned_monitors(),
+                windows_calls: std::sync::atomic::AtomicUsize::new(0),
+                windows_switch: Some((after_calls, switched)),
             }
         }
 
@@ -2350,6 +2524,15 @@ mod tests {
             }
         }
         fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            let n = self
+                .windows_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Some((after_calls, switched)) = &self.windows_switch
+                && n > *after_calls
+            {
+                return Ok(switched.clone());
+            }
             Ok(self.windows.clone())
         }
     }
@@ -3321,6 +3504,40 @@ mod tests {
     }
 
     #[test]
+    fn audit_input_error_line_names_outcome() {
+        let (s, dir) = fake_session("audit-error-line");
+        let shot = ShotInfo {
+            path: PathBuf::from("/tmp/s/computer-screenshot-3.png"),
+            width: 1280,
+            height: 800,
+            captured_width: 1280,
+            captured_height: 800,
+            n: 3,
+            captured_at: std::time::Instant::now(),
+        };
+        let win = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        assert_eq!(
+            s.audit_input_error(
+                "computer_click",
+                "x=10 y=20 button=left count=2",
+                Some(&win),
+                &shot,
+            ),
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 outcome=error window=\"Terminal\" (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn audit_line_format_is_exact() {
         let shot = ShotInfo {
             path: PathBuf::from("/tmp/s/computer-screenshot-2.png"),
@@ -3467,6 +3684,8 @@ mod tests {
                 scale_factor: 1.0,
                 primary: true,
             }],
+            windows_calls: std::sync::atomic::AtomicUsize::new(0),
+            windows_switch: None,
         };
         let (mut s, dir) = fake_session_full(backend, input.clone(), "input-move-scale");
         let out = s.move_pointer(2000, 1000).expect("move");
@@ -3709,6 +3928,79 @@ mod tests {
     }
 
     #[test]
+    fn click_reports_focus_change_after_input() {
+        // The pre-flight read sees window 5; by the post-input
+        // re-read focus has moved to window 9 (M3). The click
+        // landed, but the result must say focus moved.
+        let terminal = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let sign_in = WindowInfo {
+            id: 9,
+            title: "Sign in".to_string(),
+            app: "browser".to_string(),
+            ..terminal.clone()
+        };
+        let screen = FakeScreenBackend::switching(vec![terminal], 1, vec![sign_in]);
+        let (mut s, dir) =
+            fake_session_full(screen, FakeInputBackend::default(), "input-focus-change");
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(
+            out.contains("focus changed after input: was window 5, now window 9"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_reports_focus_vanishing_after_input() {
+        let terminal = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let screen = FakeScreenBackend::switching(vec![terminal], 1, vec![]);
+        let (mut s, dir) =
+            fake_session_full(screen, FakeInputBackend::default(), "input-focus-vanish");
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(
+            out.contains("focus changed after input: was window 5, now no window is focused"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_has_no_focus_warning_when_focus_is_stable() {
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            FakeInputBackend::default(),
+            "input-focus-stable",
+        );
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(!out.contains("focus changed"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn backend_error_propagates_from_move() {
         let input = FakeInputBackend::failing_at(0);
         let (mut s, dir) = fake_session_full(
@@ -3794,8 +4086,144 @@ mod tests {
         assert!(password_hint("Enter password"));
         assert!(password_hint("Unlock Keyring"));
         assert!(password_hint("login"));
+        assert!(password_hint("Đăng nhập"));
+        assert!(password_hint("Nhập mật khẩu"));
+        assert!(password_hint("dang nhap"));
+        assert!(password_hint("mat khau"));
         assert!(!password_hint("Terminal"));
         assert!(!password_hint("Notes - draft"));
+    }
+
+    #[test]
+    fn destructive_chords_are_classified() {
+        for raw in [
+            "alt+f4",
+            "ctrl+q",
+            "ctrl+w",
+            "meta+l",
+            "ctrl+shift+q",
+            "alt+shift+f4",
+        ] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(chord_is_destructive(&chord), "{raw} must be destructive");
+        }
+        for raw in ["ctrl+c", "alt+tab", "f4", "meta+d", "q", "ctrl+l", "alt+q"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                !chord_is_destructive(&chord),
+                "{raw} must not be destructive"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_marks_unclassified_without_focused_window() {
+        // M1: no session and no seeded window for this key, so
+        // the target cannot be classified.
+        let mark = classify_computer_call(COMPUTER_TYPE, "unclassified-none-test", None);
+        assert!(mark.unclassified);
+        assert!(!mark.password);
+        assert!(!mark.destructive);
+    }
+
+    #[test]
+    fn classify_marks_unclassified_for_empty_title() {
+        // M2: a focused window whose title cannot be read.
+        let key = "unclassified-empty-title-test";
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 51,
+                title: String::new(),
+                app: "xmessage".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+                focused: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert!(mark.unclassified);
+        assert_eq!(mark.window_id, 51);
+        // The runtime re-check accepts the same window once the
+        // gate classified it unclassified.
+        let win = WindowInfo {
+            id: 51,
+            title: String::new(),
+            app: "xmessage".to_string(),
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 200,
+            focused: true,
+        };
+        assert!(check_computer_gate_mark(key, COMPUTER_CLICK, Some(&win)).is_ok());
+    }
+
+    #[test]
+    fn runtime_refuses_empty_title_without_unclassified_mark() {
+        // Gate classified a plain window; at runtime the same
+        // window reports an empty title, so the plain approval
+        // must not carry the input (M2).
+        let key = "runtime-empty-title-test";
+        let plain = WindowInfo {
+            id: 61,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        seed_focused_window_for_test(key, plain.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(!mark.unclassified);
+        let blank = WindowInfo {
+            title: String::new(),
+            ..plain
+        };
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, Some(&blank))
+            .expect_err("empty title without unclassified mark must refuse");
+        assert!(err.contains("unclassified window"), "{err}");
+    }
+
+    #[test]
+    fn runtime_refuses_when_focus_vanishes_after_classification() {
+        // M1: gate classified window 71; by execution time no
+        // window is focused, so input is refused, not failed open.
+        let key = "runtime-vanish-test";
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 71,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert_eq!(mark.window_id, 71);
+        let err = check_computer_gate_mark(key, COMPUTER_CLICK, None)
+            .expect_err("vanished focus must refuse");
+        assert!(err.contains("no window is focused"), "{err}");
+    }
+
+    #[test]
+    fn parse_type_args_caps_text_length() {
+        // L2: 10,000 chars type, 10,001 refuse.
+        let at_cap = "a".repeat(MAX_TYPE_CHARS);
+        assert!(parse_type_args(&json!({"text": at_cap})).is_ok());
+        let over_cap = "a".repeat(MAX_TYPE_CHARS + 1);
+        match parse_type_args(&json!({"text": over_cap})) {
+            Ok(_) => panic!("over-cap text must refuse"),
+            Err(err) => assert!(err.contains("10000"), "{err}"),
+        }
     }
 
     #[test]
@@ -3857,7 +4285,7 @@ mod tests {
         assert!(input.events().is_empty(), "nothing may be typed");
         // The gate now classifies from the recorded runtime flags
         // and marks the call; the retry passes the re-check.
-        let mark = classify_computer_call(COMPUTER_TYPE, s.session_key());
+        let mark = classify_computer_call(COMPUTER_TYPE, s.session_key(), None);
         assert!(mark.password, "gate must mark the password target");
         s.type_text("secret", None).expect("approved retry");
         assert_eq!(input.events(), vec![InputEvent::Type("secret".to_string())]);
@@ -3889,7 +4317,7 @@ mod tests {
             "{err}"
         );
         assert!(input.events().is_empty(), "no click may land");
-        let mark = classify_computer_call(COMPUTER_CLICK, s.session_key());
+        let mark = classify_computer_call(COMPUTER_CLICK, s.session_key(), None);
         assert!(mark.destructive, "gate must mark the destructive target");
         s.click(10, 10, MouseButton::Left, 1)
             .expect("approved retry");
@@ -3922,13 +4350,14 @@ mod tests {
             ComputerRuntimeFlags {
                 password: true,
                 destructive: false,
+                unclassified: false,
             },
         );
-        let mark = classify_computer_call(COMPUTER_TYPE, key);
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
         assert!(mark.password, "runtime flags must merge into the mark");
         assert!(!mark.destructive);
         // A different tool has a different signature: no merge.
-        let mark = classify_computer_call(COMPUTER_CLICK, key);
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
         assert!(!mark.password && !mark.destructive);
         // The password approval above covers window 42 only: with
         // no window focused at runtime the re-check refuses, and
@@ -3968,9 +4397,10 @@ mod tests {
             ComputerRuntimeFlags {
                 password: true,
                 destructive: false,
+                unclassified: false,
             },
         );
-        let mark = classify_computer_call(COMPUTER_CLICK, key);
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
         assert!(mark.password, "runtime password flag must merge in");
         assert!(
             mark.destructive,
@@ -4008,6 +4438,43 @@ mod tests {
     }
 
     #[test]
+    fn classify_merges_runtime_unclassified_flag() {
+        let key = "gate-merge-unclassified-test";
+        // The focused window has a readable title, so classify
+        // alone would not mark it unclassified; an earlier runtime
+        // refusal recorded the unclassified flag for this exact
+        // signature, and the merge must still mark the call.
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 42,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        record_runtime_flags(
+            key,
+            &mark_signature(COMPUTER_TYPE, 42),
+            ComputerRuntimeFlags {
+                password: false,
+                destructive: false,
+                unclassified: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(
+            mark.unclassified,
+            "runtime unclassified flag must merge into the mark"
+        );
+        assert!(!mark.password && !mark.destructive);
+    }
+
+    #[test]
     fn gate_mark_refuses_when_focus_changes_after_password_approval() {
         let key = "gate-focus-change-test";
         let sign_in = WindowInfo {
@@ -4021,7 +4488,7 @@ mod tests {
             focused: true,
         };
         seed_focused_window_for_test(key, sign_in.clone());
-        let mark = classify_computer_call(COMPUTER_TYPE, key);
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
         assert!(mark.password);
         assert_eq!(mark.window_id, 7);
         // Same window: the approval holds.
@@ -4037,15 +4504,17 @@ mod tests {
         let err = check_computer_gate_mark(key, COMPUTER_TYPE, Some(&plain))
             .expect_err("focus change after password approval must refuse");
         assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 7, now window 9"), "{err}");
         // Focus vanished: also refuse.
         let err = check_computer_gate_mark(key, COMPUTER_TYPE, None)
             .expect_err("vanished focus after password approval must refuse");
         assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 7, now no window"), "{err}");
         // A plain approval carries no window binding: focus may
         // move between plain windows.
         let key2 = "gate-focus-change-plain-test";
         seed_focused_window_for_test(key2, plain.clone());
-        let mark = classify_computer_call(COMPUTER_TYPE, key2);
+        let mark = classify_computer_call(COMPUTER_TYPE, key2, None);
         assert!(!mark.password && !mark.destructive);
         let other_plain = WindowInfo {
             id: 12,
