@@ -2592,6 +2592,43 @@ mod tests {
     }
 
     #[test]
+    fn provider_explicit_base_url_wins_over_registry() {
+        // B-655: an explicit base URL (--base-url flag) beats the
+        // provider's registry endpoint. Kills the mutants in the
+        // routing guard: the base_url_explicit disjunction, the
+        // guard itself, and both conjunctions. Note the provider key
+        // is NOT read here: with an explicit base URL the registry
+        // branch is skipped entirely, so the key stays whatever the
+        // model/config resolution produced (none in this test).
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let mut cli = base_cli();
+        cli.provider = Some("anthropic".into());
+        cli.base_url = Some("https://gateway.internal/v1".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://gateway.internal/v1");
+        assert_eq!(cfg.api_key, None);
+    }
+
+    #[test]
+    fn provider_empty_zen_base_url_env_is_not_explicit() {
+        // B-655: an empty ZEN_BASE_URL does not count as an explicit
+        // base URL, so --provider still routes to the registry
+        // endpoint. Kills the mutant that drops the emptiness check
+        // on the ZEN_BASE_URL leg of base_url_explicit.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let _zen_base = EnvGuard::set("ZEN_BASE_URL", "");
+        let mut cli = base_cli();
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-test"));
+    }
+
+    #[test]
     fn non_ollama_model_untouched() {
         let _env = env_lock();
         let _ollama_env = clear_ollama_env();
