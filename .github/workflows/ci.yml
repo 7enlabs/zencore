@@ -59,6 +59,10 @@ jobs:
         run: python3 -m unittest scripts/test_arch_lint.py
       - name: Self-test the install hash checker
         run: python3 -m unittest scripts/test_check_install_hash.py
+      - name: Check for rotting timestamp literals
+        run: python3 scripts/find_rotting_dates.py . --days-ahead 30
+      - name: Self-test the rotting-dates checker
+        run: python3 -m unittest scripts/test_find_rotting_dates.py
       - name: Self-test the cold-start bench harness
         run: python3 -m unittest scripts/test_bench_cold_start.py
       - name: Self-test the bench harness
