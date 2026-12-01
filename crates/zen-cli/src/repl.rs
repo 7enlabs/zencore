@@ -8421,9 +8421,10 @@ esac
     /// Like `run_probe`, but the child runs under `script(1)` so its
     /// stdin/stdout are a terminal: `/clear` and `/diff` only take
     /// the terminal path (`prompt_yes_no`, `is_terminal`) when stdin
-    /// / stdout really is one. Unix-only: `script` has no stable
+    /// / stdout really is one. Linux-only: `script -qec` is GNU-only
+    /// (macOS BSD `script` rejects `-c`), and there is no stable
     /// Windows equivalent.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn run_probe_pty(test_path: &str, env_key: &str, env_val: &str, stdin_data: &[u8]) -> String {
         use std::io::Write;
         let exe = std::env::current_exe().unwrap();
@@ -8459,7 +8460,7 @@ esac
     /// on a terminal, declining keeps it and accepting clears it. The
     /// parent runs this probe under a pty (see `run_probe_pty`) and
     /// feeds the answer on stdin.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn __pr595_probe_clear() {
         let Ok(json) = std::env::var("PR595_CLEAR_JSON") else {
@@ -8512,7 +8513,7 @@ esac
     // Mutants in `slash_clear` (repl.rs:1719, 1721): on a terminal,
     // `/clear` asks first, and the answer decides. Declining keeps
     // the conversation; accepting clears it.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn clear_on_terminal_decline_keeps_conversation() {
         let json = serde_json::json!({"expect": "kept"});
@@ -8528,7 +8529,7 @@ esac
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn clear_on_terminal_accept_clears_conversation() {
         let json = serde_json::json!({"expect": "cleared"});
@@ -8552,7 +8553,7 @@ esac
     /// Strip ANSI escape sequences (`ESC [ ... <letter>`) so tests
     /// can assert on colored output without the codes splitting the
     /// text they look for.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn strip_ansi(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
         let mut chars = s.chars().peekable();
@@ -8571,7 +8572,7 @@ esac
         out
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn diff_on_terminal_uses_color() {
         let dir = temp_dir("zen_pr595_diff_pty");
