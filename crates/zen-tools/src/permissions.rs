@@ -281,6 +281,13 @@ pub fn is_edit_tool(name: &str) -> bool {
             // so the ACP prompter maps them to the `edit` tool kind.
             | crate::browser::BROWSER_CLICK
             | crate::browser::BROWSER_TYPE
+            // Computer-use (stage 2 Phase 2, plan section 6): the five
+            // input tools, same ACP mapping.
+            | crate::computer::COMPUTER_MOVE
+            | crate::computer::COMPUTER_CLICK
+            | crate::computer::COMPUTER_SCROLL
+            | crate::computer::COMPUTER_TYPE
+            | crate::computer::COMPUTER_KEY
     )
 }
 
@@ -322,6 +329,12 @@ fn rule_matches_kind(
         // spelling, so `BrowserClick` matches `browser_click`; and the
         // `BrowserLogin` class matches a login-gated click/type call.
         || (crate::browser::is_browser_tool(tool_name)
+            && crate::browser::norm_tool_name(rule_tool)
+                == crate::browser::norm_tool_name(tool_name))
+        // Computer-use (stage 2 Phase 2, plan section 6): a rule
+        // may name either spelling, so `ComputerType` matches
+        // `computer_type`.
+        || (crate::computer::is_computer_tool(tool_name)
             && crate::browser::norm_tool_name(rule_tool)
                 == crate::browser::norm_tool_name(tool_name))
         || (crate::browser::norm_tool_name(rule_tool) == "browserlogin"
@@ -743,6 +756,27 @@ impl RulePermissions {
                 result.1.reason_code
             );
         }
+        // Computer-use audit (plan section 6): every computer tool
+        // decision is logged with tool, focused window, decision,
+        // and mode. The log never includes typed text.
+        if crate::computer::is_computer_tool(tool_name) {
+            let session_key = if ctx.session_id.is_empty() {
+                "default".to_string()
+            } else {
+                ctx.session_id.clone()
+            };
+            let window = crate::computer::focused_window_label(&session_key);
+            eprintln!(
+                "{}",
+                computer_permission_audit_line(
+                    tool_name,
+                    &window,
+                    &result.0,
+                    self.current_mode().as_str(),
+                    &result.1.reason_code,
+                )
+            );
+        }
         result
     }
 
@@ -876,18 +910,60 @@ impl RulePermissions {
             }
         }
 
-        // 2c. Computer-use tools (stage 2 Phase 1): Plan blocks
-        // every computer tool, read-only included — the same
-        // carve-out as the browser tools above. AskAll is handled
-        // by the general gate below (read-only tools ask there).
-        if crate::computer::is_computer_tool(tool_name) && mode == PermissionMode::Plan {
-            return (
-                PermissionDecision::Deny("plan mode: computer tools are not available".into()),
-                GateInfo {
-                    bucket: GateBucket::Denied,
-                    reason_code: "mode.plan.computer".into(),
-                },
-            );
+        // 2c. Computer-use tools (stage 2): Plan blocks every
+        // computer tool, read-only included — the same carve-out
+        // as the browser tools above. The Phase 2 input tools copy
+        // the browser mutating rules: a password-field or
+        // destructive target always needs its own approval (Ask
+        // directly, never via `resolve_ask`, and no allow rule
+        // overrides it), and BypassPermissions never auto-allows
+        // input. AskAll and Default fall through to the general
+        // gate below, which asks for non-read-only tools.
+        if crate::computer::is_computer_tool(tool_name) {
+            if mode == PermissionMode::Plan {
+                return (
+                    PermissionDecision::Deny("plan mode: computer tools are not available".into()),
+                    GateInfo {
+                        bucket: GateBucket::Denied,
+                        reason_code: "mode.plan.computer".into(),
+                    },
+                );
+            }
+            if crate::computer::is_computer_mutating(tool_name) {
+                let session_key = if ctx.session_id.is_empty() {
+                    "default".to_string()
+                } else {
+                    ctx.session_id.clone()
+                };
+                let mark = crate::computer::classify_computer_call(tool_name, &session_key);
+                if mark.password {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.password".into(),
+                        },
+                    );
+                }
+                if mark.destructive {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.destructive".into(),
+                        },
+                    );
+                }
+                if mode == PermissionMode::BypassPermissions {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.mutating".into(),
+                        },
+                    );
+                }
+            }
         }
 
         // 3. Plan mode: only read-only tools run.
@@ -937,7 +1013,9 @@ impl RulePermissions {
         // falls through to the mode match, which asks.
         if allowed
             && mode != PermissionMode::AskAll
-            && !(mode == PermissionMode::DontAsk && crate::browser::is_browser_mutating(tool_name))
+            && !(mode == PermissionMode::DontAsk
+                && (crate::browser::is_browser_mutating(tool_name)
+                    || crate::computer::is_computer_mutating(tool_name)))
         {
             return (
                 PermissionDecision::Allow,
@@ -979,8 +1057,9 @@ impl RulePermissions {
                 // Browser agent (spec section 4, rule 3): AcceptEdits
                 // only waives asking for file edits, never for browser
                 // click/type, which still ask.
-                let is_edit =
-                    is_edit_tool(tool_name) && !crate::browser::is_browser_mutating(tool_name);
+                let is_edit = is_edit_tool(tool_name)
+                    && !crate::browser::is_browser_mutating(tool_name)
+                    && !crate::computer::is_computer_mutating(tool_name);
                 if is_edit && self.path_inside_workdir(input, ctx) {
                     return (
                         PermissionDecision::Allow,
@@ -1190,6 +1269,25 @@ fn host_matches_domain(domain: &str, host: &str) -> bool {
     host.trim_start_matches("www.") == domain.trim_start_matches("www.")
 }
 
+/// The computer permission audit line (plan section 6). Split
+/// from the `eprintln!` so the exact format is unit-testable.
+fn computer_permission_audit_line(
+    tool_name: &str,
+    window: &str,
+    decision: &PermissionDecision,
+    mode: &str,
+    reason_code: &str,
+) -> String {
+    let decision = match decision {
+        PermissionDecision::Allow => "allow",
+        PermissionDecision::Ask => "ask",
+        PermissionDecision::Deny(_) => "deny",
+    };
+    format!(
+        "computer permission: tool={tool_name} window={window} decision={decision} mode={mode} reason={reason_code}"
+    )
+}
+
 pub fn suggested_rule(tool_name: &str, input: &Value) -> Option<String> {
     match tool_name {
         "Bash" => input
@@ -1229,6 +1327,13 @@ pub fn suggested_rule(tool_name: &str, input: &Value) -> Option<String> {
                 Some(tool_name.to_string())
             }
         }
+        // Computer-use (stage 2 Phase 2, plan section 6): suggest
+        // the rule class the user can write, e.g. `deny ComputerType`.
+        "computer_move" => Some("ComputerMove".to_string()),
+        "computer_click" => Some("ComputerClick".to_string()),
+        "computer_scroll" => Some("ComputerScroll".to_string()),
+        "computer_type" => Some("ComputerType".to_string()),
+        "computer_key" => Some("ComputerKey".to_string()),
         other => Some(other.to_string()),
     }
 }
@@ -2953,6 +3058,20 @@ mod permission_tests {
         assert!(crate::computer::is_computer_tool("computer_screenshot"));
         assert!(crate::computer::is_computer_tool("computer_windows"));
         assert!(!crate::computer::is_computer_tool("browser_screenshot"));
+        // Phase 2 input tools: mutating, edit-kind for the ACP
+        // prompter, never read-only.
+        for tool in [
+            "computer_move",
+            "computer_click",
+            "computer_scroll",
+            "computer_type",
+            "computer_key",
+        ] {
+            assert!(crate::computer::is_computer_tool(tool), "{tool}");
+            assert!(crate::computer::is_computer_mutating(tool), "{tool}");
+            assert!(!tool_is_read_only(tool), "{tool}");
+            assert!(is_edit_tool(tool), "{tool}");
+        }
     }
 
     #[test]
@@ -2986,6 +3105,275 @@ mod permission_tests {
             assert!(is_allow(&d), "{tool}: expected Allow, got {d:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Computer-use (stage 2 Phase 2): input tools always ask.
+    fn computer_input(tool: &str) -> Value {
+        match tool {
+            "computer_move" => serde_json::json!({"x": 10, "y": 20}),
+            "computer_click" => serde_json::json!({"x": 10, "y": 20}),
+            "computer_scroll" => serde_json::json!({"x": 10, "y": 20, "delta_y": 3}),
+            "computer_type" => serde_json::json!({"text": "hello"}),
+            "computer_key" => serde_json::json!({"key": "ctrl+c"}),
+            _ => serde_json::json!({}),
+        }
+    }
+
+    const COMPUTER_INPUT_TOOLS: [&str; 5] = [
+        "computer_move",
+        "computer_click",
+        "computer_scroll",
+        "computer_type",
+        "computer_key",
+    ];
+
+    #[test]
+    fn computer_input_tools_ask_in_default() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Default, &[], &[], &[]);
+        for tool in COMPUTER_INPUT_TOOLS {
+            let d = p.check(tool, &computer_input(tool), false, &ctx);
+            assert!(is_ask(&d), "{tool}: expected Ask, got {d:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_input_tools_ask_in_bypass() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::BypassPermissions, &[], &[], &[]);
+        for tool in COMPUTER_INPUT_TOOLS {
+            let (d, info) = p.gate_decision(tool, &computer_input(tool), false, &ctx);
+            assert!(is_ask(&d), "{tool}: expected Ask, got {d:?}");
+            assert_eq!(info.reason_code, "computer.mutating", "{tool}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_input_tools_deny_in_plan() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Plan, &[], &[], &[]);
+        for tool in COMPUTER_INPUT_TOOLS {
+            let (d, info) = p.gate_decision(tool, &computer_input(tool), false, &ctx);
+            assert!(is_deny(&d), "{tool}: expected Deny, got {d:?}");
+            assert_eq!(info.reason_code, "mode.plan.computer", "{tool}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_input_tools_ask_in_accept_edits() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::AcceptEdits, &[], &[], &[]);
+        for tool in COMPUTER_INPUT_TOOLS {
+            let d = p.check(tool, &computer_input(tool), false, &ctx);
+            assert!(is_ask(&d), "{tool}: expected Ask, got {d:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_input_allow_rule_allows_plain_click_in_default() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Default, &["ComputerClick"], &[], &[]);
+        let d = p.check(
+            "computer_click",
+            &computer_input("computer_click"),
+            false,
+            &ctx,
+        );
+        assert!(
+            is_allow(&d),
+            "plain click with allow rule: expected Allow, got {d:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_input_dontask_denies_despite_allow_rule() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::DontAsk, &["ComputerClick"], &[], &[]);
+        let d = p.check(
+            "computer_click",
+            &computer_input("computer_click"),
+            false,
+            &ctx,
+        );
+        assert!(
+            is_deny(&d),
+            "dontAsk click with allow rule: expected Deny, got {d:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_deny_rule_blocks_type() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Default, &[], &[], &["ComputerType"]);
+        let d = p.check(
+            "computer_type",
+            &computer_input("computer_type"),
+            false,
+            &ctx,
+        );
+        assert!(
+            is_deny(&d),
+            "type with deny ComputerType: expected Deny, got {d:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_password_target_asks_despite_allow_rule() {
+        let dir = tmpdir("computer-password-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-password-test");
+        crate::computer::seed_focused_window_for_test(
+            "computer-password-test",
+            crate::computer::WindowInfo {
+                id: 7,
+                title: "Sign in".to_string(),
+                app: "browser".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        // Even with an explicit allow rule, a password target asks
+        // for its own approval, in Default and in Bypass alike.
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let p = browser_perms(mode, &["ComputerType"], &[], &[]);
+            let (d, info) = p.gate_decision(
+                "computer_type",
+                &computer_input("computer_type"),
+                false,
+                &ctx,
+            );
+            assert!(is_ask(&d), "{mode:?}: expected Ask, got {d:?}");
+            assert_eq!(info.reason_code, "computer.password", "{mode:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_destructive_target_asks_despite_allow_rule() {
+        let dir = tmpdir("computer-destructive-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-destructive-test");
+        crate::computer::seed_focused_window_for_test(
+            "computer-destructive-test",
+            crate::computer::WindowInfo {
+                id: 9,
+                title: "Delete account".to_string(),
+                app: "Settings".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+                focused: true,
+            },
+        );
+        let p = browser_perms(PermissionMode::Default, &["ComputerClick"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_click",
+            &computer_input("computer_click"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "destructive click: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.destructive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_computer_name_matching_needs_same_tool() {
+        let cwd = PathBuf::from("/tmp/work");
+        // A rule naming computer_click must not match computer_type.
+        assert!(!rule_matches(
+            "ComputerClick",
+            "computer_type",
+            &json!({}),
+            &cwd
+        ));
+        // ... and must not match a browser tool.
+        assert!(!rule_matches(
+            "ComputerClick",
+            "browser_click",
+            &json!({}),
+            &cwd
+        ));
+        // Positive controls: both spellings match the same tool.
+        assert!(rule_matches(
+            "ComputerClick",
+            "computer_click",
+            &json!({}),
+            &cwd
+        ));
+        assert!(rule_matches(
+            "computer_click",
+            "computer_click",
+            &json!({}),
+            &cwd
+        ));
+    }
+
+    #[test]
+    fn computer_permission_audit_line_is_exact() {
+        assert_eq!(
+            computer_permission_audit_line(
+                "computer_click",
+                "unknown",
+                &PermissionDecision::Ask,
+                "default",
+                "computer.mutating"
+            ),
+            "computer permission: tool=computer_click window=unknown decision=ask mode=default reason=computer.mutating"
+        );
+        assert_eq!(
+            computer_permission_audit_line(
+                "computer_screenshot",
+                "\"Terminal\" (gnome-terminal)",
+                &PermissionDecision::Allow,
+                "bypassPermissions",
+                "rule:ComputerScreenshot"
+            ),
+            "computer permission: tool=computer_screenshot window=\"Terminal\" (gnome-terminal) decision=allow mode=bypassPermissions reason=rule:ComputerScreenshot"
+        );
+        assert_eq!(
+            computer_permission_audit_line(
+                "computer_type",
+                "unknown",
+                &PermissionDecision::Deny("no".to_string()),
+                "plan",
+                "mode.plan.computer"
+            ),
+            "computer permission: tool=computer_type window=unknown decision=deny mode=plan reason=mode.plan.computer"
+        );
+    }
+
+    #[test]
+    fn computer_suggested_rules() {
+        assert_eq!(
+            suggested_rule("computer_move", &serde_json::json!({})),
+            Some("ComputerMove".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_click", &serde_json::json!({})),
+            Some("ComputerClick".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_scroll", &serde_json::json!({})),
+            Some("ComputerScroll".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_type", &serde_json::json!({})),
+            Some("ComputerType".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_key", &serde_json::json!({})),
+            Some("ComputerKey".to_string())
+        );
     }
 
     #[test]

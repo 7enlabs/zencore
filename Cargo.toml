@@ -45,6 +45,9 @@ walkdir = "2"
 # default cap.
 image = { version = "0.25", default-features = false, features = ["png"] }
 xcap = "0.9"
+# Computer-use stage 2 (Phase 2): enigo 0.6.1 injects mouse and
+# keyboard input (decision note DECISION-computer-use-phase0.md).
+enigo = "0.6"
 
 [profile.release]
 strip = true
