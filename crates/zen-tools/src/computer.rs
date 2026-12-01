@@ -1047,12 +1047,20 @@ pub fn flags_for_window(w: &WindowInfo) -> ComputerRuntimeFlags {
 /// is by subset: ctrl+shift+q still quits, so extra modifiers do
 /// not wash the classification off.
 pub fn chord_is_destructive(chord: &KeyChord) -> bool {
+    chord_is_destructive_on(chord, cfg!(target_os = "macos"))
+}
+
+/// Platform-parameterized core of [`chord_is_destructive`]: `macos`
+/// is a parameter instead of a direct `cfg!` so the macOS-only
+/// chords stay unit-testable on every CI platform.
+fn chord_is_destructive_on(chord: &KeyChord, macos: bool) -> bool {
     let has = |m: Modifier| chord.modifiers.contains(&m);
     match chord.key {
         NamedKey::F(4) => has(Modifier::Alt),
         NamedKey::Char(c) => match c.to_ascii_lowercase() {
-            // quit / close tab or window
-            'q' | 'w' => has(Modifier::Control),
+            // quit / close tab or window; on macOS the same
+            // actions are Cmd+Q / Cmd+W (Meta), not Ctrl+Q / Ctrl+W
+            'q' | 'w' => has(Modifier::Control) || (macos && has(Modifier::Meta)),
             // lock screen (super+l)
             'l' => has(Modifier::Meta),
             _ => false,
@@ -4112,6 +4120,34 @@ mod tests {
             assert!(
                 !chord_is_destructive(&chord),
                 "{raw} must not be destructive"
+            );
+        }
+        // macOS quit/close is Cmd+Q / Cmd+W (Meta), not Ctrl+Q /
+        // Ctrl+W: the Meta chords are destructive on macOS only,
+        // while the Ctrl chords stay destructive everywhere.
+        for raw in ["meta+q", "meta+w", "meta+shift+q"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                chord_is_destructive_on(&chord, true),
+                "{raw} must be destructive on macOS"
+            );
+            assert!(
+                !chord_is_destructive_on(&chord, false),
+                "{raw} must not be destructive off macOS"
+            );
+        }
+        for raw in ["ctrl+q", "ctrl+w"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                chord_is_destructive_on(&chord, true),
+                "{raw} must stay destructive on macOS"
+            );
+        }
+        for raw in ["alt+q", "meta+c", "ctrl+l"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                !chord_is_destructive_on(&chord, true),
+                "{raw} must not be destructive on macOS"
             );
         }
     }
