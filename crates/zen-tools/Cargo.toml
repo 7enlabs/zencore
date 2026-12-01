@@ -20,6 +20,7 @@ tokio-tungstenite.workspace = true
 tungstenite.workspace = true
 base64.workspace = true
 futures.workspace = true
+image.workspace = true
 
 # Phase 2 #12: Linux-only sandbox enforcement (Landlock + seccomp).
 # Both crates are Linux-only, so they live behind a target gate and the
@@ -28,3 +29,12 @@ futures.workspace = true
 landlock = "0.4"
 seccompiler = "0.5"
 libc.workspace = true
+
+# Computer-use stage 2 (Phase 1): xcap needs system libraries on
+# Linux (X11/Wayland dev libs, see .github/workflows/ci.yml). The
+# musl release builds (CI build-linux/build, zigbuild) have no musl
+# builds of those libraries, so the real backend is compiled out
+# there and the tools report unavailability instead of breaking
+# the build.
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+xcap.workspace = true

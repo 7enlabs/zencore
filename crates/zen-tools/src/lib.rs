@@ -3,6 +3,7 @@ pub mod browser;
 pub mod builtin;
 pub mod checkpoint;
 pub mod classifier;
+pub mod computer;
 pub mod edit_match;
 pub mod jobs;
 pub mod permissions;

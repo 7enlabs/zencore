@@ -39,6 +39,12 @@ ed25519-dalek = "3"
 tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 walkdir = "2"
+# Computer-use stage 2 (Phase 1): xcap 0.9.11 captures the screen
+# and windows; image 0.25 (png only, matching xcap's own
+# dependency) encodes screenshots and downscales them to the
+# default cap.
+image = { version = "0.25", default-features = false, features = ["png"] }
+xcap = "0.9"
 
 [profile.release]
 strip = true
