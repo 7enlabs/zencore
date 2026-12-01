@@ -480,7 +480,14 @@ async fn c7_5_mcp_subcommands_round_trip() {
                 "--setting-sources",
                 "",
             ])
-            .env("MCP_TIMEOUT", Some("5000"))
+            // Product default is 30s (agent_run.rs). A 5s budget
+            // flaked on Windows main CI (run 46629790344): with the
+            // whole workspace test suite saturating the runner, the
+            // fake stdio server did not finish its handshake in 5s
+            // and reported "failed". The web server still fails fast
+            // (connection refused on 127.0.0.1:9), so the longer
+            // budget does not slow the failure path.
+            .env("MCP_TIMEOUT", Some("30000"))
             .mock("mock-model", &server)
             .arg("hi")
             .run_output()
