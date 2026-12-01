@@ -1727,6 +1727,15 @@ mod tests {
         // cannot produce PermissionDenied on Windows (the attribute
         // does not block creating files), so this is unix-only; the
         // concurrent-claims race test is the live Windows check.
+        // B-651: root bypasses permission bits, so a read-only
+        // directory is still writable for euid 0 and the lock
+        // succeeds instead of failing. The permission-denied path
+        // cannot be exercised as root, so skip with a clear message
+        // instead of failing the suite on root-runner boxes.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("SKIP: running as root (euid 0), permission bits do not apply");
+            return;
+        }
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("zen_tasks_denied_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
