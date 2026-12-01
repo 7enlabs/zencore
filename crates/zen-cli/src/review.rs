@@ -1084,6 +1084,47 @@ mod tests {
         assert!(out.status.success(), "git {args:?} failed");
     }
 
+    /// Panic-safe guard defining the hold-pipe git alias through the
+    /// environment (B-650): the hatch-git wrapper on this box moves
+    /// .git/config aside and drops every key git itself did not
+    /// write, so an alias stored there never survives to the next
+    /// git invocation. `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` /
+    /// `GIT_CONFIG_VALUE_0` are caller-chosen config, which the
+    /// wrapper leaves alone. Restores the previous values on drop.
+    struct GitAliasEnvGuard {
+        old: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl GitAliasEnvGuard {
+        fn hold_pipe() -> Self {
+            let keys = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"];
+            let old = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
+            // SAFETY: the guard holds the previous values and
+            // restores them on drop; no other test in this module
+            // invokes `git hold-pipe`, so the alias is inert for them.
+            unsafe {
+                std::env::set_var("GIT_CONFIG_COUNT", "1");
+                std::env::set_var("GIT_CONFIG_KEY_0", "alias.hold-pipe");
+                std::env::set_var("GIT_CONFIG_VALUE_0", "!sh -c 'echo held; sleep 18 &'");
+            }
+            Self { old }
+        }
+    }
+
+    impl Drop for GitAliasEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same as `set` above.
+            unsafe {
+                for (key, value) in self.old.drain(..) {
+                    match value {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn severity_parse_all_forms() {
         assert_eq!(Severity::parse("critical"), Some(Severity::Critical));
@@ -1312,15 +1353,12 @@ mod tests {
         // unconditional join of the reader threads waited for EOF and
         // returned after ~18s, past the 15s deadline. The call must
         // return within the deadline instead.
+        // B-650: the alias is defined through GIT_CONFIG_* env, not
+        // in .git/config - the hatch-git wrapper moves .git/config
+        // aside and drops aliases, so the config form failed fast
+        // with "not a git command" instead of holding the pipe.
         let dir = git_repo();
-        git_in(
-            &dir,
-            &[
-                "config",
-                "alias.hold-pipe",
-                "!sh -c 'echo held; sleep 18 &'",
-            ],
-        );
+        let _alias = GitAliasEnvGuard::hold_pipe();
         let start = Instant::now();
         let result = run_git(&dir, &["hold-pipe"]);
         let elapsed = start.elapsed();
