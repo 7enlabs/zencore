@@ -2629,6 +2629,62 @@ mod tests {
     }
 
     #[test]
+    fn provider_settings_base_url_wins_over_registry() {
+        // B-655: a base URL from the settings file also counts as
+        // explicit and beats the provider's registry endpoint. Kills
+        // the mutant that turns the merged-settings leg of the
+        // base_url_explicit disjunction into a conjunction (with
+        // only the settings URL set, the mutant makes the explicit
+        // check false and the registry branch overwrites it).
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let home = std::env::temp_dir().join(format!("zen_cfg_prov_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let dir = std::env::temp_dir().join(format!("zen_cfg_prov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".zen")).unwrap();
+        fs::write(
+            dir.join(".zen/settings.json"),
+            r#"{"baseUrl": "https://settings.internal/v1"}"#,
+        )
+        .unwrap();
+        let mut cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(cfg.base_url, "https://settings.internal/v1");
+    }
+
+    #[test]
+    fn provider_empty_settings_base_url_is_not_explicit() {
+        // B-655: an empty baseUrl in the settings file does not count
+        // as explicit, so --provider still routes to the registry
+        // endpoint. Kills the mutant that drops the emptiness check
+        // on the merged-settings leg of base_url_explicit.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let home =
+            std::env::temp_dir().join(format!("zen_cfg_prov_empty_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let dir = std::env::temp_dir().join(format!("zen_cfg_prov_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".zen")).unwrap();
+        fs::write(dir.join(".zen/settings.json"), r#"{"baseUrl": ""}"#).unwrap();
+        let mut cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-test"));
+    }
+
+    #[test]
     fn non_ollama_model_untouched() {
         let _env = env_lock();
         let _ollama_env = clear_ollama_env();
