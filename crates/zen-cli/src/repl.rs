@@ -2002,7 +2002,13 @@ async fn slash_quota(
     let key = cfg.api_key();
     println!(
         "{}",
-        zen_agent::rategate::quota_command_report(key_url.as_deref(), key, store.as_deref()).await
+        zen_agent::rategate::quota_command_report(
+            key_url.as_deref(),
+            key,
+            store.as_deref(),
+            &cfg.rate_gate
+        )
+        .await
     );
     Ok(LineAction::Continue)
 }
