@@ -2723,9 +2723,7 @@ fn wait_child_dead(pid: u32) {
             let err = std::io::Error::last_os_error().raw_os_error();
             if err == Some(libc::ECHILD) {
                 let kr = unsafe { libc::kill(pid as i32, 0) };
-                if kr == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                {
+                if kr == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                     return;
                 }
             }
