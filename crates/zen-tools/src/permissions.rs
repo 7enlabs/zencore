@@ -3208,6 +3208,42 @@ mod permission_tests {
     }
 
     #[test]
+    fn computer_password_target_asks_in_dontask() {
+        // Mirrors the browser login carve-out: a password target
+        // needs its own approval in every mode, so the gate
+        // returns Ask directly even in DontAsk (plain calls deny
+        // there; see computer_input_dontask_denies_despite_allow_rule).
+        let dir = tmpdir("computer-password-dontask");
+        let ctx = ToolContext::new(dir.clone(), "computer-password-dontask-test");
+        crate::computer::seed_focused_window_for_test(
+            "computer-password-dontask-test",
+            crate::computer::WindowInfo {
+                id: 7,
+                title: "Sign in".to_string(),
+                app: "browser".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        let p = browser_perms(PermissionMode::DontAsk, &[], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_type",
+            &computer_input("computer_type"),
+            false,
+            &ctx,
+        );
+        assert!(
+            is_ask(&d),
+            "dontAsk password target: expected Ask, got {d:?}"
+        );
+        assert_eq!(info.reason_code, "computer.password");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn computer_deny_rule_blocks_type() {
         let (dir, ctx) = browser_ctx();
         let p = browser_perms(PermissionMode::Default, &[], &[], &["ComputerType"]);

@@ -10,7 +10,7 @@ Type text verbatim into the focused window.
 ## Behavior
 
 - Types the text into whichever window is focused; the result reports only the character count, never the text itself.
-- Mutating tool (same group as `Write`/`Bash`): asks for approval in every permission mode, including `bypassPermissions`. Blocked in `plan` mode.
+- Mutating tool (same group as `Write`/`Bash`): asks for approval in every permission mode. `bypassPermissions` never auto-allows it and `acceptEdits` does not waive the ask; `dontAsk` denies plain calls, while password and destructive targets still ask for their own approval (next bullet). Blocked in `plan` mode. An explicit user allow rule (for example `allow ComputerType`) can allow plain calls in `default` mode; it never overrides the password/destructive approval or the `bypassPermissions` ask.
 - The tool binds the call to a session screenshot (taking a fresh one when the session has none) and reports it, so the target window is named in every result.
 - Password and destructive windows need a separate approval for that specific action (plan section 6); the gate re-checks the focused window at execution time.
 - Sandbox note (Q6, measured in Phase 1): the Linux Landlock/seccomp sandbox does not block X11, so a sandboxed `Bash` command can drive the desktop around this permission gate. These tools are gated; the sandbox is not a desktop boundary.

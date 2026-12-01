@@ -573,7 +573,9 @@ pub fn parse_key_chord(s: &str) -> Result<KeyChord, String> {
     if tokens.iter().any(|t| t.is_empty()) {
         return Err(format!("malformed key chord {s:?}: empty part around '+'"));
     }
-    let (key_token, mod_tokens) = tokens.split_last().expect("non-empty checked above");
+    let (key_token, mod_tokens) = tokens
+        .split_last()
+        .ok_or_else(|| format!("malformed key chord {s:?}: no key part"))?;
     let mut modifiers: Vec<Modifier> = Vec::new();
     for t in mod_tokens {
         let m = parse_modifier(t).ok_or_else(|| {
@@ -634,9 +636,10 @@ fn key_unavailable(key: NamedKey) -> String {
 /// Map a named key to enigo's key. Letters and digits go through
 /// `Key::Unicode` (enigo's letter variants are Windows-only; the
 /// Unicode keysym is what makes `ctrl+c` work on X11). A few keys
-/// exist only on some platforms in enigo (F25-F32, NumLock,
-/// ScrollLock, Pause, Menu); those return an error instead of
-/// pressing the wrong key.
+/// exist only on some platforms in enigo (F21-F32, Insert,
+/// PrintScreen, NumLock, ScrollLock, Pause, Menu — the macOS
+/// backend has the smallest set); those return an error instead
+/// of pressing the wrong key.
 fn enigo_key(key: NamedKey) -> Result<enigo::Key, String> {
     use enigo::Key;
     let mapped = match key {
@@ -651,7 +654,16 @@ fn enigo_key(key: NamedKey) -> Result<enigo::Key, String> {
         NamedKey::Space => Key::Space,
         NamedKey::Backspace => Key::Backspace,
         NamedKey::Delete => Key::Delete,
-        NamedKey::Insert => Key::Insert,
+        NamedKey::Insert => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::Insert
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
         NamedKey::Home => Key::Home,
         NamedKey::End => Key::End,
         NamedKey::PageUp => Key::PageUp,
@@ -681,9 +693,13 @@ fn enigo_key(key: NamedKey) -> Result<enigo::Key, String> {
             18 => Key::F18,
             19 => Key::F19,
             20 => Key::F20,
+            #[cfg(not(target_os = "macos"))]
             21 => Key::F21,
+            #[cfg(not(target_os = "macos"))]
             22 => Key::F22,
+            #[cfg(not(target_os = "macos"))]
             23 => Key::F23,
+            #[cfg(not(target_os = "macos"))]
             24 => Key::F24,
             #[cfg(all(unix, not(target_os = "macos")))]
             25 => Key::F25,
@@ -735,7 +751,16 @@ fn enigo_key(key: NamedKey) -> Result<enigo::Key, String> {
                 return Err(key_unavailable(key));
             }
         }
-        NamedKey::PrintScreen => Key::PrintScr,
+        NamedKey::PrintScreen => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::PrintScr
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
         NamedKey::Menu => {
             #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
             {
@@ -858,7 +883,8 @@ fn lazy_init<T>(
     if slot.is_none() {
         *slot = Some(make()?);
     }
-    Ok(slot.as_mut().expect("just initialized"))
+    slot.as_mut()
+        .ok_or_else(|| "lazy initialization did not fill the slot".to_string())
 }
 
 fn enigo_button(button: MouseButton) -> enigo::Button {
@@ -935,6 +961,11 @@ pub fn point_in_bounds(bounds: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 pub struct ComputerMark {
     pub password: bool,
     pub destructive: bool,
+    /// The focused window the gate classified. A password or
+    /// destructive approval covers that window only: if focus
+    /// moves before the input lands, the runtime re-check refuses
+    /// instead of letting approved text land in another window.
+    pub window_id: u32,
 }
 
 /// What the live target turned out to be at runtime.
@@ -945,6 +976,12 @@ pub struct ComputerRuntimeFlags {
 }
 
 static GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// The newest gate mark per (session, tool), for the focus-change
+/// re-check: the signature-keyed map above cannot answer "what
+/// did the gate just approve" once focus has moved.
+static LAST_GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 static RUNTIME_FLAGS: std::sync::LazyLock<
@@ -1051,6 +1088,18 @@ fn record_gate_mark(session_key: &str, signature: &str, mark: ComputerMark) {
     marks.insert((session_key.to_string(), signature.to_string()), mark);
 }
 
+fn record_last_gate_mark(session_key: &str, tool_name: &str, mark: ComputerMark) {
+    let mut marks = LAST_GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks.insert((session_key.to_string(), tool_name.to_string()), mark);
+}
+
+fn last_gate_mark(session_key: &str, tool_name: &str) -> Option<ComputerMark> {
+    let marks = LAST_GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks
+        .get(&(session_key.to_string(), tool_name.to_string()))
+        .copied()
+}
+
 fn gate_mark_for(session_key: &str, signature: &str) -> ComputerMark {
     let marks = GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
     marks
@@ -1078,7 +1127,10 @@ pub(crate) fn classify_computer_call(tool_name: &str, session_key: &str) -> Comp
     let focused = focused_window_for(session_key);
     let fid = focused.as_ref().map(|w| w.id).unwrap_or(0);
     let sig = mark_signature(tool_name, fid);
-    let mut mark = ComputerMark::default();
+    let mut mark = ComputerMark {
+        window_id: fid,
+        ..ComputerMark::default()
+    };
     if let Some(w) = &focused {
         let f = flags_for_window(w);
         mark.password = f.password;
@@ -1089,6 +1141,7 @@ pub(crate) fn classify_computer_call(tool_name: &str, session_key: &str) -> Comp
         mark.destructive |= f.destructive;
     }
     record_gate_mark(session_key, &sig, mark);
+    record_last_gate_mark(session_key, tool_name, mark);
     mark
 }
 
@@ -1106,6 +1159,25 @@ pub(crate) fn check_computer_gate_mark(
     let fid = focused.map(|w| w.id).unwrap_or(0);
     let sig = mark_signature(tool_name, fid);
     let runtime = focused.map(flags_for_window).unwrap_or_default();
+    // Focus-change guard: a password or destructive approval
+    // covers the window the gate classified. If focus moved (or
+    // vanished) before the input lands, refuse — approved text
+    // must not land in a different window than the one approved.
+    if let Some(gm) = last_gate_mark(session_key, tool_name)
+        && (gm.password || gm.destructive)
+        && gm.window_id != fid
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        let now = if fid == 0 {
+            "no window".to_string()
+        } else {
+            format!("window {fid}")
+        };
+        return Err(format!(
+            "refused: the focused window changed since approval (approved window {}, now {now}). The approval covered a password or destructive target in the earlier window; ask the user to approve again for the current window, then retry the same call.",
+            gm.window_id
+        ));
+    }
     if !runtime.password && !runtime.destructive {
         return Ok(());
     }
@@ -1182,6 +1254,10 @@ pub struct ShotInfo {
     pub captured_width: u32,
     pub captured_height: u32,
     pub n: u32,
+    /// When the shot was taken, so input results can state the
+    /// screenshot's age (plan risk 4: a stale screenshot must not
+    /// silently mis-click).
+    pub captured_at: std::time::Instant,
 }
 
 /// One desktop session, mirroring `BrowserSession`: one session per
@@ -1264,6 +1340,7 @@ impl ComputerSession {
             captured_width,
             captured_height,
             n: self.shot_count,
+            captured_at: std::time::Instant::now(),
         });
         Ok((path, bytes.len() as u64, width, height))
     }
@@ -1294,17 +1371,20 @@ impl ComputerSession {
         if self.last_shot.is_none() {
             self.screenshot(ScreenshotTarget::FullScreen { monitor: None })?;
         }
-        Ok(self.last_shot.clone().expect("screenshot just taken"))
+        self.last_shot
+            .clone()
+            .ok_or_else(|| "screenshot did not record a shot".to_string())
     }
 
     fn shot_reference(shot: &ShotInfo) -> String {
         format!(
-            "coordinates refer to {} ({}x{} image, captured at {}x{}; pass absolute desktop pixels)",
+            "coordinates refer to {} ({}x{} image, captured at {}x{}, taken {}s ago; pass absolute desktop pixels)",
             shot.path.display(),
             shot.width,
             shot.height,
             shot.captured_width,
-            shot.captured_height
+            shot.captured_height,
+            shot.captured_at.elapsed().as_secs()
         )
     }
 
@@ -1328,6 +1408,21 @@ impl ComputerSession {
         let line = audit_line(tool, detail, focused, shot);
         eprintln!("{line}");
         line
+    }
+
+    /// Audit a failed input attempt (plan section 6: every
+    /// mutating call is logged). A backend error can leave
+    /// partial input behind — half-typed text, a press without
+    /// its release — so the attempt is logged with its outcome
+    /// instead of vanishing.
+    fn audit_input_error(
+        &self,
+        tool: &str,
+        detail: &str,
+        focused: Option<&WindowInfo>,
+        shot: &ShotInfo,
+    ) {
+        self.audit_input(tool, &format!("{detail} outcome=error"), focused, shot);
     }
 
     /// Shared pre-flight for coordinate input: validate the point
@@ -1400,7 +1495,15 @@ impl ComputerSession {
 
     pub fn move_pointer(&mut self, x: i32, y: i32) -> Result<String, String> {
         let (shot, focused) = self.prepare_input(COMPUTER_MOVE, x, y)?;
-        self.input.move_to(x, y)?;
+        if let Err(e) = self.input.move_to(x, y) {
+            self.audit_input_error(
+                COMPUTER_MOVE,
+                &format!("x={x} y={y}"),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
         self.audit_input(
             COMPUTER_MOVE,
             &format!("x={x} y={y}"),
@@ -1422,17 +1525,26 @@ impl ComputerSession {
         count: u32,
     ) -> Result<String, String> {
         let (shot, focused) = self.prepare_input(COMPUTER_CLICK, x, y)?;
-        self.input.move_to(x, y)?;
-        for _ in 0..count {
-            self.input.button(button, true)?;
-            self.input.button(button, false)?;
+        let detail = format!("x={x} y={y} button={} count={count}", button.as_str());
+        let attempt = (|| -> Result<(), String> {
+            self.input.move_to(x, y)?;
+            for _ in 0..count {
+                self.input.button(button, true)?;
+                if let Err(e) = self.input.button(button, false) {
+                    // A failed release can leave the button stuck
+                    // down; retry the release once before giving up.
+                    self.input
+                        .button(button, false)
+                        .map_err(|e2| format!("{e}; release retry also failed: {e2}"))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = attempt {
+            self.audit_input_error(COMPUTER_CLICK, &detail, focused.as_ref(), &shot);
+            return Err(e);
         }
-        self.audit_input(
-            COMPUTER_CLICK,
-            &format!("x={x} y={y} button={} count={count}", button.as_str()),
-            focused.as_ref(),
-            &shot,
-        );
+        self.audit_input(COMPUTER_CLICK, &detail, focused.as_ref(), &shot);
         Ok(format!(
             "clicked {} x{count} at ({x}, {y}); {}; {}",
             button.as_str(),
@@ -1443,14 +1555,16 @@ impl ComputerSession {
 
     pub fn scroll(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<String, String> {
         let (shot, focused) = self.prepare_input(COMPUTER_SCROLL, x, y)?;
-        self.input.move_to(x, y)?;
-        self.input.scroll(delta_x, delta_y)?;
-        self.audit_input(
-            COMPUTER_SCROLL,
-            &format!("x={x} y={y} delta_x={delta_x} delta_y={delta_y}"),
-            focused.as_ref(),
-            &shot,
-        );
+        let detail = format!("x={x} y={y} delta_x={delta_x} delta_y={delta_y}");
+        let attempt = (|| -> Result<(), String> {
+            self.input.move_to(x, y)?;
+            self.input.scroll(delta_x, delta_y)
+        })();
+        if let Err(e) = attempt {
+            self.audit_input_error(COMPUTER_SCROLL, &detail, focused.as_ref(), &shot);
+            return Err(e);
+        }
+        self.audit_input(COMPUTER_SCROLL, &detail, focused.as_ref(), &shot);
         Ok(format!(
             "scrolled ({delta_x}, {delta_y}) wheel clicks at ({x}, {y}); {}; {}",
             Self::shot_reference(&shot),
@@ -1460,8 +1574,16 @@ impl ComputerSession {
 
     pub fn type_text(&mut self, text: &str, target_window: Option<u32>) -> Result<String, String> {
         let (shot, focused) = self.prepare_keyboard(COMPUTER_TYPE, target_window)?;
-        self.input.type_text(text)?;
         let chars = text.chars().count();
+        if let Err(e) = self.input.type_text(text) {
+            self.audit_input_error(
+                COMPUTER_TYPE,
+                &format!("chars={chars}"),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
         self.audit_input(
             COMPUTER_TYPE,
             &format!("chars={chars}"),
@@ -1489,17 +1611,30 @@ impl ComputerSession {
             }
         }
         if result.is_ok() {
-            result = self
-                .input
-                .key(chord.key, true)
-                .and_then(|()| self.input.key(chord.key, false));
+            result = self.input.key(chord.key, true).and_then(|()| {
+                self.input.key(chord.key, false).or_else(|e| {
+                    // A failed release can leave the key stuck
+                    // down; retry the release once before giving up.
+                    self.input
+                        .key(chord.key, false)
+                        .map_err(|e2| format!("{e}; release retry also failed: {e2}"))
+                })
+            });
         }
         // Release every modifier that went down, even when the key
         // press failed: a stuck modifier would poison later input.
         for m in pressed.iter().rev() {
             let _ = self.input.key(NamedKey::Modifier(*m), false);
         }
-        result?;
+        if let Err(e) = result {
+            self.audit_input_error(
+                COMPUTER_KEY,
+                &format!("key={}", chord.describe()),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
         self.audit_input(
             COMPUTER_KEY,
             &format!("key={}", chord.describe()),
@@ -2273,18 +2408,13 @@ mod tests {
             path2.file_name().unwrap().to_string_lossy(),
             "computer-screenshot-2.png"
         );
-        assert_eq!(
-            s.last_shot(),
-            Some(&ShotInfo {
-                path: path2.clone(),
-                width: 1,
-                height: 1,
-                captured_width: 1,
-                captured_height: 1,
-                n: 2,
-            }),
-            "last_shot records the newest screenshot for Phase 2"
-        );
+        let last = s
+            .last_shot()
+            .expect("last_shot records the newest screenshot");
+        assert_eq!(last.path, path2);
+        assert_eq!((last.width, last.height), (1, 1));
+        assert_eq!((last.captured_width, last.captured_height), (1, 1));
+        assert_eq!(last.n, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3006,7 +3136,6 @@ mod tests {
             (NamedKey::Space, Key::Space),
             (NamedKey::Backspace, Key::Backspace),
             (NamedKey::Delete, Key::Delete),
-            (NamedKey::Insert, Key::Insert),
             (NamedKey::Home, Key::Home),
             (NamedKey::End, Key::End),
             (NamedKey::PageUp, Key::PageUp),
@@ -3016,7 +3145,6 @@ mod tests {
             (NamedKey::Left, Key::LeftArrow),
             (NamedKey::Right, Key::RightArrow),
             (NamedKey::CapsLock, Key::CapsLock),
-            (NamedKey::PrintScreen, Key::PrintScr),
         ];
         for (named, want) in cases {
             assert_eq!(enigo_key(*named).unwrap(), *want, "{named:?}");
@@ -3042,10 +3170,6 @@ mod tests {
             Key::F18,
             Key::F19,
             Key::F20,
-            Key::F21,
-            Key::F22,
-            Key::F23,
-            Key::F24,
         ];
         for (i, want) in fkeys.iter().enumerate() {
             let n = u8::try_from(i + 1).unwrap();
@@ -3078,9 +3202,25 @@ mod tests {
             assert!(enigo_key(NamedKey::F(25)).is_err());
             assert!(enigo_key(NamedKey::ScrollLock).is_err());
         }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(enigo_key(NamedKey::Insert).unwrap(), Key::Insert);
+            assert_eq!(enigo_key(NamedKey::PrintScreen).unwrap(), Key::PrintScr);
+            for (n, want) in [
+                (21, Key::F21),
+                (22, Key::F22),
+                (23, Key::F23),
+                (24, Key::F24),
+            ] {
+                assert_eq!(enigo_key(NamedKey::F(n)).unwrap(), want, "f{n}");
+            }
+        }
         #[cfg(target_os = "macos")]
         {
+            assert!(enigo_key(NamedKey::F(21)).is_err());
             assert!(enigo_key(NamedKey::F(25)).is_err());
+            assert!(enigo_key(NamedKey::Insert).is_err());
+            assert!(enigo_key(NamedKey::PrintScreen).is_err());
             assert!(enigo_key(NamedKey::NumLock).is_err());
             assert!(enigo_key(NamedKey::ScrollLock).is_err());
             assert!(enigo_key(NamedKey::Pause).is_err());
@@ -3152,6 +3292,7 @@ mod tests {
             captured_width: 1280,
             captured_height: 800,
             n: 3,
+            captured_at: std::time::Instant::now(),
         };
         let win = WindowInfo {
             id: 5,
@@ -3188,6 +3329,7 @@ mod tests {
             captured_width: 2560,
             captured_height: 1600,
             n: 2,
+            captured_at: std::time::Instant::now(),
         };
         let win = WindowInfo {
             id: 11,
@@ -3302,6 +3444,7 @@ mod tests {
             out.contains("focused window \"Terminal\" (gnome-terminal)"),
             "{out}"
         );
+        assert!(out.contains("s ago"), "result states screenshot age: {out}");
         // A second call reuses the same screenshot.
         s.move_pointer(11, 21).expect("move again");
         assert_eq!(s.last_shot().map(|shot| shot.n), Some(1));
@@ -3516,6 +3659,50 @@ mod tests {
             vec![
                 InputEvent::KeyDown(NamedKey::Modifier(Modifier::Control)),
                 InputEvent::KeyUp(NamedKey::Modifier(Modifier::Control)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_release_failure_retries_once() {
+        // Calls: 0 = move, 1 = press, 2 = release (fails),
+        // 3 = release retry. The button must not stay down.
+        let input = FakeInputBackend::failing_at(2);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-click-release-retry",
+        );
+        s.click(10, 20, MouseButton::Left, 1)
+            .expect("release retry recovers the click");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::Move { x: 10, y: 20 },
+                InputEvent::Press(MouseButton::Left),
+                InputEvent::Release(MouseButton::Left),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_release_failure_retries_once() {
+        // Calls: 0 = c down, 1 = c up (fails), 2 = c up retry.
+        let input = FakeInputBackend::failing_at(1);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-key-release-retry",
+        );
+        s.press_key(&parse_key_chord("c").unwrap())
+            .expect("release retry recovers the key press");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::KeyDown(NamedKey::Char('c')),
+                InputEvent::KeyUp(NamedKey::Char('c')),
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -3742,10 +3929,13 @@ mod tests {
         assert!(!mark.destructive);
         // A different tool has a different signature: no merge.
         let mark = classify_computer_call(COMPUTER_CLICK, key);
-        assert_eq!(mark, ComputerMark::default());
-        // No focused window: the re-check passes and the label is
-        // "unknown".
-        assert!(check_computer_gate_mark(key, COMPUTER_TYPE, None).is_ok());
+        assert!(!mark.password && !mark.destructive);
+        // The password approval above covers window 42 only: with
+        // no window focused at runtime the re-check refuses, and
+        // the label for a missing session is "unknown".
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, None)
+            .expect_err("password approval must not float to no window");
+        assert!(err.contains("changed since approval"), "{err}");
         assert_eq!(
             focused_window_label("gate-merge-no-such-session"),
             "unknown"
@@ -3815,6 +4005,56 @@ mod tests {
             ..win.clone()
         };
         assert!(check_computer_gate_mark("gate-both-test", COMPUTER_CLICK, Some(&plain)).is_ok());
+    }
+
+    #[test]
+    fn gate_mark_refuses_when_focus_changes_after_password_approval() {
+        let key = "gate-focus-change-test";
+        let sign_in = WindowInfo {
+            id: 7,
+            title: "Sign in".to_string(),
+            app: "browser".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        seed_focused_window_for_test(key, sign_in.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key);
+        assert!(mark.password);
+        assert_eq!(mark.window_id, 7);
+        // Same window: the approval holds.
+        assert!(check_computer_gate_mark(key, COMPUTER_TYPE, Some(&sign_in)).is_ok());
+        // Focus moved to a plain window: approved password text
+        // must not land there.
+        let plain = WindowInfo {
+            id: 9,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            ..sign_in.clone()
+        };
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, Some(&plain))
+            .expect_err("focus change after password approval must refuse");
+        assert!(err.contains("changed since approval"), "{err}");
+        // Focus vanished: also refuse.
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, None)
+            .expect_err("vanished focus after password approval must refuse");
+        assert!(err.contains("changed since approval"), "{err}");
+        // A plain approval carries no window binding: focus may
+        // move between plain windows.
+        let key2 = "gate-focus-change-plain-test";
+        seed_focused_window_for_test(key2, plain.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key2);
+        assert!(!mark.password && !mark.destructive);
+        let other_plain = WindowInfo {
+            id: 12,
+            ..plain.clone()
+        };
+        assert!(
+            check_computer_gate_mark(key2, COMPUTER_TYPE, Some(&other_plain)).is_ok(),
+            "plain approval must not bind to one window"
+        );
     }
 
     #[cfg(target_os = "linux")]
