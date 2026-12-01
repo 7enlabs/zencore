@@ -2697,15 +2697,49 @@ fn wait_child_dead(pid: u32) {
     // child is ours, and tokio's orphan queue drops an already-reaped
     // child cleanly on ECHILD), and it makes the probe deterministic:
     // the next is_alive sees waitpid return -1 and reports dead.
-    for _ in 0..1000 {
+    // The ceiling is generous on purpose (#622): on a loaded machine
+    // the mock python child may not be scheduled for seconds after it
+    // has finished answering, so 5s fails a healthy child. It stays
+    // at the file's 30s TEST_TIMEOUT scale so a genuinely stuck child
+    // still fails here, with the waited time attached. A -1/ECHILD
+    // from waitpid also counts as dead: the liveness probe reaps
+    // zombies the same way, so the child may already have been
+    // reaped elsewhere by the time this polls.
+    const CEILING: Duration = Duration::from_secs(30);
+    let start = std::time::Instant::now();
+    loop {
         let mut status = 0;
         let ret = unsafe { libc::waitpid(pid as i32, &mut status, libc::WNOHANG) };
         if ret == pid as i32 {
-            return;
+            return; // Reaped by us: dead.
+        }
+        if ret == -1 {
+            // Already reaped elsewhere (the liveness probe in
+            // transport.rs reaps zombies the same way, so this is the
+            // normal outcome once the mock has exited): the child is
+            // dead, waitpid just has nothing left to reap. Confirm
+            // the pid is really gone, not a stale pid file, via
+            // kill(pid, 0): ESRCH means no such process.
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if err == Some(libc::ECHILD) {
+                let kr = unsafe { libc::kill(pid as i32, 0) };
+                if kr == -1
+                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                {
+                    return;
+                }
+            }
+            // EINTR, or the pid is alive under another parent: keep
+            // waiting for the ceiling.
+        }
+        if start.elapsed() >= CEILING {
+            panic!(
+                "mock child {pid} did not exit within {CEILING:?} (waited {:?})",
+                start.elapsed()
+            );
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    panic!("mock child {pid} did not exit within 5s");
 }
 
 #[tokio::test]
