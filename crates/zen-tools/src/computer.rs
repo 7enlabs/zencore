@@ -121,7 +121,14 @@ fn monitor_info(m: &xcap::Monitor) -> Result<MonitorInfo, String> {
 }
 
 #[cfg(not(target_env = "musl"))]
-fn window_info(w: &xcap::Window) -> Option<WindowInfo> {
+fn window_info_from(
+    id: Option<u32>,
+    title: String,
+    app: String,
+    geometry: (i32, i32, u32, u32),
+    focused: bool,
+) -> Option<WindowInfo> {
+    let (x, y, width, height) = geometry;
     // Per-field failures must never fail the whole list: a window whose
     // title is unreadable (xcap reads WM_NAME as COMPOUND_TEXT only,
     // so STRING-typed titles come back empty) still belongs in the
@@ -129,15 +136,54 @@ fn window_info(w: &xcap::Window) -> Option<WindowInfo> {
     // active", not an error. Only a window with no readable id is
     // skipped — without an id it cannot be captured or focused.
     Some(WindowInfo {
-        id: w.id().ok()?,
-        title: w.title().unwrap_or_default(),
-        app: w.app_name().unwrap_or_default(),
-        x: w.x().unwrap_or(0),
-        y: w.y().unwrap_or(0),
-        width: w.width().unwrap_or(0),
-        height: w.height().unwrap_or(0),
-        focused: w.is_focused().unwrap_or(false),
+        id: id?,
+        title,
+        app,
+        x,
+        y,
+        width,
+        height,
+        focused,
     })
+}
+
+/// Index of the monitor whose bounds hold the absolute-screen point
+/// (x, y), or `None` when the point is outside every monitor. Bounds
+/// are (x, y, width, height); a zero-size entry never matches.
+#[cfg(not(target_env = "musl"))]
+fn monitor_holding_origin(monitors: &[(i32, i32, u32, u32)], x: i32, y: i32) -> Option<usize> {
+    monitors.iter().position(|&(mx, my, mw, mh)| {
+        x >= mx && x < mx + mw as i32 && y >= my && y < my + mh as i32
+    })
+}
+
+/// Clamp an absolute-screen region to one monitor's bounds, returning
+/// monitor-relative (x, y, width, height). `None` when the clamped
+/// region is empty (xcap errors on out-of-bounds captures).
+#[cfg(not(target_env = "musl"))]
+fn clamp_region_to_monitor(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitor: (i32, i32, u32, u32),
+) -> Option<(u32, u32, u32, u32)> {
+    let (mx, my, mw, mh) = monitor;
+    let rx = (x - mx).max(0) as u32;
+    let ry = (y - my).max(0) as u32;
+    let rw = width.min(mw.saturating_sub(rx));
+    let rh = height.min(mh.saturating_sub(ry));
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    Some((rx, ry, rw, rh))
+}
+
+/// Index of the window with `window_id` in a list of per-window ids
+/// (`None` where a window's id was unreadable).
+#[cfg(not(target_env = "musl"))]
+fn window_index(ids: &[Option<u32>], window_id: u32) -> Option<usize> {
+    ids.iter().position(|id| *id == Some(window_id))
 }
 
 /// Production backend: xcap 0.9.11 (decision note Phase 0).
@@ -163,52 +209,62 @@ impl ScreenBackend for XcapScreenBackend {
     fn capture_region(&self, x: i32, y: i32, width: u32, height: u32) -> Result<RgbaImage, String> {
         let mons = xcap::Monitor::all().map_err(|e| format!("list monitors: {e}"))?;
         // The region is in absolute screen coordinates; find the monitor
-        // holding its origin, then capture relative to that monitor.
-        let m = mons
+        // holding its origin, then capture relative to that monitor. A
+        // monitor whose bounds are unreadable gets a zero-size sentinel
+        // that can never hold an origin.
+        let bounds: Vec<(i32, i32, u32, u32)> = mons
             .iter()
-            .find(|m| {
-                let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (m.x(), m.y(), m.width(), m.height()) else {
-                    return false;
-                };
-                x >= mx && x < mx + mw as i32 && y >= my && y < my + mh as i32
+            .map(|m| match (m.x(), m.y(), m.width(), m.height()) {
+                (Ok(mx), Ok(my), Ok(mw), Ok(mh)) => (mx, my, mw, mh),
+                _ => (0, 0, 0, 0),
             })
+            .collect();
+        let index = monitor_holding_origin(&bounds, x, y)
             .ok_or_else(|| format!("region origin ({x},{y}) is outside every monitor"))?;
-        let (mx, my, mw, mh) = (
-            m.x().map_err(|e| format!("monitor x: {e}"))?,
-            m.y().map_err(|e| format!("monitor y: {e}"))?,
-            m.width().map_err(|e| format!("monitor width: {e}"))?,
-            m.height().map_err(|e| format!("monitor height: {e}"))?,
-        );
-        // Clamp to the monitor bounds; xcap errors on out-of-bounds.
-        let rx = (x - mx).max(0) as u32;
-        let ry = (y - my).max(0) as u32;
-        let rw = width.min(mw.saturating_sub(rx));
-        let rh = height.min(mh.saturating_sub(ry));
-        if rw == 0 || rh == 0 {
-            return Err(format!(
-                "region ({x},{y} {width}x{height}) does not overlap monitor {} ({}x{} at {mx},{my})",
-                m.name().unwrap_or_else(|_| "?".to_string()),
-                mw,
-                mh
-            ));
-        }
+        let m = &mons[index];
+        let (mx, my, mw, mh) = bounds[index];
+        let (rx, ry, rw, rh) = clamp_region_to_monitor(x, y, width, height, (mx, my, mw, mh))
+            .ok_or_else(|| {
+                format!(
+                    "region ({x},{y} {width}x{height}) does not overlap monitor {} ({}x{} at {mx},{my})",
+                    m.name().unwrap_or_else(|_| "?".to_string()),
+                    mw,
+                    mh
+                )
+            })?;
         m.capture_region(rx, ry, rw, rh)
             .map_err(|e| format!("capture region ({x},{y} {width}x{height}): {e}"))
     }
 
     fn capture_window(&self, window_id: u32) -> Result<RgbaImage, String> {
         let wins = xcap::Window::all().map_err(|e| format!("list windows: {e}"))?;
-        let w = wins
-            .iter()
-            .find(|w| w.id().is_ok_and(|id| id == window_id))
+        let ids: Vec<Option<u32>> = wins.iter().map(|w| w.id().ok()).collect();
+        let index = window_index(&ids, window_id)
             .ok_or_else(|| format!("no window with id {window_id} ({} windows)", wins.len()))?;
-        w.capture_image()
+        wins[index]
+            .capture_image()
             .map_err(|e| format!("capture window {window_id}: {e}"))
     }
 
     fn windows(&self) -> Result<Vec<WindowInfo>, String> {
         let wins = xcap::Window::all().map_err(|e| format!("list windows: {e}"))?;
-        Ok(wins.iter().filter_map(window_info).collect())
+        Ok(wins
+            .iter()
+            .filter_map(|w| {
+                window_info_from(
+                    w.id().ok(),
+                    w.title().unwrap_or_default(),
+                    w.app_name().unwrap_or_default(),
+                    (
+                        w.x().unwrap_or(0),
+                        w.y().unwrap_or(0),
+                        w.width().unwrap_or(0),
+                        w.height().unwrap_or(0),
+                    ),
+                    w.is_focused().unwrap_or(false),
+                )
+            })
+            .collect())
     }
 }
 
@@ -918,6 +974,290 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn unavailable_backend_always_errors_with_the_musl_message() {
+        let b = UnavailableScreenBackend;
+        for err in [
+            b.monitors().expect_err("monitors must fail"),
+            b.capture_monitor(0).expect_err("capture_monitor must fail"),
+            b.capture_region(0, 0, 10, 10)
+                .expect_err("capture_region must fail"),
+            b.capture_window(1).expect_err("capture_window must fail"),
+            b.windows().expect_err("windows must fail"),
+        ] {
+            assert!(err.contains("not available"), "err: {err}");
+            assert!(err.contains("musl"), "err: {err}");
+        }
+        assert!(unavailable().contains("screen capture is not available"));
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn xcap_backend_error_paths_hold_without_a_display() {
+        let b = XcapScreenBackend;
+        // A real display lists at least one monitor; an empty list is
+        // the signature of a stubbed-out backend, and a headless run
+        // errors instead of listing.
+        if let Ok(mons) = b.monitors() {
+            assert!(!mons.is_empty(), "a display must list a monitor");
+        }
+        assert!(b.capture_monitor(usize::MAX).is_err());
+        assert!(b.capture_window(u32::MAX).is_err());
+        assert!(b.capture_region(10_000_000, 10_000_000, 10, 10).is_err());
+        // Headless CI (the mutants job) has no display server, so
+        // listing windows must error there; headed runs may list.
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            assert!(b.windows().is_err(), "headless windows() must error");
+        }
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn monitor_holding_origin_respects_boundaries() {
+        let mons = [(0, 0, 1280, 800), (1280, 0, 1024, 768)];
+        assert_eq!(monitor_holding_origin(&mons, 0, 0), Some(0));
+        assert_eq!(monitor_holding_origin(&mons, 1279, 799), Some(0));
+        assert_eq!(monitor_holding_origin(&mons, 1280, 0), Some(1));
+        assert_eq!(monitor_holding_origin(&mons, 2303, 767), Some(1));
+        assert_eq!(monitor_holding_origin(&mons, 2304, 0), None);
+        assert_eq!(monitor_holding_origin(&mons, 1280, 768), None);
+        assert_eq!(monitor_holding_origin(&mons, -1, 0), None);
+        assert_eq!(monitor_holding_origin(&mons, 0, -1), None);
+        assert_eq!(monitor_holding_origin(&[], 0, 0), None);
+        // Offset monitor: the origin must clear both the near edge
+        // (x >= mx) and the far edge (x < mx + mw).
+        let offset = [(100, 50, 1280, 800)];
+        assert_eq!(monitor_holding_origin(&offset, 100, 50), Some(0));
+        assert_eq!(monitor_holding_origin(&offset, 1379, 849), Some(0));
+        assert_eq!(monitor_holding_origin(&offset, 99, 50), None);
+        assert_eq!(monitor_holding_origin(&offset, 1380, 50), None);
+        assert_eq!(monitor_holding_origin(&offset, 100, 850), None);
+        // A zero-size sentinel (unreadable bounds) never matches.
+        let sentinel = [(0, 0, 0, 0), (0, 0, 1280, 800)];
+        assert_eq!(monitor_holding_origin(&sentinel, 0, 0), Some(1));
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn clamp_region_to_monitor_clamps_and_rejects_empty() {
+        // Interior region on an offset monitor.
+        assert_eq!(
+            clamp_region_to_monitor(200, 150, 10, 20, (100, 50, 1280, 800)),
+            Some((100, 100, 10, 20))
+        );
+        // Origin exactly at the monitor corner.
+        assert_eq!(
+            clamp_region_to_monitor(100, 50, 10, 20, (100, 50, 1280, 800)),
+            Some((0, 0, 10, 20))
+        );
+        // Overflow past the right and bottom edges clamps.
+        assert_eq!(
+            clamp_region_to_monitor(1300, 800, 500, 500, (100, 50, 1280, 800)),
+            Some((1200, 750, 80, 50))
+        );
+        // Origin on the far edge leaves no overlap.
+        assert_eq!(
+            clamp_region_to_monitor(1380, 50, 10, 10, (100, 50, 1280, 800)),
+            None
+        );
+        assert_eq!(
+            clamp_region_to_monitor(100, 850, 10, 10, (100, 50, 1280, 800)),
+            None
+        );
+        // Zero-size regions are empty.
+        assert_eq!(
+            clamp_region_to_monitor(100, 50, 0, 10, (100, 50, 1280, 800)),
+            None
+        );
+        assert_eq!(
+            clamp_region_to_monitor(100, 50, 10, 0, (100, 50, 1280, 800)),
+            None
+        );
+        assert_eq!(
+            clamp_region_to_monitor(100, 50, 0, 0, (100, 50, 1280, 800)),
+            None
+        );
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn window_index_finds_only_the_matching_id() {
+        let ids = [Some(11), None, Some(42)];
+        assert_eq!(window_index(&ids, 11), Some(0));
+        assert_eq!(window_index(&ids, 42), Some(2));
+        assert_eq!(window_index(&ids, 7), None);
+        assert_eq!(window_index(&[], 11), None);
+    }
+
+    #[cfg(not(target_env = "musl"))]
+    #[test]
+    fn window_info_from_keeps_fields_and_skips_id_less_windows() {
+        let info = window_info_from(
+            Some(7),
+            "title".to_string(),
+            "app".to_string(),
+            (10, 20, 300, 200),
+            true,
+        )
+        .expect("a window with an id is listed");
+        assert_eq!(info.id, 7);
+        assert_eq!(info.title, "title");
+        assert_eq!(info.app, "app");
+        assert_eq!(
+            (info.x, info.y, info.width, info.height),
+            (10, 20, 300, 200)
+        );
+        assert!(info.focused);
+        assert!(
+            window_info_from(None, String::new(), String::new(), (0, 0, 0, 0), false).is_none()
+        );
+    }
+
+    #[test]
+    fn primary_monitor_index_picks_the_primary_monitor() {
+        struct PrimaryFakeBackend {
+            monitors: Vec<MonitorInfo>,
+        }
+        impl ScreenBackend for PrimaryFakeBackend {
+            fn monitors(&self) -> Result<Vec<MonitorInfo>, String> {
+                Ok(self.monitors.clone())
+            }
+            fn capture_monitor(&self, index: usize) -> Result<RgbaImage, String> {
+                // Width encodes the index so the test can see which
+                // monitor the session picked.
+                Ok(RgbaImage::from_pixel(
+                    (index + 1) as u32,
+                    1,
+                    Rgba([1, 2, 3, 255]),
+                ))
+            }
+            fn capture_region(
+                &self,
+                _x: i32,
+                _y: i32,
+                _w: u32,
+                _h: u32,
+            ) -> Result<RgbaImage, String> {
+                Err("unused".to_string())
+            }
+            fn capture_window(&self, _window_id: u32) -> Result<RgbaImage, String> {
+                Err("unused".to_string())
+            }
+            fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+                Ok(Vec::new())
+            }
+        }
+        let backend = PrimaryFakeBackend {
+            monitors: vec![
+                MonitorInfo {
+                    id: 1,
+                    name: "left".to_string(),
+                    x: 0,
+                    y: 0,
+                    width: 800,
+                    height: 600,
+                    scale_factor: 1.0,
+                    primary: false,
+                },
+                MonitorInfo {
+                    id: 2,
+                    name: "main".to_string(),
+                    x: 800,
+                    y: 0,
+                    width: 1280,
+                    height: 800,
+                    scale_factor: 1.0,
+                    primary: true,
+                },
+            ],
+        };
+        let dir = tmpdir("primary-pick");
+        let mut s =
+            ComputerSession::new("primary-pick".to_string(), dir.clone(), Arc::new(backend));
+        let (_path, _size, w, _h) = s
+            .screenshot(ScreenshotTarget::FullScreen { monitor: None })
+            .expect("primary screenshot");
+        assert_eq!(w, 2, "the primary monitor is index 1");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No monitors at all is an error, not monitor 0.
+        let dir = tmpdir("primary-none");
+        let mut s = ComputerSession::new(
+            "primary-none".to_string(),
+            dir.clone(),
+            Arc::new(PrimaryFakeBackend {
+                monitors: Vec::new(),
+            }),
+        );
+        let err = s
+            .screenshot(ScreenshotTarget::FullScreen { monitor: None })
+            .expect_err("no monitors must fail");
+        assert!(err.contains("no monitors"), "err: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_key_returns_the_session_key() {
+        let (s, dir) = fake_session("key-check");
+        assert_eq!(s.session_key(), "fake-key-check");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_screenshot_args_reads_region_values() {
+        assert_eq!(
+            parse_screenshot_args(&json!({
+                "region": {"x": -5, "y": 7, "width": 10, "height": 20}
+            }))
+            .unwrap(),
+            ScreenshotTarget::Region {
+                x: -5,
+                y: 7,
+                width: 10,
+                height: 20
+            }
+        );
+        let err = parse_screenshot_args(&json!({
+            "region": {"y": 7, "width": 10, "height": 20}
+        }))
+        .expect_err("region without x must fail");
+        assert!(err.contains("region.x"), "err: {err}");
+        let err = parse_screenshot_args(&json!({
+            "region": {"x": "left", "y": 7, "width": 10, "height": 20}
+        }))
+        .expect_err("non-integer region.x must fail");
+        assert!(err.contains("region.x"), "err: {err}");
+        // Both dimensions zero is still an empty region.
+        let err = parse_screenshot_args(&json!({
+            "region": {"x": 0, "y": 0, "width": 0, "height": 0}
+        }))
+        .expect_err("zero-size region must fail");
+        assert!(err.contains("greater than 0"), "err: {err}");
+        let err = parse_screenshot_args(&json!({
+            "region": {"x": 0, "y": 0, "width": 10, "height": 0}
+        }))
+        .expect_err("zero-height region must fail");
+        assert!(err.contains("greater than 0"), "err: {err}");
+    }
+
+    #[test]
+    fn tool_descriptions_name_what_the_tools_do() {
+        assert!(
+            ComputerScreenshotTool
+                .description()
+                .contains("PNG screenshot"),
+            "description: {}",
+            ComputerScreenshotTool.description()
+        );
+        assert!(
+            ComputerWindowsTool
+                .description()
+                .contains("open desktop windows"),
+            "description: {}",
+            ComputerWindowsTool.description()
+        );
+    }
+
     // ------------------------------------------------------------------
     // Headed live tests. `#[ignore]`-gated: CI never runs them; run
     // manually on a headed machine with DISPLAY set, e.g.
@@ -938,6 +1278,7 @@ mod tests {
     }
 
     #[tokio::test]
+    // floor-guard: headed live test, needs a real X server via DISPLAY; CI covers the tools through the fake backend
     #[ignore = "headed: needs DISPLAY with a real X server"]
     async fn live_screenshot_is_valid_png_of_reported_size() {
         let display = headed_display();
@@ -974,6 +1315,7 @@ mod tests {
     }
 
     #[tokio::test]
+    // floor-guard: headed live test, needs a real window manager via DISPLAY; CI covers the tools through the fake backend
     #[ignore = "headed: needs DISPLAY with a real window manager"]
     async fn live_windows_contain_focused_window() {
         use std::process::{Command, Stdio};
@@ -1062,6 +1404,7 @@ mod tests {
     /// starts failing, the sandbox changed: re-measure Q6 and
     /// update the phase PR note.
     #[tokio::test]
+    // floor-guard: headed live test, measures the sandbox against a real X server via DISPLAY; cannot run headless in CI
     #[ignore = "headed: needs DISPLAY; measures the sandbox (Q6)"]
     #[cfg(target_os = "linux")]
     async fn live_sandbox_does_not_block_x11_socket() {
