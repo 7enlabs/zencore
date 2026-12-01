@@ -75,13 +75,32 @@ pub fn effective_context_window(explicit: Option<u64>, model: &str) -> u64 {
 /// Base URL of the free-model pool.
 pub const FREE_POOL_BASE_URL: &str = "https://openrouter.ai/api/v1";
 
-/// Canonical name of a catalog provider, matched case-insensitively:
+/// Canonical name of a provider, matched case-insensitively:
 /// provider names are user-facing (`/provider <name>`), so casing
-/// must not change the meaning. `None` for an unknown provider.
+/// must not change the meaning. The source of truth is the
+/// zen-agent provider registry (B-655): every provider it serves is
+/// accepted here, not just the free-pool gateway. `None` for an
+/// unknown provider.
 pub fn canonical_provider(name: &str) -> Option<&'static str> {
-    ["openrouter"]
+    let name = name.to_ascii_lowercase();
+    zen_agent::providers::provider_registry()
         .into_iter()
-        .find(|p| p.eq_ignore_ascii_case(name))
+        .find(|p| p.key == name)
+        .map(|p| p.key)
+}
+
+/// Provider names `--provider` accepts, in display order: ollama
+/// first (the local runtime), then every provider in the zen-agent
+/// registry (B-655). Used by the unknown-provider error so the list
+/// can never drift from what `canonical_provider` accepts.
+pub fn supported_provider_names() -> Vec<&'static str> {
+    let mut names = vec!["ollama"];
+    for info in zen_agent::providers::provider_registry() {
+        if info.key != "ollama" {
+            names.push(info.key);
+        }
+    }
+    names
 }
 
 /// Whether a model string requests auto mode, matched
@@ -158,26 +177,68 @@ pub fn invalid_model_message(model: &str, reason: &str) -> String {
 
 /// Base URL of the provider that serves a catalog entry. `None` means
 /// the current base URL stays.
+///
+/// The OpenAI-compatible endpoint wins when a provider has both: the
+/// CLI's default transport is OpenAI-compatible, and the Anthropic
+/// endpoint is only used by the Anthropic client. An Anthropic-only
+/// provider (today just `anthropic`) resolves to its Anthropic URL.
+/// A templated URL (today only cloudflare's `{ACCOUNT_ID}`) is
+/// returned as-is; callers that route to it must resolve the template
+/// first (see `provider_base_url_resolved`).
 pub fn provider_base_url(provider: &str) -> Option<&'static str> {
-    match canonical_provider(provider) {
-        Some("openrouter") => Some(FREE_POOL_BASE_URL),
-        _ => None,
-    }
+    let provider = canonical_provider(provider)?;
+    zen_agent::providers::find_provider(provider)
+        .and_then(|info| info.openai_base_url.or(info.anthropic_base_url))
+}
+
+/// Resolved base URL for a provider: the registry endpoint with any
+/// `{ACCOUNT_ID}` template filled from the environment. `None` when
+/// the provider is unknown or its template cannot be resolved
+/// (today only cloudflare needs `CLOUDFLARE_ACCOUNT_ID`).
+pub fn provider_base_url_resolved(provider: &str) -> Option<String> {
+    let base = provider_base_url(provider)?;
+    zen_agent::providers::resolve_url_template(base)
 }
 
 /// Service serving a base URL: the default base is the free pool.
 /// A custom base URL has no known provider, so catalog filtering
 /// must not exclude anything there (catalog by real provider).
+///
+/// Every registry endpoint maps back to its provider (B-655), so the
+/// key-required check and the auto-model routing see the provider
+/// instead of an unknown base URL. Two exceptions, both deliberate:
+/// ollama's local URL is NOT reverse-mapped — the ollama path routes
+/// it, and mapping it would change fallback filtering, the /btw
+/// fallback and the model list for local sessions; and a templated
+/// URL (cloudflare's `{ACCOUNT_ID}`) matches by its resolved shape
+/// (fixed prefix + suffix around the account id).
 pub fn provider_for_base_url(base_url: &str) -> Option<&'static str> {
     // A hand-set base URL often arrives with a trailing slash or
     // stray whitespace (copy-paste); normalize before comparing so
     // the provider is still recognized (bug hunt C F4).
     let base_url = base_url.trim().trim_end_matches('/');
-    if base_url == FREE_POOL_BASE_URL {
-        Some("openrouter")
-    } else {
-        None
+    for info in zen_agent::providers::provider_registry() {
+        if info.key == "ollama" {
+            continue;
+        }
+        for url in [info.openai_base_url, info.anthropic_base_url]
+            .into_iter()
+            .flatten()
+        {
+            if url == base_url {
+                return Some(info.key);
+            }
+            // A templated URL never appears on the wire: match the
+            // resolved shape (fixed prefix + suffix around the id).
+            if let Some((prefix, suffix)) = url.split_once("{ACCOUNT_ID}")
+                && base_url.starts_with(prefix)
+                && base_url.ends_with(suffix)
+            {
+                return Some(info.key);
+            }
+        }
     }
+    None
 }
 
 /// Catalog entries the provider really serves, in catalog order.
@@ -196,12 +257,11 @@ pub fn provider_default_model(provider: &str) -> Option<&'static CatalogModel> {
 }
 
 /// Environment variable holding the provider's API key. `None` means
-/// keep the key the session already uses.
+/// keep the key the session already uses. Resolved from the
+/// zen-agent registry (B-655): each provider names its own key env.
 pub fn provider_api_key_env(provider: &str) -> Option<&'static str> {
-    match canonical_provider(provider) {
-        Some("openrouter") => Some("OPENROUTER_API_KEY"),
-        _ => None,
-    }
+    let provider = canonical_provider(provider)?;
+    zen_agent::providers::find_provider(provider).and_then(|info| info.api_key_env)
 }
 
 struct ProbeTask {
@@ -1895,6 +1955,117 @@ mod tests {
             provider_api_key_env("OpenRouter"),
             Some("OPENROUTER_API_KEY")
         );
+    }
+
+    #[test]
+    fn canonical_provider_accepts_every_registry_provider() {
+        // B-655: the CLI rejected every provider except openrouter even
+        // though the zen-agent registry already serves them.
+        for info in zen_agent::providers::provider_registry() {
+            assert_eq!(
+                canonical_provider(info.key),
+                Some(info.key),
+                "provider {}",
+                info.key
+            );
+            assert_eq!(
+                canonical_provider(&info.key.to_ascii_uppercase()),
+                Some(info.key),
+                "provider {} (upper case)",
+                info.key
+            );
+        }
+        assert_eq!(canonical_provider("experientiallabs"), None);
+        assert_eq!(canonical_provider("unknown-provider"), None);
+    }
+
+    #[test]
+    fn registry_providers_resolve_key_env_and_base_url() {
+        // B-655: each registry provider resolves its own key env and
+        // base URL (OpenAI-compatible endpoint first, Anthropic-only
+        // providers fall back to their Anthropic endpoint).
+        for info in zen_agent::providers::provider_registry() {
+            assert_eq!(
+                provider_api_key_env(info.key),
+                info.api_key_env,
+                "key env {}",
+                info.key
+            );
+            let expected = info.openai_base_url.or(info.anthropic_base_url);
+            assert_eq!(
+                provider_base_url(info.key),
+                expected,
+                "base url {}",
+                info.key
+            );
+        }
+        assert_eq!(provider_base_url("experientiallabs"), None);
+        assert_eq!(provider_api_key_env("experientiallabs"), None);
+    }
+
+    #[test]
+    fn provider_for_base_url_round_trips_registry_urls() {
+        // B-655: every registry endpoint maps back to its provider, so
+        // the key-required check and the auto-model routing see the
+        // provider instead of an unknown base URL. Two providers may
+        // share one endpoint (gemini is an alias of google): the
+        // first provider in registry order wins the reverse mapping.
+        let registry = zen_agent::providers::provider_registry();
+        let first_for_url = |url: &str| {
+            registry
+                .iter()
+                .find(|p| {
+                    [p.openai_base_url, p.anthropic_base_url]
+                        .into_iter()
+                        .flatten()
+                        .any(|u| u == url)
+                })
+                .map(|p| p.key)
+        };
+        for info in &registry {
+            if info.key == "ollama" {
+                // Deliberate: ollama's local URL is NOT reverse-mapped
+                // (see provider_for_base_url) - the ollama path routes
+                // it, and mapping it would change fallback filtering,
+                // the /btw fallback and the model list for local
+                // sessions. Its forward mapping is covered by
+                // registry_providers_resolve_key_env_and_base_url.
+                continue;
+            }
+            for url in [info.openai_base_url, info.anthropic_base_url]
+                .into_iter()
+                .flatten()
+            {
+                if url.contains("{ACCOUNT_ID}") {
+                    // The template never appears on the wire; the
+                    // resolved URL must still map back to the provider.
+                    let resolved = url.replace("{ACCOUNT_ID}", "0123456789abcdef0123456789abcdef");
+                    assert_eq!(
+                        provider_for_base_url(&resolved),
+                        first_for_url(url),
+                        "resolved {url}"
+                    );
+                } else {
+                    assert_eq!(provider_for_base_url(url), first_for_url(url), "base {url}");
+                }
+            }
+        }
+        assert_eq!(provider_for_base_url("https://example.invalid/v1"), None);
+    }
+
+    #[test]
+    fn supported_provider_names_lists_ollama_then_registry() {
+        // B-655: the --provider error lists every provider the CLI
+        // accepts, ollama first (the local runtime), then the registry.
+        let names = supported_provider_names();
+        assert_eq!(names[0], "ollama");
+        for info in zen_agent::providers::provider_registry() {
+            assert!(names.contains(&info.key), "missing {}", info.key);
+        }
+        let mut deduped = names.clone();
+        deduped.sort_unstable();
+        deduped.dedup();
+        assert_eq!(deduped.len(), names.len(), "no duplicates: {names:?}");
     }
 
     #[test]
