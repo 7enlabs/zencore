@@ -755,3 +755,11 @@ Pull requests get one free-model review comment from PR Agent (Route A, config i
 fallbacks across providers, auto-approval off, fail-closed when no free model
 answers. Runs on PR opened, reopened, and ready for review only (no synchronize),
 see `.github/workflows/pr-agent-pilot.yml`.
+
+## Contributing
+
+ZenCore is MIT-licensed open source and welcomes community contributions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for how to fork, open a pull
+request, and sign off your commits (DCO, no CLA), and
+[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for the standards we hold each
+other to.
