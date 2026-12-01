@@ -137,6 +137,21 @@ stage** — no OS hits that rule, but Linux/Wayland input is portal-gated, not s
 - The Xvfb pointer quirk above means headless "live" tests on the box can only assert
   within-process read-backs and effects, never cross-process pointer state.
 
+
+## Phase 1 correction (2026-12-01)
+
+Measured while implementing Phase 1 (branch `dev/phase1-computer-use-observe`):
+- Bare Xvfb: `Window::all()` errors as the spike found.
+- Xvfb + xfwm4: `Window::all()` returns `Ok([])` — xfwm4 publishes
+  `_NET_CLIENT_LIST` but not `_NET_CLIENT_LIST_STACKING` on this
+  setup, so xcap silently finds nothing. Headed tests must not use
+  xfwm4 here.
+- Xvfb + openbox: `Window::all()` works. One xcap quirk remains:
+  `title()` reads `WM_NAME` as `COMPOUND_TEXT` only, so windows whose
+  `WM_NAME` is type `STRING` (e.g. xmessage) report an empty title;
+  `app`, geometry and `focused` are correct. Phase 1 tolerates
+  per-field failures instead of failing the whole list.
+
 ## Open items (not decided here)
 
 - Q6 (sandbox): **not measured in this spike**. Phase 1 must test whether the Linux

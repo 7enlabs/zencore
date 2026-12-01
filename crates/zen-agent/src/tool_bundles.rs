@@ -62,6 +62,9 @@ pub fn tool_phase(name: &str) -> Option<ToolPhase> {
             Some(ToolPhase::Read)
         }
         "browser_click" | "browser_type" => Some(ToolPhase::Exec),
+        // Computer-use tools (stage 2 Phase 1): both observe tools
+        // are read-only.
+        "computer_screenshot" | "computer_windows" => Some(ToolPhase::Read),
         // LSP navigation tools are genuinely read-only.
         "goto_definition" | "hover" | "find_references" | "diagnostics" => Some(ToolPhase::Read),
         // MCP tools have no per-tool read-only flag visible here:
@@ -153,11 +156,15 @@ impl FromStr for ToolBundle {
 // Core keeps a fixed deferred stub for each of the six new tools, so
 // trimming descriptions cannot bring it back under 1000; Read holds all
 // four browser read-phase tools.
+// Raised 2026-12-01 (computer-use stage 2, Phase 1): two observe
+// tools (computer_screenshot 206 tokens, computer_windows 62) joined
+// the Read phase; measured totals Core 1,107 / Read 2,045 / Exec
+// 1,556, each plus a small buffer. Write (1,403) still fits.
 pub const SCHEMA_TOKEN_BUDGETS: &[(ToolBundle, u64)] = &[
-    (ToolBundle::Core, 1_010),
-    (ToolBundle::Read, 1_800),
+    (ToolBundle::Core, 1_120),
+    (ToolBundle::Read, 2_060),
     (ToolBundle::Write, 1_500),
-    (ToolBundle::Exec, 1_500),
+    (ToolBundle::Exec, 1_570),
 ];
 
 pub fn deferred_stub(name: &str) -> ToolDefinition {
@@ -328,6 +335,8 @@ mod tests {
         assert_eq!(tool_phase("find_references"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("diagnostics"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_navigate"), Some(ToolPhase::Read));
+        assert_eq!(tool_phase("computer_screenshot"), Some(ToolPhase::Read));
+        assert_eq!(tool_phase("computer_windows"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_content"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_screenshot"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_wait"), Some(ToolPhase::Read));

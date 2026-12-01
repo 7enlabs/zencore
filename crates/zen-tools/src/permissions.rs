@@ -25,6 +25,9 @@ pub fn tool_is_read_only(name: &str) -> bool {
             | crate::browser::BROWSER_CONTENT
             | crate::browser::BROWSER_SCREENSHOT
             | crate::browser::BROWSER_WAIT
+            // Computer-use (stage 2 Phase 1): both observe tools.
+            | crate::computer::COMPUTER_SCREENSHOT
+            | crate::computer::COMPUTER_WINDOWS
     )
 }
 
@@ -871,6 +874,20 @@ impl RulePermissions {
                     );
                 }
             }
+        }
+
+        // 2c. Computer-use tools (stage 2 Phase 1): Plan blocks
+        // every computer tool, read-only included — the same
+        // carve-out as the browser tools above. AskAll is handled
+        // by the general gate below (read-only tools ask there).
+        if crate::computer::is_computer_tool(tool_name) && mode == PermissionMode::Plan {
+            return (
+                PermissionDecision::Deny("plan mode: computer tools are not available".into()),
+                GateInfo {
+                    bucket: GateBucket::Denied,
+                    reason_code: "mode.plan.computer".into(),
+                },
+            );
         }
 
         // 3. Plan mode: only read-only tools run.
@@ -2922,6 +2939,51 @@ mod permission_tests {
         ] {
             let d = p.check(tool, &browser_input(tool), tool_is_read_only(tool), &ctx);
             assert!(is_ask(&d), "{tool}: expected Ask, got {d:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Computer-use (stage 2 Phase 1): the two observe tools are
+    // read-only, but Plan blocks them like the browser tools, and
+    // AskAll asks.
+    #[test]
+    fn computer_tool_classification() {
+        assert!(tool_is_read_only("computer_screenshot"));
+        assert!(tool_is_read_only("computer_windows"));
+        assert!(crate::computer::is_computer_tool("computer_screenshot"));
+        assert!(crate::computer::is_computer_tool("computer_windows"));
+        assert!(!crate::computer::is_computer_tool("browser_screenshot"));
+    }
+
+    #[test]
+    fn computer_plan_mode_denies_both_tools() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Plan, &[], &[], &[]);
+        for tool in ["computer_screenshot", "computer_windows"] {
+            let d = p.check(tool, &browser_input(tool), true, &ctx);
+            assert!(is_deny(&d), "{tool}: expected Deny, got {d:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_ask_all_asks_both_tools() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::AskAll, &[], &[], &[]);
+        for tool in ["computer_screenshot", "computer_windows"] {
+            let d = p.check(tool, &browser_input(tool), true, &ctx);
+            assert!(is_ask(&d), "{tool}: expected Ask, got {d:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_read_only_tools_allow_in_default() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Default, &[], &[], &[]);
+        for tool in ["computer_screenshot", "computer_windows"] {
+            let d = p.check(tool, &browser_input(tool), true, &ctx);
+            assert!(is_allow(&d), "{tool}: expected Allow, got {d:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2269,6 +2269,8 @@ pub fn builtin_tools() -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(crate::browser::BrowserWaitTool),
         std::sync::Arc::new(crate::browser::BrowserClickTool),
         std::sync::Arc::new(crate::browser::BrowserTypeTool),
+        std::sync::Arc::new(crate::computer::ComputerScreenshotTool),
+        std::sync::Arc::new(crate::computer::ComputerWindowsTool),
         std::sync::Arc::new(TodoWriteTool),
     ]
 }
@@ -2783,6 +2785,8 @@ mod tests {
                 "browser_wait",
                 "browser_click",
                 "browser_type",
+                "computer_screenshot",
+                "computer_windows",
                 "TodoWrite"
             ]
         );
@@ -2801,6 +2805,8 @@ mod tests {
                 && readonly("browser_content")
                 && readonly("browser_screenshot")
                 && readonly("browser_wait")
+                && readonly("computer_screenshot")
+                && readonly("computer_windows")
         );
         assert!(
             !readonly("Write")
