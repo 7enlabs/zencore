@@ -2,6 +2,8 @@ mod common;
 
 use common::*;
 
+use chrono::{Duration, Utc};
+
 // Issue #281 follow-up: kill 5 `delete !` mutants in the dry-run previews.
 // Every mutant below removes one `!`: three flip `if !quiet` (the preview
 // prints only when quiet) and two flip a name filter (the previewed skill
@@ -89,6 +91,11 @@ fn secret_approve_dry_run_prints_unless_quiet() {
     ]);
     assert_eq!(code, 0, "stderr: {err}");
 
+    // `until` must be future but within the 30-day registry default
+    // (secret.rs D2); a fixed date rots, so derive it from now.
+    let until = (Utc::now() + Duration::days(7))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let (out, err, code) = run(&[
         "secret",
         "request",
@@ -99,7 +106,7 @@ fn secret_approve_dry_run_prints_unless_quiet() {
         "--scope",
         "task:DS-7",
         "--until",
-        "2026-12-01T00:00:00Z",
+        &until,
         "--seat",
         "zc-developer",
     ]);
