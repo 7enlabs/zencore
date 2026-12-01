@@ -2805,14 +2805,27 @@ async fn kill_terminates_the_child_process() {
     }
 }
 
-/// Process state from /proc/<pid>/stat: None once the pid is gone
-/// (reaped), Some('Z') while it is a zombie, Some('R'/'S'/...) while
-/// it is still alive. Unix only; the #409 tests are gated on it.
+/// Whether `pid` still names a process entry, via `kill(pid, 0)`
+/// (signal 0 only performs error checking, no signal is sent).
+/// Portable across Unix: unlike reading /proc/<pid>/stat it works on
+/// macOS, which has no /proc, so the #409 tests no longer fail there
+/// before kill. A zombie still answers "exists" - kill(pid, 0)
+/// succeeds on a zombie - so a child kill() failed to reap keeps
+/// this true and the caller's timeout fails the test, preserving the
+/// #409 mutant coverage (only the failure is slower and less
+/// specific than the old immediate "is a zombie" panic).
+/// ESRCH means the pid is gone (reaped); any other error (e.g.
+/// EPERM: the pid exists but we may not signal it) still means it
+/// exists.
 #[cfg(unix)]
-fn proc_state(pid: u32) -> Option<char> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(") ")?.1;
-    after_comm.split_whitespace().next()?.chars().next()
+fn process_exists(pid: u32) -> bool {
+    // SAFETY: kill with signal 0 sends no signal; the return value
+    // and errno are the only observable effects.
+    let ret = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if ret == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 /// Mock server that spawns a `sleep 60` grandchild in its own process
@@ -2915,12 +2928,15 @@ async fn kill_reaps_the_child_process() {
     // Issue #409: kill() only called start_kill() and never waited on
     // the child, so the killed server stayed a zombie (defunct) until
     // the zen process exited. After kill returns, the pid must be gone
-    // from /proc - reaped - not lingering as 'Z'. The check reads
-    // /proc directly: is_alive() would reap a zombie itself through
-    // try_wait and hide the bug. The test runs on a current-thread
-    // runtime on purpose: on a multi-thread runtime tokio's orphan
-    // queue reaps the dropped child on another worker while kill()
-    // blocks spawning the `kill` binary, which would hide the bug.
+    // - reaped - not lingering as a zombie. The check uses
+    // kill(pid, 0) instead of reading /proc, which does not exist on
+    // macOS: is_alive() would reap a zombie itself through try_wait
+    // and hide the bug, and a zombie still answers kill(pid, 0), so
+    // an unreaped child fails this test via the timeout below. The
+    // test runs on a current-thread runtime on purpose: on a
+    // multi-thread runtime tokio's orphan queue reaps the dropped
+    // child on another worker while kill() blocks spawning the `kill`
+    // binary, which would hide the bug.
     let Some(setup) = mock_setup() else {
         eprintln!("SKIP: python3 not found");
         return;
@@ -2929,28 +2945,20 @@ async fn kill_reaps_the_child_process() {
     assert!(conn.is_alive(), "the server must be alive before kill");
     let pid = conn.child_pid().expect("child pid must be known");
     assert!(
-        proc_state(pid).is_some(),
-        "server pid {pid} must exist in /proc before kill"
-    );
-    assert_ne!(
-        proc_state(pid),
-        Some('Z'),
-        "server must not be a zombie before kill"
+        process_exists(pid),
+        "server pid {pid} must exist before kill"
     );
     conn.kill().await;
     let start = Instant::now();
     loop {
-        match proc_state(pid) {
-            None => return,
-            Some('Z') => panic!("killed LSP child {pid} is a zombie (never reaped)"),
-            Some(_) => {
-                assert!(
-                    start.elapsed() < Duration::from_secs(5),
-                    "killed LSP child {pid} is still running"
-                );
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+        if !process_exists(pid) {
+            return;
         }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "killed LSP child {pid} is still running or was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
@@ -2970,8 +2978,8 @@ async fn kill_kills_the_child_process_group() {
     assert!(conn.is_alive(), "the server must be alive before kill");
     let pid = conn.child_pid().expect("child pid must be known");
     assert!(
-        proc_state(pid).is_some(),
-        "server pid {pid} must exist in /proc before kill"
+        process_exists(pid),
+        "server pid {pid} must exist before kill"
     );
     let gc_pid: u32 = {
         let start = Instant::now();
@@ -2991,8 +2999,8 @@ async fn kill_kills_the_child_process_group() {
     conn.kill().await;
     let start = Instant::now();
     loop {
-        let server_gone = proc_state(pid).is_none();
-        let grandchild_gone = proc_state(gc_pid).is_none();
+        let server_gone = !process_exists(pid);
+        let grandchild_gone = !process_exists(gc_pid);
         if server_gone && grandchild_gone {
             return;
         }
