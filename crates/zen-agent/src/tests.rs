@@ -2147,14 +2147,49 @@ impl Tool for SlowTool {
         ToolOutput::ok("slow done")
     }
 }
+/// Tool that runs until the test releases it, so the heartbeat test
+/// does not depend on wall-clock timing (#622): the tool cannot
+/// return before the test has seen a heartbeat, and if the release
+/// sender is dropped the wait ends at once instead of hanging.
+struct GatedTool {
+    release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+}
+
+#[async_trait::async_trait]
+impl Tool for GatedTool {
+    fn name(&self) -> &str {
+        "Slow"
+    }
+    fn description(&self) -> &str {
+        "slow-until-released fake tool"
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({ "type": "object" })
+    }
+    fn is_read_only(&self) -> bool {
+        true
+    }
+    async fn call(&self, _args: Value, _ctx: &ToolContext) -> ToolOutput {
+        // Take the receiver in its own statement: the std MutexGuard
+        // is !Send and must not be held across the await below.
+        let rx = self.release.lock().unwrap().take();
+        if let Some(rx) = rx {
+            let _ = rx.await;
+        }
+        ToolOutput::ok("slow done")
+    }
+}
 
 #[tokio::test]
 async fn tool_progress_heartbeat_emitted_for_slow_tool() {
     use crate::agent::run_tool_with_heartbeat;
     let sink = Arc::new(CollectSink::default());
-    let tool: Arc<dyn Tool> = Arc::new(SlowTool { delay_ms: 250 });
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let tool: Arc<dyn Tool> = Arc::new(GatedTool {
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
     let ctx = temp_ctx();
-    let out = run_tool_with_heartbeat(
+    let run = tokio::spawn(run_tool_with_heartbeat(
         tool,
         json!({}),
         ctx,
@@ -2163,8 +2198,30 @@ async fn tool_progress_heartbeat_emitted_for_slow_tool() {
         "call_slow_1".into(),
         "Slow".into(),
         std::time::Duration::from_millis(50),
-    )
-    .await;
+    ));
+    // Wait until at least two heartbeats have been observed, then
+    // release the tool: the event must precede the return by
+    // construction, not by a 250ms-vs-50ms race (#622). The 30s bound
+    // is only a safety net against a hang, not a timing assertion.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let n = sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolProgress { .. }))
+            .count();
+        if n >= 2 {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("no heartbeat within 30s");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let _ = release_tx.send(());
+    let out = run.await.expect("heartbeat run task");
     assert_eq!(out.content, "slow done");
     let events = sink.events.lock().unwrap();
     let progress: Vec<_> = events

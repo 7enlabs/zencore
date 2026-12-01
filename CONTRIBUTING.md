@@ -26,6 +26,14 @@ the process and expectations.
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace
    ```
+
+On a small machine (4 vCPU or less) some tests are load-sensitive
+by design (#622): if a run goes red on one timing test and green
+on a rerun, rerun with fewer test threads before investigating
+the code:
+   ```bash
+   cargo test --workspace -- --test-threads=4
+   ```
 6. Merge strategy: squash. Delete the branch after merge.
 
 ## Code Standards
