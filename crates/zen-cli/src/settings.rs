@@ -829,8 +829,8 @@ pub fn resolve_config_with_home(
 
     // Issue #284: --provider used to accept only "ollama" and reject the
     // provider the binary actually uses by default. Validate against the
-    // real set instead: ollama (local runtime) plus every catalog provider
-    // (models::canonical_provider, today just openrouter). Provider names
+    // real set instead: ollama (local runtime) plus every provider in
+    // the zen-agent registry (models::canonical_provider). Provider names
     // are user-facing, so casing must not change the meaning: normalize
     // to the canonical name first, so "OpenRouter"/"Ollama" work too.
     let provider = cli
@@ -850,29 +850,44 @@ pub fn resolve_config_with_home(
         && p != "ollama"
         && crate::models::canonical_provider(p).is_none()
     {
-        anyhow::bail!("unknown --provider '{p}' (supported providers: ollama, openrouter)");
+        anyhow::bail!(
+            "unknown --provider '{p}' (supported providers: {})",
+            crate::models::supported_provider_names().join(", ")
+        );
     }
     let base_url_explicit = cli.base_url.is_some()
         || std::env::var("ZEN_BASE_URL")
             .map(|v| !v.is_empty())
             .unwrap_or(false)
         || merged.base_url.as_deref().is_some_and(|s| !s.is_empty());
-    // --provider openrouter routes to the free pool unless the base URL
-    // was set explicitly (mirrors the ollama path below); the key comes
-    // from OPENROUTER_API_KEY, or none when it is unset.
-    let (base_url, api_key) = if provider
-        .as_deref()
-        .is_some_and(|p| crate::models::canonical_provider(p) == Some("openrouter"))
-        && !base_url_explicit
-    {
-        (
-            crate::models::FREE_POOL_BASE_URL.to_string(),
-            crate::models::provider_api_key_env("openrouter")
-                .and_then(|e| std::env::var(e).ok())
-                .filter(|v| !v.is_empty()),
-        )
-    } else {
-        (base_url, api_key)
+    // --provider <name> routes to that provider's endpoint unless the
+    // base URL was set explicitly (mirrors the ollama path below); the
+    // key comes from the provider's key env, or none when it is unset
+    // (B-655: openrouter used to be the only provider with a route
+    // here, so every other registry provider was accepted by the gate
+    // above and then silently sent to the default gateway).
+    // Ollama is excluded: apply_ollama_routing below owns its route.
+    let (base_url, api_key) = match provider.as_deref() {
+        Some(p)
+            if p != "ollama"
+                && crate::models::canonical_provider(p).is_some()
+                && !base_url_explicit =>
+        {
+            let Some(url) = crate::models::provider_base_url_resolved(p) else {
+                // Today only cloudflare's endpoint is a template, and
+                // it needs CLOUDFLARE_ACCOUNT_ID (issue #346).
+                anyhow::bail!(
+                    "provider '{p}' cannot resolve its endpoint URL: CLOUDFLARE_ACCOUNT_ID is not set, empty, or not a valid 32-character hex account ID"
+                );
+            };
+            (
+                url,
+                crate::models::provider_api_key_env(p)
+                    .and_then(|e| std::env::var(e).ok())
+                    .filter(|v| !v.is_empty()),
+            )
+        }
+        _ => (base_url, api_key),
     };
     let (model, base_url, api_key, ollama) = crate::ollama::apply_ollama_routing(
         provider.as_deref() == Some("ollama"),
@@ -2530,19 +2545,143 @@ mod tests {
     fn removed_provider_rejected_with_real_list() {
         let _env = env_lock();
         let _ollama_env = clear_ollama_env();
-        // experientiallabs is gone since #289; anthropic/openai were
-        // never catalog providers; "wat" never was one.
-        for name in ["experientiallabs", "anthropic", "openai", "wat"] {
+        // experientiallabs is gone since #289; "wat" never was a
+        // provider. anthropic/openai are registry providers since
+        // B-655 and must be accepted, not rejected.
+        for name in ["experientiallabs", "wat"] {
             let mut cli = base_cli();
             cli.provider = Some(name.into());
             let err = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap_err();
             assert!(
                 err.to_string().contains(&format!(
-                    "unknown --provider '{name}' (supported providers: ollama, openrouter)"
+                    "unknown --provider '{name}' (supported providers: {})",
+                    crate::models::supported_provider_names().join(", ")
                 )),
                 "unexpected: {err}"
             );
         }
+    }
+
+    #[test]
+    fn provider_anthropic_accepted_with_env_key() {
+        // B-655 acceptance: `zen --provider anthropic` resolves to the
+        // Anthropic endpoint and reads its key from ANTHROPIC_API_KEY.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let mut cli = base_cli();
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-test"));
+    }
+
+    #[test]
+    fn provider_anthropic_accepted_without_key() {
+        // Without the key the provider is still accepted (the missing
+        // key is an auth failure at require_api_key_for_route time,
+        // not a validation error at --provider time).
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::remove("ANTHROPIC_API_KEY");
+        let mut cli = base_cli();
+        cli.provider = Some("Anthropic".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key, None);
+    }
+
+    #[test]
+    fn provider_explicit_base_url_wins_over_registry() {
+        // B-655: an explicit base URL (--base-url flag) beats the
+        // provider's registry endpoint. Kills the mutants in the
+        // routing guard: the base_url_explicit disjunction, the
+        // guard itself, and both conjunctions. Note the provider key
+        // is NOT read here: with an explicit base URL the registry
+        // branch is skipped entirely, so the key stays whatever the
+        // model/config resolution produced (none in this test).
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let mut cli = base_cli();
+        cli.provider = Some("anthropic".into());
+        cli.base_url = Some("https://gateway.internal/v1".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://gateway.internal/v1");
+        assert_eq!(cfg.api_key, None);
+    }
+
+    #[test]
+    fn provider_empty_zen_base_url_env_is_not_explicit() {
+        // B-655: an empty ZEN_BASE_URL does not count as an explicit
+        // base URL, so --provider still routes to the registry
+        // endpoint. Kills the mutant that drops the emptiness check
+        // on the ZEN_BASE_URL leg of base_url_explicit.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let _zen_base = EnvGuard::set("ZEN_BASE_URL", "");
+        let mut cli = base_cli();
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-test"));
+    }
+
+    #[test]
+    fn provider_settings_base_url_wins_over_registry() {
+        // B-655: a base URL from the settings file also counts as
+        // explicit and beats the provider's registry endpoint. Kills
+        // the mutant that turns the merged-settings leg of the
+        // base_url_explicit disjunction into a conjunction (with
+        // only the settings URL set, the mutant makes the explicit
+        // check false and the registry branch overwrites it).
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let home = std::env::temp_dir().join(format!("zen_cfg_prov_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let dir = std::env::temp_dir().join(format!("zen_cfg_prov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".zen")).unwrap();
+        fs::write(
+            dir.join(".zen/settings.json"),
+            r#"{"baseUrl": "https://settings.internal/v1"}"#,
+        )
+        .unwrap();
+        let mut cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(cfg.base_url, "https://settings.internal/v1");
+    }
+
+    #[test]
+    fn provider_empty_settings_base_url_is_not_explicit() {
+        // B-655: an empty baseUrl in the settings file does not count
+        // as explicit, so --provider still routes to the registry
+        // endpoint. Kills the mutant that drops the emptiness check
+        // on the merged-settings leg of base_url_explicit.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
+        let home =
+            std::env::temp_dir().join(format!("zen_cfg_prov_empty_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let dir = std::env::temp_dir().join(format!("zen_cfg_prov_empty_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".zen")).unwrap();
+        fs::write(dir.join(".zen/settings.json"), r#"{"baseUrl": ""}"#).unwrap();
+        let mut cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
+        cli.provider = Some("anthropic".into());
+        let cfg = resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&home);
+        assert_eq!(cfg.base_url, "https://api.anthropic.com");
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-ant-test"));
     }
 
     #[test]
