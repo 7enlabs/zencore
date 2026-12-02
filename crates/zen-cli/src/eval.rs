@@ -821,14 +821,32 @@ pub fn ledger_trend_markdown(
 /// then compares hashes only in practice, because every
 /// record shares the same unknown head.
 pub fn current_git_head() -> String {
-    std::process::Command::new("git")
+    match std::process::Command::new("git")
         .args(["rev-parse", "HEAD"])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string())
+    {
+        Ok(out) => git_head_from_rev_parse(out.status.success(), &out.stdout),
+        Err(_) => "unknown".to_string(),
+    }
+}
+
+/// Pure core of `current_git_head`: a successful rev-parse with a
+/// non-empty head yields the trimmed head; anything else (failed
+/// command, empty output) yields "unknown". Kept pure so the
+/// empty-output guard is testable without an ambient git work
+/// tree: mutation sandboxes copy sources without `.git`, where an
+/// ambient-git test cannot kill the delete-`!` mutant on the
+/// empty check (CI mutants shard 4 on PR #679, head 89edc6b).
+pub fn git_head_from_rev_parse(success: bool, stdout: &[u8]) -> String {
+    if !success {
+        return "unknown".to_string();
+    }
+    let head = String::from_utf8_lossy(stdout).trim().to_string();
+    if head.is_empty() {
+        "unknown".to_string()
+    } else {
+        head
+    }
 }
 
 /// Mock gate: both the development set and the held-out set
@@ -2638,6 +2656,26 @@ mod tests {
             }
             _ => assert_eq!(head, "unknown"),
         }
+    }
+
+    #[test]
+    fn git_head_from_rev_parse_keeps_a_real_head() {
+        let sha = "0dbd10472583541f8b739edc850918e817005ef3";
+        assert_eq!(
+            git_head_from_rev_parse(true, format!("{sha}\n").as_bytes()),
+            sha
+        );
+        assert_eq!(git_head_from_rev_parse(true, sha.as_bytes()), sha);
+    }
+
+    #[test]
+    fn git_head_from_rev_parse_rejects_empty_or_failed_output() {
+        assert_eq!(git_head_from_rev_parse(true, b""), "unknown");
+        assert_eq!(git_head_from_rev_parse(true, b"  \n"), "unknown");
+        assert_eq!(
+            git_head_from_rev_parse(false, b"0dbd10472583541f8b739edc850918e817005ef3\n"),
+            "unknown"
+        );
     }
 
     #[test]
