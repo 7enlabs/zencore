@@ -768,13 +768,34 @@ fn short_error(msg: &str) -> String {
     s
 }
 
+/// True when `msg` carries `code` as a standalone status token: the
+/// characters around the match must not be alphanumeric, so "4010",
+/// "1401" and ids like "gpt-401x" do not count as a 401 status.
+fn contains_status_code(msg: &str, code: &str) -> bool {
+    msg.match_indices(code).any(|(i, _)| {
+        let before_ok = msg[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = msg[i + code.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
 /// True when a probe failure is a rejected key (401 / unauthorized):
 /// every model at the same base URL shares the key, so one such
 /// failure means the rest will fail identically (issue #668). Only the
 /// wrong-key shape fails fast; other failures (model not found, rate
-/// limit, timeout) keep probing the remaining models.
+/// limit, timeout) keep probing the remaining models. A 403 is
+/// deliberately not a fail-fast shape here: it can gate a single
+/// model (tier or data-policy limits) while the key still works for
+/// the rest, unlike the doctor's key check, which probes the key
+/// itself and treats 401/403 alike as a rejected key.
 fn is_auth_probe_error(msg: &str) -> bool {
-    msg.contains("401")
+    contains_status_code(msg, "401")
         || msg.contains("Unauthorized")
         || msg.contains("unauthorized")
         || msg.contains("authentication failed")
@@ -1429,6 +1450,9 @@ mod tests {
         for msg in [
             "401",
             "HTTP 401 from provider",
+            "status=401,",
+            "(401)",
+            "HTTP status client error (401 Unauthorized) for url",
             "Unauthorized",
             "unauthorized",
             "authentication failed",
@@ -1449,6 +1473,16 @@ mod tests {
             "429 rate limited",
             "timeout after 30s",
             "connection reset by peer",
+            // Review note: a bare substring match on "401" also fires
+            // inside longer digit runs and ids; only a standalone 401
+            // status token is a rejected key.
+            "4010",
+            "1401",
+            "a401",
+            "401a",
+            "HTTP 4010: too long",
+            "error 14012 from provider",
+            "model gpt-401x not found",
         ] {
             assert!(
                 !is_auth_probe_error(msg),

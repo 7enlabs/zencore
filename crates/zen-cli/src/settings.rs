@@ -662,13 +662,17 @@ fn expected_key_prefix(provider: &str) -> Option<&'static str> {
 /// Keys that came from the provider's own env var are trusted as
 /// explicit and are never checked here (a proxy or test key need not
 /// match the public prefix). A key from the model-named provider's env
-/// var is trusted too: a catalog entry legitimately pairs its
-/// provider's key with the free-pool base URL.
+/// var is trusted only when catalog routing will really send it to
+/// that provider: a catalog entry on the default base URL is
+/// re-routed to its provider before any request, but with an
+/// explicit base URL for a different provider the same key would be
+/// sent to the wrong provider and die with a bare 401.
 fn check_api_key_prefix(
     base_url: &str,
     key: &str,
     source: &str,
     model_key_env: Option<&str>,
+    is_catalog_id: bool,
 ) -> anyhow::Result<()> {
     let Some(provider) = crate::models::provider_for_base_url(base_url) else {
         return Ok(());
@@ -682,8 +686,12 @@ fn check_api_key_prefix(
     {
         return Ok(());
     }
-    // The model-named provider's env var is an explicit choice too.
-    if let Some(env) = model_key_env
+    // The model-named provider's env var is trusted only when
+    // catalog routing sends the key to that provider: a catalog
+    // entry on the default base URL (see above).
+    let model_env_trusted = is_catalog_id && base_url == DEFAULT_BASE_URL;
+    if model_env_trusted
+        && let Some(env) = model_key_env
         && source == env
     {
         return Ok(());
@@ -911,7 +919,13 @@ pub fn resolve_config_with_home(
             .unwrap_or((None, None)),
     };
     if let (Some(key), Some(source)) = (&api_key, &api_key_source) {
-        check_api_key_prefix(&base_url, key, source, model_key_env.as_deref())?;
+        check_api_key_prefix(
+            &base_url,
+            key,
+            source,
+            model_key_env.as_deref(),
+            is_catalog_id,
+        )?;
     }
 
     // Issue #284: --provider used to accept only "ollama" and reject the
@@ -2677,6 +2691,7 @@ mod tests {
             "sk-or-test",
             "ZEN_API_KEY",
             None,
+            false,
         )
         .unwrap_err();
         let msg = err.to_string();
@@ -2691,6 +2706,7 @@ mod tests {
             "sk-ant-test",
             "ZEN_API_KEY",
             None,
+            false,
         )
         .unwrap();
 
@@ -2700,8 +2716,66 @@ mod tests {
             "proxy-key",
             "ANTHROPIC_API_KEY",
             None,
+            false,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn model_env_key_for_another_provider_is_not_trusted() {
+        // Issue #668 review note: a key from the model-named
+        // provider's env var must not be trusted when base_url names
+        // a different provider. Sending an Anthropic key to
+        // OpenRouter is the bare-401 failure this check prevents.
+        let err = check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ANTHROPIC_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            false,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+        assert!(msg.contains("sk-or-"), "{msg}");
+    }
+
+    #[test]
+    fn model_env_key_is_trusted_when_catalog_routing_applies() {
+        // The trusted case: a catalog entry on the default base URL
+        // is re-routed to its own provider before any request, so
+        // its provider key passes even though the default base URL
+        // names OpenRouter. The trust needs every half: with the
+        // same key from a generic source it is still rejected, and
+        // a catalog entry on an explicit base URL for another
+        // provider is rejected too, because catalog routing does
+        // not switch an explicit base URL.
+        check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ANTHROPIC_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            true,
+        )
+        .unwrap();
+        let err = check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ZEN_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sk-or-"), "{err}");
+        let err = check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-or-test",
+            "OPENROUTER_API_KEY",
+            Some("OPENROUTER_API_KEY"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sk-ant-"), "{err}");
     }
 
     #[test]
