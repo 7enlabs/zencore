@@ -1320,6 +1320,16 @@ mod tests {
             live_gate_verdict(7, 10, &baseline_9, false, false),
             LiveGateVerdict::Fail
         );
+        // Below the 80% floor fails even with zero drop: the
+        // floor is absolute, not relative to the baseline.
+        let baseline_7 = EvalBaseline {
+            live_passed: 7,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            live_gate_verdict(7, 10, &baseline_7, false, false),
+            LiveGateVerdict::Fail
+        );
         // Above baseline passes.
         assert_eq!(
             live_gate_verdict(10, 10, &baseline_9, false, false),
