@@ -5369,8 +5369,58 @@ mod tests {
         });
         answer_client_request_with_error(&state, &buf, "terminal/create", -32601).await;
         let out = asked.await.unwrap();
-        assert!(!out.is_error);
-        assert!(out.content.contains("fallback-ok"));
+        assert!(!out.is_error, "fallback must succeed, got: {}", out.content);
+        assert!(out.content.contains("fallback-ok"), "got: {}", out.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, PATH must not change mid-test
+    async fn client_bash_tool_fallback_survives_empty_path() {
+        use zen_core::Tool;
+        // Regression (CI main run 46912616262, macOS aarch64): sibling
+        // tests in this binary set PATH to an empty directory while
+        // they run (update/github env tests). The local fallback must
+        // still start bash: the shell program is resolved to an
+        // absolute path, never looked up on the mutable PATH at spawn
+        // time.
+        let _env = crate::settings::env_lock();
+        struct PathRestore(Option<std::ffi::OsString>);
+        impl Drop for PathRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("PATH", v),
+                        None => std::env::remove_var("PATH"),
+                    }
+                }
+            }
+        }
+        let _restore = PathRestore(std::env::var_os("PATH"));
+        let (state, buf) = m7_state(false, false, true);
+        let dir = std::env::temp_dir().join("m7-bash-fallback-nopath");
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = dir.join("emptybin");
+        std::fs::create_dir_all(&empty).unwrap();
+        unsafe { std::env::set_var("PATH", empty.as_os_str()) };
+        let tool = Arc::new(ClientBashTool::new(Arc::clone(&state), "s1".to_string()));
+        let ctx = zen_core::ToolContext::new(dir.clone(), "s1");
+        let asked = tokio::spawn({
+            let tool = Arc::clone(&tool);
+            let ctx = ctx.clone();
+            async move {
+                tool.call(json!({"command": "echo fallback-ok"}), &ctx)
+                    .await
+            }
+        });
+        answer_client_request_with_error(&state, &buf, "terminal/create", -32601).await;
+        let out = asked.await.unwrap();
+        assert!(
+            !out.is_error,
+            "fallback must succeed without PATH, got: {}",
+            out.content
+        );
+        assert!(out.content.contains("fallback-ok"), "got: {}", out.content);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

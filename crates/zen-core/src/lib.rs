@@ -1606,6 +1606,44 @@ pub fn find_program(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Directories checked for `bash`/`sh` when PATH lookup fails, so a
+/// shell resolved while PATH is temporarily empty (a test set it, a
+/// hook rewrote it) still resolves to the system shell instead of
+/// caching a bare name that can never spawn.
+#[cfg(unix)]
+const WELL_KNOWN_SHELL_DIRS: &[&str] = &["/bin", "/usr/bin"];
+#[cfg(not(unix))]
+const WELL_KNOWN_SHELL_DIRS: &[&str] = &[];
+
+/// Turn a bare shell program name into an absolute path when one is
+/// known, so spawning it never depends on PATH at spawn time.
+/// Programs that already carry a path separator are returned
+/// unchanged (an explicit shell path is the user's choice), as are
+/// names nothing can resolve (the spawn error then names the
+/// program that was asked for).
+pub fn absolutize_shell_program(
+    program: &str,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+    exists: &dyn Fn(&Path) -> bool,
+    well_known_dirs: &[&str],
+) -> String {
+    if program.contains('/') || program.contains('\\') {
+        return program.to_string();
+    }
+    if let Some(p) = find(program) {
+        return p.to_string_lossy().into_owned();
+    }
+    if matches!(program, "bash" | "sh") {
+        for dir in well_known_dirs {
+            let cand = Path::new(dir).join(program);
+            if exists(&cand) {
+                return cand.to_string_lossy().into_owned();
+            }
+        }
+    }
+    program.to_string()
+}
+
 pub fn is_wsl_launcher(path: &Path, system_root: Option<&str>) -> bool {
     // A `bash.exe`/`sh.exe` under a `WindowsApps` directory is the
     // Microsoft Store execution alias for WSL, wherever it lives
@@ -1706,15 +1744,17 @@ pub fn resolve_shell(preferred: &str) -> ShellSpec {
         &program_on_path,
     );
 
-    if cfg!(windows)
-        && zen_shell
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(str::is_empty)
-        && let Some(p) = find_program(&spec.program)
-    {
-        spec.program = p.to_string_lossy().into_owned();
-    }
+    // Spawn by absolute path, never by bare name: a bare name is
+    // looked up on PATH at spawn time, and PATH is process-global
+    // mutable state (tests set it to empty directories; settings
+    // and hooks can too). A shell resolved once must keep working
+    // when PATH changes under it (CI main run 46912616262).
+    spec.program = absolutize_shell_program(
+        &spec.program,
+        &find_program,
+        &|p: &Path| p.is_file(),
+        WELL_KNOWN_SHELL_DIRS,
+    );
     lock_recovery::lock_or_recover(cache, "shell cache")
         .insert(preferred.to_string(), spec.clone());
     spec
@@ -1746,6 +1786,69 @@ mod tests {
         let with_known = all_api_key_env_names(Some("DEEPSEEK_API_KEY"));
         assert_eq!(with_known.len(), names.len());
     }
+    #[test]
+    fn absolutize_shell_program_uses_found_path() {
+        let find = |_: &str| Some(PathBuf::from("/opt/shells/bash"));
+        let exists = |_: &Path| false;
+        assert_eq!(
+            absolutize_shell_program("bash", &find, &exists, &["/bin"]),
+            "/opt/shells/bash"
+        );
+    }
+
+    #[test]
+    fn absolutize_shell_program_falls_back_to_well_known_dirs() {
+        let find = |_: &str| None;
+        let only_usr_bin = |p: &Path| p == Path::new("/usr/bin").join("bash").as_path();
+        assert_eq!(
+            absolutize_shell_program("bash", &find, &only_usr_bin, &["/bin", "/usr/bin"]),
+            Path::new("/usr/bin").join("bash").to_string_lossy()
+        );
+        // First existing directory wins.
+        let exists = |_: &Path| true;
+        assert_eq!(
+            absolutize_shell_program("sh", &find, &exists, &["/bin", "/usr/bin"]),
+            Path::new("/bin").join("sh").to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn absolutize_shell_program_keeps_explicit_paths_and_unknown_names() {
+        let find = |_: &str| Some(PathBuf::from("/opt/shells/bash"));
+        let exists = |_: &Path| true;
+        // An explicit path is the user's choice: never rewritten.
+        assert_eq!(
+            absolutize_shell_program("/custom/bash", &find, &exists, &["/bin"]),
+            "/custom/bash"
+        );
+        assert_eq!(
+            absolutize_shell_program("C:\\shells\\bash.exe", &find, &exists, &["/bin"]),
+            "C:\\shells\\bash.exe"
+        );
+        // Only bash/sh get the well-known fallback; other bare names
+        // stay bare when PATH lookup fails.
+        let find_none = |_: &str| None;
+        assert_eq!(
+            absolutize_shell_program("pwsh", &find_none, &exists, &["/bin"]),
+            "pwsh"
+        );
+        // Nothing resolves: keep the bare name so the spawn error
+        // names the program that was asked for.
+        let exists_none = |_: &Path| false;
+        assert_eq!(
+            absolutize_shell_program("bash", &find_none, &exists_none, &["/bin"]),
+            "bash"
+        );
+    }
+
+    #[test]
+    fn resolve_shell_returns_absolute_program_when_shell_is_found() {
+        let spec = resolve_shell("sh");
+        if let Some(found) = find_program("sh") {
+            assert_eq!(spec.program, found.to_string_lossy());
+        }
+    }
+
     #[test]
     fn sandbox_mode_as_str_and_parse_roundtrip() {
         // Kills the as_str mutants ("" / "xyzzy") and the parse
