@@ -6860,6 +6860,64 @@ mod tests {
     }
 
     #[test]
+    fn classify_computer_call_merges_runtime_flags() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (s, dir) = desktop_session("classify-input-merge", desktop);
+        let key = s.session_key().to_string();
+        let _ = s.list_windows();
+        // Focused Terminal (id 11) classifies clean on its own.
+        let base = classify_computer_call(COMPUTER_CLICK, &key, None);
+        assert!(!base.password && !base.destructive && !base.unclassified && !base.unsaved);
+        assert_eq!(base.window_id, 11);
+        let sig = mark_signature(COMPUTER_CLICK, 11);
+        for (name, flags) in [
+            (
+                "password",
+                ComputerRuntimeFlags {
+                    password: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "destructive",
+                ComputerRuntimeFlags {
+                    destructive: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unclassified",
+                ComputerRuntimeFlags {
+                    unclassified: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unsaved",
+                ComputerRuntimeFlags {
+                    unsaved: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            record_runtime_flags(&key, &sig, flags);
+            let mark = classify_computer_call(COMPUTER_CLICK, &key, None);
+            let merged = match name {
+                "password" => mark.password,
+                "destructive" => mark.destructive,
+                "unclassified" => mark.unclassified,
+                _ => mark.unsaved,
+            };
+            assert!(
+                merged,
+                "runtime {name} flag must merge into the input gate mark"
+            );
+            record_runtime_flags(&key, &sig, ComputerRuntimeFlags::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn check_window_gate_mark_refuses_single_flag_window_change() {
         for (name, mark) in [
             (
