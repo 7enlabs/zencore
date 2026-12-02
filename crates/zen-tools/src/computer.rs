@@ -1444,6 +1444,10 @@ mod win32 {
                 return None;
             }
             let label = &*(buffer.as_ptr().cast::<TokenMandatoryLabel>());
+            // Read for completeness: the integrity RID below is
+            // the value that matters, attributes carries flags
+            // (e.g. SE_GROUP_INTEGRITY) this check does not need.
+            let _ = label.label.attributes;
             let sid = label.label.sid;
             if sid.is_null() {
                 return None;
