@@ -7359,10 +7359,16 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn start_xvfb() -> Option<XvfbGuard> {
+    fn start_xvfb() -> Option<(XvfbGuard, x11rb::rust_connection::RustConnection, usize)> {
         // Try a range of displays: a socket file alone proves
         // nothing (stale sockets outlive killed servers), so a
-        // display counts only when a connection succeeds.
+        // display counts only when a connection succeeds. The
+        // successful probe connection is returned and kept open
+        // as the test listener: dropping it would take the
+        // server to zero clients, and the X server resets in
+        // that window, resetting the next connect (CI mutants
+        // baseline 2026-12-02, shard 11: Connection reset by
+        // peer after retries; box repro 1 failure in 15 runs).
         for n in 90u32..=96 {
             let display = format!(":{n}");
             let child = std::process::Command::new("Xvfb")
@@ -7376,19 +7382,25 @@ mod tests {
                 Ok(c) => c,
                 Err(_) => return None,
             };
-            let mut ready = false;
+            let mut ready = None;
             for _ in 0..50 {
                 if child.try_wait().ok().flatten().is_some() {
                     break;
                 }
-                if x11rb::rust_connection::RustConnection::connect(Some(&display)).is_ok() {
-                    ready = true;
+                if let Ok(pair) = x11rb::rust_connection::RustConnection::connect(Some(&display)) {
+                    // The connect may have reached a foreign
+                    // server already holding this display while
+                    // our child died on the bind; only a live
+                    // child proves this server is ours.
+                    if child.try_wait().ok().flatten().is_none() {
+                        ready = Some(pair);
+                    }
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(40));
             }
-            if ready {
-                return Some(XvfbGuard { child, display });
+            if let Some((conn, screen)) = ready {
+                return Some((XvfbGuard { child, display }, conn, screen));
             }
             let _ = child.kill();
             let _ = child.wait();
@@ -7408,29 +7420,28 @@ mod tests {
         use x11rb::wrapper::ConnectionExt as _;
 
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // A display can pass the readiness probe inside
-        // start_xvfb and still drop the next connection (CI
-        // mutants baseline, 2026-12-02: UnexpectedEof on the
-        // listener connect), so retry the whole bring-up on a
-        // fresh server a few times before failing loudly.
+        // start_xvfb returns its probe connection as the
+        // listener, so the server never drops to zero clients
+        // between readiness and the creator connect. The
+        // whole-bring-up retry stays as a backstop for a
+        // server that dies outright during bring-up.
         // Skipping stays reserved for machines with no Xvfb
         // server at all, as before.
         let mut last_err = String::new();
         let mut setup = None;
         for attempt in 0..3u64 {
-            let Some(xvfb) = start_xvfb() else {
+            let Some((xvfb, listener, screen)) = start_xvfb() else {
+                if attempt > 0 {
+                    // A retry found no usable display at all;
+                    // name that instead of reprinting the
+                    // previous attempt connect error.
+                    last_err = format!(
+                        "start_xvfb found no usable display on attempt {}; last error: {last_err}",
+                        attempt + 1
+                    );
+                }
                 break;
             };
-            let (listener, screen) =
-                match x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display)) {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        last_err = format!("connect listener: {e}");
-                        drop(xvfb);
-                        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
-                        continue;
-                    }
-                };
             match x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display)) {
                 Ok((creator, _)) => {
                     setup = Some((xvfb, listener, screen, creator));
@@ -7438,6 +7449,7 @@ mod tests {
                 }
                 Err(e) => {
                     last_err = format!("connect creator: {e}");
+                    drop(listener);
                     drop(xvfb);
                     std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
                 }
