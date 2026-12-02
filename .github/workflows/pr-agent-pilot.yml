@@ -42,8 +42,6 @@ jobs:
       group: pr-agent-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     name: Run PR Agent (free-model pilot)
-    outputs:
-      pr_agent_outcome: ${{ steps.pr_agent.outcome }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -52,16 +50,15 @@ jobs:
       - name: PR Agent action step
         id: pr_agent
         # 6-minute cap: rate-limit retries burned 459-495s before
-        # failing (CI study 2026-12-02). continue-on-error lets the
-        # gate job below classify the failure from this job's log:
-        # 429 exhaustion becomes a warning, anything else still
-        # fails the PR. The step outcome (not conclusion) is what
-        # the gate reads, so continue-on-error hides nothing.
-        # floor-guard F2 justification is on the next line: this is
-        # the one approved softening, and the gate fails closed on
-        # every non-429 failure.
+        # failing (CI study 2026-12-02). No continue-on-error: a
+        # failed step fails this job, and the gate job below runs
+        # anyway via `if: always()`, reads this job's result, and
+        # classifies the failure from the job log: 429 exhaustion
+        # becomes a warning, anything else still fails the PR.
+        # Job-level failures (checkout, runner loss, timeout) reach
+        # the gate the same way instead of skipping it (Z Red M1,
+        # PR #670 review 6144930151).
         timeout-minutes: 6
-        continue-on-error: true # floor-guard: Leader-approved PR Agent 429 fail-open (02/12); gate job fails closed on any non-429 failure
         uses: docker://pragent/pr-agent@sha256:8978ae8f025883159ccc6f5bec51e6553347c77d14dbc5ca4bf3bb4a8726eb43
         with:
           # Run the official GitHub Action runner, not cli.py directly:
@@ -88,12 +85,19 @@ jobs:
           github_action_config.auto_improve: "false"
 
   pr_agent_gate:
-    # Classify the PR Agent result. Free-model rate limiting
+    # Classify the PR Agent result. `if: always()` keeps this
+    # gate running when pr_agent_job fails at job level
+    # (checkout, runner loss, timeout), where a plain `needs`
+    # dependent would be skipped and the PR would lose its only
+    # automated-review gate (Z Red M1). The gate reads the job
+    # result, not the step outcome, so dropping
+    # continue-on-error hides nothing. Free-model rate limiting
     # (RateLimitError/429, 16% of runs in the 2026-12-02 CI study)
     # fails open with a warning; any other failure (config, code,
     # or an unclassifiable one) still fails the PR. Auto-approval
-    # stays off in .pr_agent.toml, so a missing review never merges
-    # code by itself.
+    # stays off in .pr_agent.toml, so a missing review never
+    # merges code by itself.
+    if: ${{ always() }}
     needs: [pr_agent_job]
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -102,14 +106,18 @@ jobs:
       - name: Classify PR Agent result
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_AGENT_OUTCOME: ${{ needs.pr_agent_job.outputs.pr_agent_outcome }}
+          PR_AGENT_RESULT: ${{ needs.pr_agent_job.result }}
         shell: bash
         run: |
-          if [ "$PR_AGENT_OUTCOME" = "success" ]; then
-            echo "PR Agent step succeeded."
+          if [ "$PR_AGENT_RESULT" = "success" ]; then
+            echo "PR Agent job succeeded."
             exit 0
           fi
-          echo "PR Agent step outcome: ${PR_AGENT_OUTCOME:-<empty>}; fetching its job log to classify the failure."
+          if [ "$PR_AGENT_RESULT" = "skipped" ]; then
+            echo "PR Agent job skipped (bot sender); nothing to classify."
+            exit 0
+          fi
+          echo "PR Agent job result: ${PR_AGENT_RESULT:-<empty>}; fetching its job log to classify the failure."
           job_id=""
           for attempt in 1 2 3 4 5 6; do
             job_id=""
@@ -123,8 +131,11 @@ jobs:
             # on PR #670 run 46809935625 all 6 attempts failed and
             # the gate failed closed on a plain 429 timeout. The
             # jobs/{id}/logs endpoint serves a completed job's log
-            # mid-run (verified 2026-12-02).
-            if [ -n "$job_id" ] && gh api "repos/${{ github.repository }}/actions/jobs/$job_id/logs" > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
+            # mid-run. --allow-escape-sequences is required: the PR
+            # Agent log carries ANSI escape sequences (44 lines in
+            # run 46809935625) and gh refuses to print such a
+            # response without the flag (Z Red M6).
+            if [ -n "$job_id" ] && gh api "repos/${{ github.repository }}/actions/jobs/$job_id/logs" --allow-escape-sequences > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
               break
             fi
             echo "job log not available yet (attempt $attempt); waiting 15s"
@@ -134,7 +145,12 @@ jobs:
             echo "::error::PR Agent failed and its job log could not be fetched; failing closed"
             exit 1
           fi
-          if grep -qiE 'RateLimitError|Too Many Requests|rate.?limit|HTTP 429|429 Too Many' pr-agent.log; then
+          # Error-shaped 429 markers only. A free-text "rate limit"
+          # pattern also matches ordinary test names such as
+          # rate_limit_backoff_waits_seconds and would fail open on
+          # unrelated failures (Z Red M4). The real 429 log of run
+          # 46809935625 carries RateLimitError 10 times.
+          if grep -qiE 'RateLimitError|HTTP 429|429 Too Many Requests|Error code: 429' pr-agent.log; then
             echo "::warning::PR Agent failed because the free models are rate limited (429); failing open. Auto-approval is off, so this PR still needs a human review."
             echo "PR Agent: rate limited (429), failed open with a warning." >> "$GITHUB_STEP_SUMMARY"
             exit 0
