@@ -1515,6 +1515,12 @@ pub async fn run_eval_loop(opts: &EvalOptions, max_rounds: usize) -> Result<Vec<
         let report = run_eval(&round_opts).await?;
         let verdict = verdict_from_str(&report.gate_verdict);
         reports.push(report);
+        // Hard cap on rounds actually run, independent of
+        // the round counter: the loop can never spin past
+        // max_rounds reports.
+        if reports.len() >= max_rounds {
+            break;
+        }
         match next_round(round, max_rounds, verdict) {
             Some(next) => round = next,
             None => break,
