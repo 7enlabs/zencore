@@ -3545,3 +3545,466 @@ fn load_mcp_configs_ex_accepts_stdio_and_http_kinds() {
     let _ = std::fs::remove_dir_all(&cwd);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// Follow-up #401: direct tests for the six MCP config helpers
+// (expand_with_missing, load_mcp_config_file, mcp_get, mcp_list,
+// parse_env_kv, parse_headers). The earlier tests pin the missing-var
+// paths of expand_with_missing and the #402 corrupt-config behaviour;
+// the tests below pin the success paths, defaults, parse fallbacks and
+// parser edge cases that had no direct coverage.
+
+/// A set var must be substituted in every field expand_with_missing
+/// touches: command, args, env values, url, header keys and header
+/// values. Kills mutants that skip any one field's expansion or drop
+/// the substitution itself.
+#[test]
+fn expand_with_missing_substitutes_set_var_everywhere() {
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_EVERYWHERE", "expanded");
+    let mut env = BTreeMap::new();
+    env.insert(
+        "TOKEN".to_string(),
+        "pre-${ZEN_MCP_TEST_401_EVERYWHERE}-post".to_string(),
+    );
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "X-${ZEN_MCP_TEST_401_EVERYWHERE}".to_string(),
+        "Bearer ${ZEN_MCP_TEST_401_EVERYWHERE}".to_string(),
+    );
+    let cfg = McpServerConfig {
+        kind: Some("http".into()),
+        command: Some("run-${ZEN_MCP_TEST_401_EVERYWHERE}".into()),
+        args: vec!["${ZEN_MCP_TEST_401_EVERYWHERE}".into(), "plain".into()],
+        env,
+        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_EVERYWHERE}".into()),
+        headers,
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("set var must expand");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got.kind.as_deref(), Some("http"));
+    assert_eq!(got.command.as_deref(), Some("run-expanded"));
+    assert_eq!(got.args, vec!["expanded".to_string(), "plain".to_string()]);
+    assert_eq!(
+        got.env.get("TOKEN").map(String::as_str),
+        Some("pre-expanded-post")
+    );
+    assert_eq!(got.url.as_deref(), Some("http://127.0.0.1/expanded"));
+    assert_eq!(
+        got.headers.get("X-expanded").map(String::as_str),
+        Some("Bearer expanded")
+    );
+    assert_eq!(got.headers.len(), 1);
+}
+
+/// `${VAR:-fallback}` must use the fallback when VAR is unset, and an
+/// empty fallback is a real (empty) substitution, not a missing var.
+/// Kills mutants that drop the default branch of the regex group.
+#[test]
+fn expand_with_missing_uses_default_when_var_unset() {
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_UNSET");
+    let cfg = McpServerConfig {
+        command: Some("run-${ZEN_MCP_TEST_401_UNSET:-fallback}".into()),
+        args: vec!["x${ZEN_MCP_TEST_401_UNSET:-}y".into()],
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("default must cover the unset var");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got.command.as_deref(), Some("run-fallback"));
+    assert_eq!(got.args, vec!["xy".to_string()]);
+}
+
+/// A set var wins over its `:-default`. Kills mutants that prefer the
+/// default branch over the environment lookup.
+#[test]
+fn expand_with_missing_prefers_set_var_over_default() {
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_PREFERS", "from-env");
+    let cfg = McpServerConfig {
+        command: Some("${ZEN_MCP_TEST_401_PREFERS:-from-default}".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("set var must expand");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got.command.as_deref(), Some("from-env"));
+}
+
+/// A var set to the empty string is present, not missing: expansion
+/// yields the empty substitution and reports nothing missing.
+#[test]
+fn expand_with_missing_treats_empty_env_value_as_present() {
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_EMPTYVAL", "");
+    let cfg = McpServerConfig {
+        command: Some("a${ZEN_MCP_TEST_401_EMPTYVAL}b".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("empty value is still a value");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got.command.as_deref(), Some("ab"));
+}
+
+/// Every occurrence of the same var in one value is substituted, not
+/// just the first. Kills a `replacen(..., 1)` style mutant.
+#[test]
+fn expand_with_missing_substitutes_every_occurrence() {
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_OCCUR", "x");
+    let cfg = McpServerConfig {
+        command: Some("${ZEN_MCP_TEST_401_OCCUR}-${ZEN_MCP_TEST_401_OCCUR}".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("set var must expand");
+    assert_eq!(got.command.as_deref(), Some("x-x"));
+}
+
+/// Substitution is single-pass over the original text: a replacement
+/// that itself looks like `${OTHER}` is inserted literally, never
+/// re-expanded.
+#[test]
+fn expand_with_missing_does_not_reexpand_replacement() {
+    let _outer = TestEnvGuard::set("ZEN_MCP_TEST_401_OUTER", "${ZEN_MCP_TEST_401_INNER}");
+    let _inner = TestEnvGuard::set("ZEN_MCP_TEST_401_INNER", "inner-value");
+    let cfg = McpServerConfig {
+        command: Some("${ZEN_MCP_TEST_401_OUTER}".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("set var must expand");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got.command.as_deref(), Some("${ZEN_MCP_TEST_401_INNER}"));
+}
+
+/// Missing vars in command and in url abort expansion and are
+/// reported by name (the early-return fields, unlike args/env which
+/// collect across entries).
+#[test]
+fn expand_with_missing_reports_missing_in_command_and_url() {
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISS_CMD");
+    let cfg = McpServerConfig {
+        command: Some("${ZEN_MCP_TEST_401_MISS_CMD}".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_CMD".to_string()]);
+
+    let cfg = McpServerConfig {
+        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_MISS_CMD}".into()),
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_CMD".to_string()]);
+}
+
+/// Missing vars in header keys and header values both abort
+/// expansion; neither half of the header expansion may be skipped.
+#[test]
+fn expand_with_missing_reports_missing_in_header_key_and_value() {
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISS_HDR");
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "X-${ZEN_MCP_TEST_401_MISS_HDR}".to_string(),
+        "value".to_string(),
+    );
+    let cfg = McpServerConfig {
+        headers,
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_HDR".to_string()]);
+
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "X-Key".to_string(),
+        "Bearer ${ZEN_MCP_TEST_401_MISS_HDR}".to_string(),
+    );
+    let cfg = McpServerConfig {
+        headers,
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_HDR".to_string()]);
+}
+
+/// Args collect every missing var instead of stopping at the first
+/// bad arg, and one arg may contribute two missing vars.
+#[test]
+fn expand_with_missing_collects_all_missing_args() {
+    let _a = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISSING_A");
+    let _b = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISSING_B");
+    let cfg = McpServerConfig {
+        args: vec![
+            "${ZEN_MCP_TEST_401_MISSING_A}".into(),
+            "${ZEN_MCP_TEST_401_MISSING_B}".into(),
+        ],
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(
+        missing,
+        vec![
+            "ZEN_MCP_TEST_401_MISSING_A".to_string(),
+            "ZEN_MCP_TEST_401_MISSING_B".to_string(),
+        ]
+    );
+
+    let cfg = McpServerConfig {
+        args: vec!["${ZEN_MCP_TEST_401_MISSING_A}-${ZEN_MCP_TEST_401_MISSING_B}".into()],
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    assert!(cfg.expand_with_missing(&mut missing).is_none());
+    assert_eq!(
+        missing,
+        vec![
+            "ZEN_MCP_TEST_401_MISSING_A".to_string(),
+            "ZEN_MCP_TEST_401_MISSING_B".to_string(),
+        ]
+    );
+}
+
+/// Text without a well-formed `${VAR}` pattern is left untouched and
+/// is not an error: bare `$VAR`, digit-led names, unclosed braces and
+/// `${}` all pass through literally.
+#[test]
+fn expand_with_missing_leaves_plain_and_malformed_patterns_untouched() {
+    let cfg = McpServerConfig {
+        command: Some("plain $ZEN_MCP_TEST_401_SET ${1BAD} ${UNCLOSED ${}".into()),
+        args: vec!["no vars here".into()],
+        ..empty_cfg()
+    };
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("malformed patterns are literal text");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(
+        got.command.as_deref(),
+        Some("plain $ZEN_MCP_TEST_401_SET ${1BAD} ${UNCLOSED ${}")
+    );
+    assert_eq!(got.args, vec!["no vars here".to_string()]);
+}
+
+/// A config with nothing to expand round-trips unchanged.
+#[test]
+fn expand_with_missing_empty_config_is_identity() {
+    let cfg = empty_cfg();
+    let mut missing = Vec::new();
+    let got = cfg
+        .expand_with_missing(&mut missing)
+        .expect("empty config expands trivially");
+    assert!(missing.is_empty(), "missing: {missing:?}");
+    assert_eq!(got, cfg);
+}
+
+/// Direct: a missing file is an empty config, not an error.
+#[test]
+fn load_mcp_config_file_missing_file_is_empty() {
+    let dir = tmpdir("load401_missing");
+    let p = dir.join("mcp.json");
+    let got = crate::config::load_mcp_config_file(&p).unwrap();
+    assert!(got.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: both the `mcpServers` wrapper and the bare-object format
+/// parse, with every field (including the `type` rename, env and
+/// headers) landing in the struct.
+#[test]
+fn load_mcp_config_file_parses_wrapped_and_bare_formats() {
+    let dir = tmpdir("load401_formats");
+    let p = dir.join("mcp.json");
+    std::fs::write(
+        &p,
+        r#"{"mcpServers":{"web":{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"X-Key":"v"}},"local":{"command":"echo","args":["hi"],"env":{"A":"1"}}}}"#,
+    )
+    .unwrap();
+    let got = crate::config::load_mcp_config_file(&p).unwrap();
+    assert_eq!(got.len(), 2);
+    assert_eq!(got["web"].kind.as_deref(), Some("http"));
+    assert_eq!(got["web"].url.as_deref(), Some("http://127.0.0.1:9/mcp"));
+    assert_eq!(
+        got["web"].headers.get("X-Key").map(String::as_str),
+        Some("v")
+    );
+    assert_eq!(got["local"].command.as_deref(), Some("echo"));
+    assert_eq!(got["local"].args, vec!["hi".to_string()]);
+    assert_eq!(got["local"].env.get("A").map(String::as_str), Some("1"));
+
+    std::fs::write(&p, r#"{"solo":{"command":"cat"}}"#).unwrap();
+    let got = crate::config::load_mcp_config_file(&p).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got["solo"].command.as_deref(), Some("cat"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: an empty object, wrapped or not, is an empty config.
+#[test]
+fn load_mcp_config_file_empty_object_is_empty_map() {
+    let dir = tmpdir("load401_empty_obj");
+    let p = dir.join("mcp.json");
+    for text in ["{}", r#"{"mcpServers":{}}"#] {
+        std::fs::write(&p, text).unwrap();
+        let got = crate::config::load_mcp_config_file(&p).unwrap();
+        assert!(got.is_empty(), "input {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: a top level that is not a JSON object is rejected with
+/// the dedicated message, for arrays, strings and numbers alike.
+#[test]
+fn load_mcp_config_file_rejects_non_object_top_level() {
+    let dir = tmpdir("load401_nonobject");
+    let p = dir.join("mcp.json");
+    for text in ["[]", "\"text\"", "42", "null"] {
+        std::fs::write(&p, text).unwrap();
+        let err = crate::config::load_mcp_config_file(&p).unwrap_err();
+        assert!(
+            err.to_string().contains("MCP config must be a JSON object"),
+            "input {text}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: a server entry that does not deserialize is rejected and
+/// the error names the offending server.
+#[test]
+fn load_mcp_config_file_rejects_invalid_server_entry_with_name() {
+    let dir = tmpdir("load401_bad_server");
+    let p = dir.join("mcp.json");
+    std::fs::write(&p, r#"{"mcpServers":{"bad":{"args":"notalist"}}}"#).unwrap();
+    let err = crate::config::load_mcp_config_file(&p).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid MCP server 'bad'"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: corrupt JSON and an empty file are errors, never an
+/// empty config (the #402 distinction at the loader level).
+#[test]
+fn load_mcp_config_file_rejects_corrupt_and_empty_file() {
+    let dir = tmpdir("load401_corrupt");
+    let p = dir.join("mcp.json");
+    std::fs::write(&p, "{oops").unwrap();
+    assert!(crate::config::load_mcp_config_file(&p).is_err());
+    std::fs::write(&p, "").unwrap();
+    assert!(crate::config::load_mcp_config_file(&p).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: a non-object `mcpServers` value does not take the wrapper
+/// branch; the loader falls back to the bare-object reading and the
+/// `mcpServers` entry itself fails server deserialization.
+#[test]
+fn load_mcp_config_file_non_object_mcpservers_falls_back_and_fails() {
+    let dir = tmpdir("load401_bad_wrapper");
+    let p = dir.join("mcp.json");
+    std::fs::write(&p, r#"{"mcpServers":5}"#).unwrap();
+    let err = crate::config::load_mcp_config_file(&p).unwrap_err();
+    assert!(
+        err.to_string().contains("invalid MCP server 'mcpServers'"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Direct: a path that exists but cannot be read as a file (a
+/// directory) is an error, not an empty config.
+#[test]
+fn load_mcp_config_file_directory_path_errors() {
+    let dir = tmpdir("load401_dirpath");
+    assert!(crate::config::load_mcp_config_file(&dir).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// mcp_get and mcp_list read the bare-object format too, and an
+/// empty-object file lists as empty without error.
+#[test]
+fn mcp_get_and_list_read_bare_object_format() {
+    let dir = tmpdir("getlist401_bare");
+    let p = dir.join("mcp.json");
+    std::fs::write(&p, r#"{"solo":{"command":"cat","args":["-n"]}}"#).unwrap();
+    let got = mcp_get(&p, "solo").unwrap().expect("server present");
+    assert_eq!(got.command.as_deref(), Some("cat"));
+    assert_eq!(got.args, vec!["-n".to_string()]);
+    let listed = mcp_list(&p).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "solo");
+
+    std::fs::write(&p, "{}").unwrap();
+    assert_eq!(mcp_get(&p, "solo").unwrap(), None);
+    assert!(mcp_list(&p).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// parse_env_kv edge cases: empty input, duplicate keys (last wins),
+/// empty value kept, bare `=` skipped, and keys/values are NOT
+/// trimmed (split_once semantics pinned as-is).
+#[test]
+fn parse_env_kv_edge_cases() {
+    assert!(parse_env_kv(&[]).is_empty());
+
+    let got = parse_env_kv(&[
+        "DUP=first".to_string(),
+        "DUP=second".to_string(),
+        "EMPTY=".to_string(),
+        "=".to_string(),
+        "   ".to_string(),
+        " SPACED =v".to_string(),
+    ]);
+    let mut want = BTreeMap::new();
+    want.insert("DUP".to_string(), "second".to_string());
+    want.insert("EMPTY".to_string(), "".to_string());
+    want.insert(" SPACED ".to_string(), "v".to_string());
+    assert_eq!(got, want);
+}
+
+/// parse_headers edge cases: empty input, duplicate keys preserved
+/// in order, empty value kept, surrounding whitespace and tabs
+/// trimmed, and entries whose key is empty after the first colon
+/// (`::x`, `:`) skipped.
+#[test]
+fn parse_headers_edge_cases() {
+    assert!(parse_headers(&[]).is_empty());
+
+    let got = parse_headers(&[
+        "X-Dup: one".to_string(),
+        "X-Dup: two".to_string(),
+        "X-Empty:".to_string(),
+        "  X-Spaced  :\tvalue\t".to_string(),
+        "::leading".to_string(),
+        ":".to_string(),
+        "X-NoSpace:value:extra".to_string(),
+    ]);
+    assert_eq!(
+        got,
+        vec![
+            ("X-Dup".to_string(), "one".to_string()),
+            ("X-Dup".to_string(), "two".to_string()),
+            ("X-Empty".to_string(), "".to_string()),
+            ("X-Spaced".to_string(), "value".to_string()),
+            ("X-NoSpace".to_string(), "value:extra".to_string()),
+        ]
+    );
+}
