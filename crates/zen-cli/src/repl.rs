@@ -2293,11 +2293,11 @@ async fn slash_diff(cwd: &Path, repl: &mut ReplState<'_>, arg: &str) -> Result<L
 
 async fn slash_terse(agent: &mut zen_agent::Agent) -> Result<LineAction> {
     let sp = std::mem::take(&mut agent.config.system_prompt);
-    if crate::system_prompt::has_terse_style(&sp) {
-        agent.config.system_prompt = crate::system_prompt::without_terse_style(&sp);
+    if zen_agent::prompt::has_terse_style(&sp) {
+        agent.config.system_prompt = zen_agent::prompt::without_terse_style(&sp);
         println!("terse mode off");
     } else {
-        agent.config.system_prompt = crate::system_prompt::with_terse_style(&sp);
+        agent.config.system_prompt = zen_agent::prompt::with_terse_style(&sp);
         println!("terse mode on");
     }
     Ok(LineAction::Continue)
