@@ -6,7 +6,9 @@
 # - bot senders skipped
 # - runtime image pinned by digest, never a rolling tag
 # - auto-approval is OFF in .pr_agent.toml
-# - all models are :free with multi-provider fallback; fail-closed on exhaustion
+# - all models are :free with multi-provider fallback; rate-limit (429)
+#   exhaustion fails open with a warning via the gate job below, while
+#   any other failure still fails the PR
 # - the repo must be checked out first: pr-agent determines the base repo
 #   from git, and without a checkout it has no repo to review.
 # - the image entrypoint is `python pr_agent/cli.py` (relative) with image
@@ -27,6 +29,9 @@ permissions:
   contents: read
   issues: write
   pull-requests: write
+  # The gate job reads the completed PR Agent job log to classify a
+  # failure as rate limiting (429) or not.
+  actions: read
 
 jobs:
   pr_agent_job:
@@ -37,12 +42,23 @@ jobs:
       group: pr-agent-${{ github.event.pull_request.number }}
       cancel-in-progress: false
     name: Run PR Agent (free-model pilot)
+    outputs:
+      pr_agent_outcome: ${{ steps.pr_agent.outcome }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: PR Agent action step
+        id: pr_agent
+        # 6-minute cap: rate-limit retries burned 459-495s before
+        # failing (CI study 2026-12-02). continue-on-error lets the
+        # gate job below classify the failure from this job's log:
+        # 429 exhaustion becomes a warning, anything else still
+        # fails the PR. The step outcome (not conclusion) is what
+        # the gate reads, so continue-on-error hides nothing.
+        timeout-minutes: 6
+        continue-on-error: true
         uses: docker://pragent/pr-agent@sha256:8978ae8f025883159ccc6f5bec51e6553347c77d14dbc5ca4bf3bb4a8726eb43
         with:
           # Run the official GitHub Action runner, not cli.py directly:
@@ -67,3 +83,48 @@ jobs:
           # code suggestions would add more comments. One PR, one review comment.
           github_action_config.auto_describe: "false"
           github_action_config.auto_improve: "false"
+
+  pr_agent_gate:
+    # Classify the PR Agent result. Free-model rate limiting
+    # (RateLimitError/429, 16% of runs in the 2026-12-02 CI study)
+    # fails open with a warning; any other failure (config, code,
+    # or an unclassifiable one) still fails the PR. Auto-approval
+    # stays off in .pr_agent.toml, so a missing review never merges
+    # code by itself.
+    needs: [pr_agent_job]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    name: PR Agent result gate
+    steps:
+      - name: Classify PR Agent result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_AGENT_OUTCOME: ${{ needs.pr_agent_job.outputs.pr_agent_outcome }}
+        shell: bash
+        run: |
+          if [ "$PR_AGENT_OUTCOME" = "success" ]; then
+            echo "PR Agent step succeeded."
+            exit 0
+          fi
+          echo "PR Agent step outcome: ${PR_AGENT_OUTCOME:-<empty>}; fetching its job log to classify the failure."
+          job_id=""
+          for attempt in 1 2 3 4 5 6; do
+            job_id=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '.jobs[] | select(.name == "Run PR Agent (free-model pilot)") | .id' 2>/dev/null || true)
+            if [ -n "$job_id" ] && gh run view "${{ github.run_id }}" --job "$job_id" --log > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
+              break
+            fi
+            echo "job log not available yet (attempt $attempt); waiting 15s"
+            sleep 15
+          done
+          if [ ! -s pr-agent.log ]; then
+            echo "::error::PR Agent failed and its job log could not be fetched; failing closed"
+            exit 1
+          fi
+          if grep -qiE 'RateLimitError|Too Many Requests|rate.?limit|HTTP 429|429 Too Many' pr-agent.log; then
+            echo "::warning::PR Agent failed because the free models are rate limited (429); failing open. Auto-approval is off, so this PR still needs a human review."
+            echo "PR Agent: rate limited (429), failed open with a warning." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "::error::PR Agent failed for a non-rate-limit reason; see the PR Agent job log"
+          grep -iE 'error|exception|traceback' pr-agent.log | tail -20 || true
+          exit 1
