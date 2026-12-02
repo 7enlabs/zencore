@@ -900,7 +900,7 @@ impl Tool for BashTool {
                 };
                 let mut combined = String::from_utf8_lossy(&out_bytes).to_string();
 
-                if let Some(pos) = combined.rfind(&marker) {
+                if let Some(pos) = combined.rfind(marker) {
                     let after = &combined[pos + marker.len()..];
                     let (new_pwd, rest) = match after.find('\n') {
                         Some(nl) => (&after[..nl], &after[nl + 1..]),

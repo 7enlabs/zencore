@@ -2038,7 +2038,7 @@ async fn diagnostics_after_edit_uses_cached_doc_not_disk_407() {
         &setup.main_rs,
         "fn main() {\n\u{1f600}\u{1f600} ERROR_ONE\n}\n",
     );
-    let mut fut = Box::pin(setup.manager.diagnostics_after_edit(&setup.main_rs));
+    let mut fut = std::pin::pin!(setup.manager.diagnostics_after_edit(&setup.main_rs));
     let mut rewritten = false;
     let start = Instant::now();
     let diags = loop {
