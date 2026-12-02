@@ -57,8 +57,11 @@ jobs:
         # 429 exhaustion becomes a warning, anything else still
         # fails the PR. The step outcome (not conclusion) is what
         # the gate reads, so continue-on-error hides nothing.
+        # floor-guard F2 justification is on the next line: this is
+        # the one approved softening, and the gate fails closed on
+        # every non-429 failure.
         timeout-minutes: 6
-        continue-on-error: true
+        continue-on-error: true # floor-guard: Leader-approved PR Agent 429 fail-open (02/12); gate job fails closed on any non-429 failure
         uses: docker://pragent/pr-agent@sha256:8978ae8f025883159ccc6f5bec51e6553347c77d14dbc5ca4bf3bb4a8726eb43
         with:
           # Run the official GitHub Action runner, not cli.py directly:
@@ -109,7 +112,11 @@ jobs:
           echo "PR Agent step outcome: ${PR_AGENT_OUTCOME:-<empty>}; fetching its job log to classify the failure."
           job_id=""
           for attempt in 1 2 3 4 5 6; do
-            job_id=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '.jobs[] | select(.name == "Run PR Agent (free-model pilot)") | .id' 2>/dev/null || true)
+            job_id=""
+            if ! job_id=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100" --jq '.jobs[] | select(.name == "Run PR Agent (free-model pilot)") | .id' 2>/dev/null); then
+              echo "job list query failed (attempt $attempt); will retry"
+              job_id=""
+            fi
             if [ -n "$job_id" ] && gh run view "${{ github.run_id }}" --job "$job_id" --log > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
               break
             fi
@@ -126,5 +133,5 @@ jobs:
             exit 0
           fi
           echo "::error::PR Agent failed for a non-rate-limit reason; see the PR Agent job log"
-          grep -iE 'error|exception|traceback' pr-agent.log | tail -20 || true
+          grep -iE 'error|exception|traceback' pr-agent.log | tail -20 || echo "no error lines matched in the PR Agent log"
           exit 1
