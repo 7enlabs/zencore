@@ -964,6 +964,38 @@ pub struct EvalArgs {
     #[arg(long)]
     pub mock: bool,
 
+    /// Also run the held-out acceptance set and report both sets
+    /// separately. Held-out tasks gate changes; they are never used
+    /// to tune the prompt or harness.
+    #[arg(long)]
+    pub held_out: bool,
+
+    /// Append one JSON run record per eval run to the eval ledger
+    /// (default path crates/zen-cli/eval-ledger.jsonl, override
+    /// with --ledger-path).
+    #[arg(long)]
+    pub ledger: bool,
+
+    /// Ledger file for --ledger (implies --ledger).
+    #[arg(long)]
+    pub ledger_path: Option<std::path::PathBuf>,
+
+    /// Repeat the eval with the same configuration until the gate
+    /// passes or --max-rounds rounds ran. One extra round runs
+    /// only after an infrastructure error, never after a failed
+    /// check.
+    #[arg(long = "loop")]
+    pub loop_driver: bool,
+
+    /// Round budget for --loop.
+    #[arg(long, default_value_t = 3)]
+    pub max_rounds: usize,
+
+    /// Print the ledger trend (per-run verdicts, stale markers)
+    /// instead of running the eval.
+    #[arg(long)]
+    pub trend: bool,
+
     /// Exit non-zero when passed/total falls below this fraction (0.0 to 1.0).
     #[arg(long, default_value_t = 0.5)]
     pub min_pass_rate: f64,

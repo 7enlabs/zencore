@@ -137,7 +137,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo run --locked -q -p zen-cli -- eval --mock --min-pass-rate 1.0 | tee eval-report.md >> "$GITHUB_STEP_SUMMARY"
+          cargo run --locked -q -p zen-cli -- eval --mock --held-out --min-pass-rate 1.0 | tee eval-report.md >> "$GITHUB_STEP_SUMMARY"
   security:
     runs-on: ubuntu-latest
     timeout-minutes: 15
