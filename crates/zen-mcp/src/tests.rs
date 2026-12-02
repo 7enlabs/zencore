@@ -3559,23 +3559,23 @@ fn load_mcp_configs_ex_accepts_stdio_and_http_kinds() {
 /// the substitution itself.
 #[test]
 fn expand_with_missing_substitutes_set_var_everywhere() {
-    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_SET", "expanded");
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_EVERYWHERE", "expanded");
     let mut env = BTreeMap::new();
     env.insert(
         "TOKEN".to_string(),
-        "pre-${ZEN_MCP_TEST_401_SET}-post".to_string(),
+        "pre-${ZEN_MCP_TEST_401_EVERYWHERE}-post".to_string(),
     );
     let mut headers = BTreeMap::new();
     headers.insert(
-        "X-${ZEN_MCP_TEST_401_SET}".to_string(),
-        "Bearer ${ZEN_MCP_TEST_401_SET}".to_string(),
+        "X-${ZEN_MCP_TEST_401_EVERYWHERE}".to_string(),
+        "Bearer ${ZEN_MCP_TEST_401_EVERYWHERE}".to_string(),
     );
     let cfg = McpServerConfig {
         kind: Some("http".into()),
-        command: Some("run-${ZEN_MCP_TEST_401_SET}".into()),
-        args: vec!["${ZEN_MCP_TEST_401_SET}".into(), "plain".into()],
+        command: Some("run-${ZEN_MCP_TEST_401_EVERYWHERE}".into()),
+        args: vec!["${ZEN_MCP_TEST_401_EVERYWHERE}".into(), "plain".into()],
         env,
-        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_SET}".into()),
+        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_EVERYWHERE}".into()),
         headers,
     };
     let mut missing = Vec::new();
@@ -3622,9 +3622,9 @@ fn expand_with_missing_uses_default_when_var_unset() {
 /// default branch over the environment lookup.
 #[test]
 fn expand_with_missing_prefers_set_var_over_default() {
-    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_SET", "from-env");
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_PREFERS", "from-env");
     let cfg = McpServerConfig {
-        command: Some("${ZEN_MCP_TEST_401_SET:-from-default}".into()),
+        command: Some("${ZEN_MCP_TEST_401_PREFERS:-from-default}".into()),
         ..empty_cfg()
     };
     let mut missing = Vec::new();
@@ -3639,9 +3639,9 @@ fn expand_with_missing_prefers_set_var_over_default() {
 /// yields the empty substitution and reports nothing missing.
 #[test]
 fn expand_with_missing_treats_empty_env_value_as_present() {
-    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_SET", "");
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_EMPTYVAL", "");
     let cfg = McpServerConfig {
-        command: Some("a${ZEN_MCP_TEST_401_SET}b".into()),
+        command: Some("a${ZEN_MCP_TEST_401_EMPTYVAL}b".into()),
         ..empty_cfg()
     };
     let mut missing = Vec::new();
@@ -3656,9 +3656,9 @@ fn expand_with_missing_treats_empty_env_value_as_present() {
 /// just the first. Kills a `replacen(..., 1)` style mutant.
 #[test]
 fn expand_with_missing_substitutes_every_occurrence() {
-    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_SET", "x");
+    let _guard = TestEnvGuard::set("ZEN_MCP_TEST_401_OCCUR", "x");
     let cfg = McpServerConfig {
-        command: Some("${ZEN_MCP_TEST_401_SET}-${ZEN_MCP_TEST_401_SET}".into()),
+        command: Some("${ZEN_MCP_TEST_401_OCCUR}-${ZEN_MCP_TEST_401_OCCUR}".into()),
         ..empty_cfg()
     };
     let mut missing = Vec::new();
@@ -3692,32 +3692,32 @@ fn expand_with_missing_does_not_reexpand_replacement() {
 /// collect across entries).
 #[test]
 fn expand_with_missing_reports_missing_in_command_and_url() {
-    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISSING_A");
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISS_CMD");
     let cfg = McpServerConfig {
-        command: Some("${ZEN_MCP_TEST_401_MISSING_A}".into()),
+        command: Some("${ZEN_MCP_TEST_401_MISS_CMD}".into()),
         ..empty_cfg()
     };
     let mut missing = Vec::new();
     assert!(cfg.expand_with_missing(&mut missing).is_none());
-    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISSING_A".to_string()]);
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_CMD".to_string()]);
 
     let cfg = McpServerConfig {
-        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_MISSING_A}".into()),
+        url: Some("http://127.0.0.1/${ZEN_MCP_TEST_401_MISS_CMD}".into()),
         ..empty_cfg()
     };
     let mut missing = Vec::new();
     assert!(cfg.expand_with_missing(&mut missing).is_none());
-    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISSING_A".to_string()]);
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_CMD".to_string()]);
 }
 
 /// Missing vars in header keys and header values both abort
 /// expansion; neither half of the header expansion may be skipped.
 #[test]
 fn expand_with_missing_reports_missing_in_header_key_and_value() {
-    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISSING_A");
+    let _guard = TestEnvGuard::unset("ZEN_MCP_TEST_401_MISS_HDR");
     let mut headers = BTreeMap::new();
     headers.insert(
-        "X-${ZEN_MCP_TEST_401_MISSING_A}".to_string(),
+        "X-${ZEN_MCP_TEST_401_MISS_HDR}".to_string(),
         "value".to_string(),
     );
     let cfg = McpServerConfig {
@@ -3726,12 +3726,12 @@ fn expand_with_missing_reports_missing_in_header_key_and_value() {
     };
     let mut missing = Vec::new();
     assert!(cfg.expand_with_missing(&mut missing).is_none());
-    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISSING_A".to_string()]);
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_HDR".to_string()]);
 
     let mut headers = BTreeMap::new();
     headers.insert(
         "X-Key".to_string(),
-        "Bearer ${ZEN_MCP_TEST_401_MISSING_A}".to_string(),
+        "Bearer ${ZEN_MCP_TEST_401_MISS_HDR}".to_string(),
     );
     let cfg = McpServerConfig {
         headers,
@@ -3739,7 +3739,7 @@ fn expand_with_missing_reports_missing_in_header_key_and_value() {
     };
     let mut missing = Vec::new();
     assert!(cfg.expand_with_missing(&mut missing).is_none());
-    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISSING_A".to_string()]);
+    assert_eq!(missing, vec!["ZEN_MCP_TEST_401_MISS_HDR".to_string()]);
 }
 
 /// Args collect every missing var instead of stopping at the first
