@@ -1097,10 +1097,12 @@ fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
 /// where EWMH window management does not apply (plan risk 1:
 /// the portal flow asks the user per session; there is no
 /// silent path, so the X11 backend reports unavailability).
+#[cfg(any(test, target_os = "linux"))]
 fn wayland_session_type(session_type: Option<&str>) -> bool {
     session_type.is_some_and(|t| t.eq_ignore_ascii_case("wayland"))
 }
 
+#[cfg(target_os = "linux")]
 const WAYLAND_UNAVAILABLE: &str = "window management is not available on Wayland without the desktop portal (the compositor must approve remote-desktop access per session); this build ships the X11 backend only, so launch/focus/close are observe-only here";
 
 /// Parse a 32-bit-format X11 property value into cardinals.
@@ -1549,8 +1551,6 @@ mod win32 {
             len: u32,
             ret_len: *mut u32,
         ) -> i32;
-        pub fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
-        pub fn GetSidSubAuthority(sid: *mut c_void, index: u32) -> *mut u32;
     }
 
     /// Integrity level (last SID sub-authority) of a process
@@ -7103,14 +7103,17 @@ mod tests {
 
     /// Serialises the tests that mutate process env (DISPLAY,
     /// PATH) so parallel test threads do not race each other.
+    #[cfg(target_os = "linux")]
     static ENV_TEST_LOCK: std::sync::LazyLock<StdMutex<()>> =
         std::sync::LazyLock::new(|| StdMutex::new(()));
 
+    #[cfg(target_os = "linux")]
     struct EnvRestore {
         key: &'static str,
         old: Option<String>,
     }
 
+    #[cfg(target_os = "linux")]
     impl EnvRestore {
         fn set(key: &'static str, val: &str) -> Self {
             let old = std::env::var(key).ok();
@@ -7124,6 +7127,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     impl Drop for EnvRestore {
         fn drop(&mut self) {
             match &self.old {
