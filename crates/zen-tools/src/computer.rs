@@ -1170,6 +1170,29 @@ fn sid_len(count: usize) -> usize {
     8 + count * 4
 }
 
+/// Whether a token-info buffer can hold the fixed-size
+/// TOKEN_MANDATORY_LABEL header the Windows shell reads
+/// first. Split out so the bound is unit-tested on Linux;
+/// the shell itself only runs on Windows.
+#[cfg(any(test, target_os = "windows"))]
+fn label_fits(buffer_len: usize, label_size: usize) -> Option<()> {
+    (buffer_len >= label_size).then_some(())
+}
+
+/// Byte range of the SID inside a TOKEN_MANDATORY_LABEL
+/// buffer, validated against the buffer length: the SID
+/// offset must land inside the buffer and the full SID its
+/// count byte declares must fit; any failed bound
+/// yields no range, so the caller never slices past the buffer.
+#[cfg(any(test, target_os = "windows"))]
+fn sid_range(buffer_len: usize, sid_offset: usize, count: usize) -> Option<std::ops::Range<usize>> {
+    if count == 0 {
+        return None;
+    }
+    let end = sid_offset.checked_add(sid_len(count))?;
+    (end <= buffer_len).then_some(sid_offset..end)
+}
+
 /// Integrity RID of one SID, parsed from its raw bytes: the
 /// last sub-authority. A SID is revision(1), sub-authority
 /// count(1), authority(6), then count little-endian u32
@@ -1610,6 +1633,7 @@ mod win32 {
             if ok == 0 {
                 return None;
             }
+            super::label_fits(buffer.len(), std::mem::size_of::<TokenMandatoryLabel>())?;
             let label = &*(buffer.as_ptr().cast::<TokenMandatoryLabel>());
             // Read for completeness: the integrity RID below is
             // the value that matters, attributes carries flags
@@ -1619,15 +1643,18 @@ mod win32 {
             if sid.is_null() {
                 return None;
             }
-            // SID header is 8 bytes; the count byte sizes the
-            // full SID so the pure parser can read its bytes.
-            let header = std::slice::from_raw_parts(sid.cast::<u8>(), 8);
+            // The SID lives inside the token-info buffer;
+            // validate every bound against the buffer length
+            // before slicing it, so a short or corrupt
+            // buffer yields None instead of an
+            // out-of-bounds read. The SID header is 8
+            // bytes; its count byte sizes the full SID.
+            let sid_offset = (sid as usize).checked_sub(buffer.as_ptr() as usize)?;
+            let header_end = sid_offset.checked_add(8)?;
+            let header = buffer.get(sid_offset..header_end)?;
             let count = usize::from(header[1]);
-            if count == 0 {
-                return None;
-            }
-            let sid_bytes = std::slice::from_raw_parts(sid.cast::<u8>(), super::sid_len(count));
-            super::sid_integrity_rid(sid_bytes)
+            let range = super::sid_range(buffer.len(), sid_offset, count)?;
+            super::sid_integrity_rid(&buffer[range])
         }
     }
 
@@ -6634,6 +6661,30 @@ mod tests {
         assert_eq!(sid_integrity_rid(&[1u8, 1, 0, 0, 0, 0, 0, 16, 0x00]), None);
         assert_eq!(sid_integrity_rid(&[]), None);
         assert_eq!(sid_integrity_rid(&[1u8]), None);
+    }
+
+    #[test]
+    fn label_fits_requires_the_whole_header() {
+        assert_eq!(label_fits(16, 16), Some(()));
+        assert_eq!(label_fits(17, 16), Some(()));
+        assert_eq!(label_fits(15, 16), None);
+        assert_eq!(label_fits(0, 16), None);
+    }
+
+    #[test]
+    fn sid_range_validates_every_bound() {
+        // One sub-authority: SID is 12 bytes at offset 16.
+        assert_eq!(sid_range(28, 16, 1), Some(16..28));
+        // Two sub-authorities: SID is 16 bytes.
+        assert_eq!(sid_range(32, 16, 2), Some(16..32));
+        // Declared SID runs one byte past the buffer.
+        assert_eq!(sid_range(27, 16, 1), None);
+        // Offset already past the buffer.
+        assert_eq!(sid_range(28, 29, 1), None);
+        // A SID with no sub-authorities carries no RID.
+        assert_eq!(sid_range(28, 16, 0), None);
+        // Offset arithmetic must not wrap.
+        assert_eq!(sid_range(usize::MAX, usize::MAX - 4, 1), None);
     }
 
     #[test]
