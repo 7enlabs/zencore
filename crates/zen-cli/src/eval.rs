@@ -1313,7 +1313,7 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReport> {
         },
         &baseline,
         infra_error,
-        opts.round > 1,
+        already_rerun(opts.round),
     );
     let report = EvalReport {
         model: if opts.mock {
@@ -1340,6 +1340,12 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReport> {
         )?;
     }
     Ok(report)
+}
+
+/// Round 1 is the first attempt; any later round is the
+/// rerun the gate allows after an infrastructure error.
+pub fn already_rerun(round: usize) -> bool {
+    round > 1
 }
 
 /// A run carries an infrastructure error when a task failed
@@ -1474,6 +1480,26 @@ pub fn loop_next(round: usize, max_rounds: usize, verdict: LiveGateVerdict) -> L
     }
 }
 
+/// Parse a stored gate verdict string back into the
+/// verdict enum. Unknown strings fail closed.
+pub fn verdict_from_str(value: &str) -> LiveGateVerdict {
+    match value {
+        "pass" => LiveGateVerdict::Pass,
+        "rerun-once" => LiveGateVerdict::RerunOnce,
+        _ => LiveGateVerdict::Fail,
+    }
+}
+
+/// The round to run next, or None when the loop stops:
+/// only an infrastructure rerun inside the round budget
+/// continues, advancing the round by one.
+pub fn next_round(round: usize, max_rounds: usize, verdict: LiveGateVerdict) -> Option<usize> {
+    match loop_next(round, max_rounds, verdict) {
+        LoopAction::Continue => Some(round + 1),
+        LoopAction::Stop => None,
+    }
+}
+
 /// Loop driver (LoopForge Chặng 0): repeat the eval with
 /// the same configuration, recording each round in the
 /// ledger when one is configured. Stops at the first pass
@@ -1487,15 +1513,11 @@ pub async fn run_eval_loop(opts: &EvalOptions, max_rounds: usize) -> Result<Vec<
         let mut round_opts = opts.clone();
         round_opts.round = round;
         let report = run_eval(&round_opts).await?;
-        let verdict = match report.gate_verdict.as_str() {
-            "pass" => LiveGateVerdict::Pass,
-            "rerun-once" => LiveGateVerdict::RerunOnce,
-            _ => LiveGateVerdict::Fail,
-        };
+        let verdict = verdict_from_str(&report.gate_verdict);
         reports.push(report);
-        match loop_next(round, max_rounds, verdict) {
-            LoopAction::Continue => round += 1,
-            LoopAction::Stop => break,
+        match next_round(round, max_rounds, verdict) {
+            Some(next) => round = next,
+            None => break,
         }
     }
     Ok(reports)
@@ -2325,6 +2347,12 @@ mod tests {
             report_gate_verdict(false, counts(9, 10, 0, 0), &baseline, false, false),
             LiveGateVerdict::Pass
         );
+        // No tasks at all is no evidence: mock fails closed
+        // instead of passing on 0 == 0.
+        assert_eq!(
+            report_gate_verdict(true, counts(0, 0, 0, 0), &baseline, false, false),
+            LiveGateVerdict::Fail
+        );
     }
 
     #[test]
@@ -2474,6 +2502,62 @@ mod tests {
         assert!(!record.infra_error);
         assert!(!record.git_head.is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn default_dev_set_is_the_dev_name() {
+        assert_eq!(default_dev_set(), "dev");
+        assert_eq!(default_dev_set(), DEV_SET_NAME);
+    }
+
+    #[test]
+    fn current_git_head_matches_git_or_reports_unknown() {
+        let head = current_git_head();
+        let git = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output();
+        match git {
+            Ok(out) if out.status.success() => {
+                let expected = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                assert_eq!(head, expected);
+                assert_eq!(head.len(), 40);
+                assert!(head.chars().all(|c| c.is_ascii_hexdigit()));
+            }
+            _ => assert_eq!(head, "unknown"),
+        }
+    }
+
+    #[test]
+    fn already_rerun_only_after_the_first_round() {
+        assert!(!already_rerun(1));
+        assert!(already_rerun(2));
+        assert!(already_rerun(3));
+    }
+
+    #[test]
+    fn verdict_from_str_round_trips_and_fails_closed() {
+        assert_eq!(verdict_from_str("pass"), LiveGateVerdict::Pass);
+        assert_eq!(verdict_from_str("fail"), LiveGateVerdict::Fail);
+        assert_eq!(verdict_from_str("rerun-once"), LiveGateVerdict::RerunOnce);
+        assert_eq!(verdict_from_str(""), LiveGateVerdict::Fail);
+        assert_eq!(verdict_from_str("garbage"), LiveGateVerdict::Fail);
+        for v in [
+            LiveGateVerdict::Pass,
+            LiveGateVerdict::Fail,
+            LiveGateVerdict::RerunOnce,
+        ] {
+            assert_eq!(verdict_from_str(v.as_str()), v);
+        }
+    }
+
+    #[test]
+    fn next_round_advances_only_for_reruns_inside_budget() {
+        assert_eq!(next_round(1, 3, LiveGateVerdict::RerunOnce), Some(2));
+        assert_eq!(next_round(2, 3, LiveGateVerdict::RerunOnce), Some(3));
+        assert_eq!(next_round(3, 3, LiveGateVerdict::RerunOnce), None);
+        assert_eq!(next_round(1, 3, LiveGateVerdict::Pass), None);
+        assert_eq!(next_round(1, 3, LiveGateVerdict::Fail), None);
+        assert_eq!(next_round(1, 1, LiveGateVerdict::RerunOnce), None);
     }
 
     #[test]
