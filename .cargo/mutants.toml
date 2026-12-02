@@ -874,4 +874,34 @@ exclude_re = [
   # stops being equivalent: remove this exclusion and kill it with
   # that test.
   "repl\\.rs:3044:43: replace && with \\|\\| in slash_custom_command",
+  # Phase 3 (B-666), computer.rs Windows/macOS window-backend
+  # shells. PLATFORM-UNREACHABLE (not equivalent): the mutants
+  # job runs on ubuntu-latest only (ci.yml), so no test it runs
+  # can execute these Windows FFI / macOS osascript bodies, and
+  # a mutant there cannot be killed by the Linux suite. Every
+  # decision these shells make lives in a cfg(any(test, ...))
+  # pure helper unit-tested on Linux (wide, sid_len,
+  # sid_integrity_rid, elevation_refusal, validate_hwnd,
+  # foreground_result, post_close_result, close_error_code,
+  # found_window, mac_launch_plan, find_mac_window,
+  # mac_window_for_pid, mac_close_argv, osascript_result,
+  # osascript_error). The shells themselves compile and run on
+  # their platforms in CI (windows-test.yml on windows-latest,
+  # test-macos), including on-platform tests for
+  # win32::integrity_level (current process) and run_osascript.
+  # EXPIRY: if the mutants job gains Windows or macOS shards,
+  # remove these exclusions and kill the mutants with the
+  # on-platform tests; also remove any entry whose shell gains
+  # logic that is not delegated to a tested pure helper.
+  "replace win32::integrity_level -> Option<u32> with (None|Some\\(0\\)|Some\\(1\\))",
+  "replace \\|\\| with && in win32::integrity_level",
+  "replace == with != in win32::integrity_level",
+  "replace WindowsWindowBackend::hwnd -> Result<win32::Hwnd, String> with Ok\\(Default::default\\(\\)\\)",
+  "replace WindowsWindowBackend::pid_of -> u32 with (0|1)",
+  "replace WindowsWindowBackend::refuse_if_elevated -> Result<\\(\\), String> with Ok\\(\\(\\)\\)",
+  "replace <impl WindowBackend for WindowsWindowBackend>::(launch|launch_url|focus|close|unsaved_state|window_for_pid) ->",
+  "replace mac_window_rows -> Result<Vec<MacWindowRow>, String> with",
+  "replace mac_window -> Result<\\(u32, String\\), String> with",
+  "replace run_osascript -> Result<\\(\\), String> with Ok\\(\\(\\)\\)",
+  "replace <impl WindowBackend for MacWindowBackend>::(launch|launch_url|focus|close|unsaved_state|window_for_pid) ->",
 ]
