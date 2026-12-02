@@ -377,6 +377,51 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                 );
             }
             let doctor_code = if key_missing { exit_code::AUTH } else { 0 };
+            // Issue #668: verify the key instead of just describing it.
+            // A key that is "configured" but belongs to another provider
+            // dies with a bare 401 at the first prompt; the doctor now
+            // says so up front. Best-effort: offline, quiet, ollama or
+            // an unknown provider leaves the old line untouched.
+            let key_check = if !cli.quiet && !cfg.ollama {
+                match (cfg.api_key(), models::provider_for_base_url(&cfg.base_url)) {
+                    (Some(key), Some(provider)) => {
+                        Some((provider, models::check_api_key(&cfg.base_url, key).await))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let api_key_line = match &key_check {
+                Some((provider, models::KeyCheck::Valid)) => {
+                    format!("configured (hidden), valid for {provider}")
+                }
+                Some((provider, models::KeyCheck::Rejected)) => {
+                    format!("configured (hidden), rejected by {provider}")
+                }
+                Some((provider, models::KeyCheck::Unknown)) => {
+                    format!("configured (hidden), could not verify for {provider}")
+                }
+                None => {
+                    if cfg.api_key().is_some() {
+                        "configured (hidden)".to_string()
+                    } else {
+                        "not set".to_string()
+                    }
+                }
+            };
+            let api_key_status = match &key_check {
+                Some((_, models::KeyCheck::Valid)) => "valid",
+                Some((_, models::KeyCheck::Rejected)) => "rejected",
+                Some((_, models::KeyCheck::Unknown)) => "unknown",
+                None => {
+                    if cfg.api_key().is_some() {
+                        "not verified"
+                    } else {
+                        "not set"
+                    }
+                }
+            };
             match cli.effective_output_format() {
                 OutputFormat::Json | OutputFormat::StreamJson => {
                     if cli.quiet {
@@ -388,11 +433,8 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                         "revision": env!("ZEN_GIT_SHA"),
                         "model": cfg.model,
                         "base_url": cfg.base_url,
-                        "api_key": if cfg.api_key().is_some() {
-                            "configured (hidden)"
-                        } else {
-                            "not set"
-                        },
+                        "api_key": api_key_line,
+                        "api_key_status": api_key_status,
                         "ollama": cfg.ollama,
                         "permission_mode": cfg.permission_mode.to_string(),
                         "permission_classifier": {
@@ -420,14 +462,7 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                     if cfg.ollama {
                         println!("  provider: ollama (local)");
                     }
-                    println!(
-                        "  api_key: {}",
-                        if cfg.api_key().is_some() {
-                            "configured (hidden)"
-                        } else {
-                            "not set"
-                        }
-                    );
+                    println!("  api_key: {}", api_key_line);
                     println!("  permission_mode: {}", cfg.permission_mode);
                     println!(
                         "  permission_classifier: {} (safe_auto_allow: {})",

@@ -768,6 +768,18 @@ fn short_error(msg: &str) -> String {
     s
 }
 
+/// True when a probe failure is a rejected key (401 / unauthorized):
+/// every model at the same base URL shares the key, so one such
+/// failure means the rest will fail identically (issue #668). Only the
+/// wrong-key shape fails fast; other failures (model not found, rate
+/// limit, timeout) keep probing the remaining models.
+fn is_auth_probe_error(msg: &str) -> bool {
+    msg.contains("401")
+        || msg.contains("Unauthorized")
+        || msg.contains("unauthorized")
+        || msg.contains("authentication failed")
+}
+
 pub struct ProbeClient {
     base_url: String,
     api_key: Option<String>,
@@ -885,6 +897,45 @@ pub struct DiscoveredModel {
 
 fn id_looks_free(id: &str) -> bool {
     id.ends_with(":free")
+}
+
+/// Result of verifying an API key against a base URL (issue #668):
+/// the doctor reports whether the key actually works, instead of
+/// just "configured".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The provider accepted the key (2xx from GET /models).
+    Valid,
+    /// The provider rejected the key (401/403).
+    Rejected,
+    /// Could not tell (network error, timeout, other status).
+    Unknown,
+}
+
+/// Verify an API key against a base URL by calling GET /models once.
+/// Best-effort: never fails, and never takes long (5s timeout), so the
+/// doctor stays usable offline.
+pub async fn check_api_key(base_url: &str, api_key: &str) -> KeyCheck {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return KeyCheck::Unknown,
+    };
+    let resp = match http.get(&url).bearer_auth(api_key).send().await {
+        Ok(r) => r,
+        Err(_) => return KeyCheck::Unknown,
+    };
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        KeyCheck::Valid
+    } else if status == 401 || status == 403 {
+        KeyCheck::Rejected
+    } else {
+        KeyCheck::Unknown
+    }
 }
 
 pub async fn fetch_models_list(base_url: &str, api_key: Option<&str>) -> Vec<DiscoveredModel> {
@@ -1051,6 +1102,21 @@ pub async fn models_command(
                             probe.last_error.as_deref().unwrap_or("unknown error")
                         )
                     }
+                );
+            }
+            // Issue #668: one rejected key fails every probe identically
+            // (same key, same base URL), so stop after the first 401
+            // instead of repeating it for each model.
+            if !probe.success && probe.last_error.as_deref().is_some_and(is_auth_probe_error) {
+                let provider = provider_for_base_url(&cfg.base_url);
+                let env = provider
+                    .and_then(provider_api_key_env)
+                    .unwrap_or("ZEN_API_KEY");
+                anyhow::bail!(
+                    "API key rejected by {} ({}). The key does not belong to this provider: set {}, or change --base-url.",
+                    cfg.base_url,
+                    probe.last_error.as_deref().unwrap_or("unauthorized"),
+                    env
                 );
             }
             results.push(probe);

@@ -314,12 +314,18 @@ pub fn request_tool_names(raw: &str) -> Vec<String> {
 /// Every test that runs the binary as a subprocess must go through this
 /// helper (or `ZenRun::command`, which calls it): it pins a hermetic
 /// baseline so a developer's shell cannot smuggle a key, model, base URL
-/// or settings path into the child - ZEN_API_KEY=dummy, ZEN_MODEL /
+/// or settings path into the child - ZEN_API_KEY=<redacted>
 /// ZEN_BASE_URL / OPENAI_API_KEY / ZEN_SETTINGS removed, ZEN_TRUST_FOLDER=1,
 /// DO_NOT_TRACK=1 (telemetry notice + ping off in tests).
 /// HOME/USERPROFILE stay per-site: each test owns its temp home.
+///
+/// The placeholder key is shaped like a real OpenRouter key
+/// (`sk-or-...`) because the default base URL is OpenRouter and the
+/// provider-mismatch check (issue #668) rejects a generic key whose
+/// prefix cannot belong to the provider named by base_url. It is still
+/// obviously fake: no test ever sends it to a real provider.
 pub fn scrub_zen_env(mut cmd: std::process::Command) -> std::process::Command {
-    cmd.env("ZEN_API_KEY", "dummy")
+    cmd.env("ZEN_API_KEY", "sk-or-dummy-test-key")
         .env_remove("ZEN_MODEL")
         .env_remove("ZEN_BASE_URL")
         .env_remove("OPENAI_API_KEY")
