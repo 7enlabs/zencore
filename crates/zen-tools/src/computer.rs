@@ -1523,6 +1523,13 @@ mod win32 {
         pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
         pub fn SetForegroundWindow(hwnd: Hwnd) -> i32;
         pub fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    // ShellExecuteW lives in shell32.dll, not user32: declaring
+    // it in the user32 block above compiles but fails the MSVC
+    // link with LNK2019 (PR #671 windows-check, 2026-12-02).
+    #[link(name = "shell32")]
+    unsafe extern "system" {
         pub fn ShellExecuteW(
             hwnd: Hwnd,
             operation: *const u16,
@@ -7350,17 +7357,52 @@ mod tests {
         use x11rb::wrapper::ConnectionExt as _;
 
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(xvfb) = start_xvfb() else {
-            // No Xvfb on this machine: the EWMH helpers need a
-            // live X server, so this test cannot run here.
-            return;
+        // A display can pass the readiness probe inside
+        // start_xvfb and still drop the next connection (CI
+        // mutants baseline, 2026-12-02: UnexpectedEof on the
+        // listener connect), so retry the whole bring-up on a
+        // fresh server a few times before failing loudly.
+        // Skipping stays reserved for machines with no Xvfb
+        // server at all, as before.
+        let mut last_err = String::new();
+        let mut setup = None;
+        for attempt in 0..3u64 {
+            let Some(xvfb) = start_xvfb() else {
+                break;
+            };
+            let (listener, screen) =
+                match x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display)) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        last_err = format!("connect listener: {e}");
+                        drop(xvfb);
+                        std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                        continue;
+                    }
+                };
+            match x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display)) {
+                Ok((creator, _)) => {
+                    setup = Some((xvfb, listener, screen, creator));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("connect creator: {e}");
+                    drop(xvfb);
+                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                }
+            }
+        }
+        let Some((xvfb, listener, screen, creator)) = setup else {
+            if last_err.is_empty() {
+                // No Xvfb on this machine: the EWMH helpers
+                // need a live X server, so this test cannot
+                // run here.
+                return;
+            }
+            panic!("x11 bring-up failed after retries: {last_err}");
         };
         let _display = EnvRestore::set("DISPLAY", &xvfb.display);
         let _session = EnvRestore::set("XDG_SESSION_TYPE", "x11");
-
-        let (listener, screen) =
-            x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display))
-                .expect("connect listener");
         let root = listener.setup().roots[screen].root;
         let root_depth = listener.setup().roots[screen].root_depth;
         let root_visual = listener.setup().roots[screen].root_visual;
@@ -7375,8 +7417,6 @@ mod tests {
             .expect("select root events check");
         listener.flush().expect("flush listener");
 
-        let (creator, _) = x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display))
-            .expect("connect creator");
         let window = creator.generate_id().expect("window id");
         creator
             .create_window(
