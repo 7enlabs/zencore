@@ -117,7 +117,14 @@ jobs:
               echo "job list query failed (attempt $attempt); will retry"
               job_id=""
             fi
-            if [ -n "$job_id" ] && gh run view "${{ github.run_id }}" --job "$job_id" --log > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
+            # Fetch via the jobs logs API, not `gh run view --log`:
+            # run view cannot read a job log while the workflow run
+            # is still in progress (this gate job is part of it), so
+            # on PR #670 run 46809935625 all 6 attempts failed and
+            # the gate failed closed on a plain 429 timeout. The
+            # jobs/{id}/logs endpoint serves a completed job's log
+            # mid-run (verified 2026-12-02).
+            if [ -n "$job_id" ] && gh api "repos/${{ github.repository }}/actions/jobs/$job_id/logs" > pr-agent.log 2>/dev/null && [ -s pr-agent.log ]; then
               break
             fi
             echo "job log not available yet (attempt $attempt); waiting 15s"
