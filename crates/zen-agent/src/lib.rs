@@ -8,6 +8,7 @@ pub mod finish;
 pub mod guard;
 pub mod loop_guard;
 pub mod plan;
+pub mod prompt;
 pub mod providers;
 pub mod prune;
 pub mod repair;

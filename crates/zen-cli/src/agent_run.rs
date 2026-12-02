@@ -1039,7 +1039,7 @@ pub(crate) async fn run_agent_with_result(args: AgentRunArgs<'_>) -> Result<(i32
         Some(body) => format!(
             "{}\n\n{}",
             body,
-            crate::system_prompt::environment_block(cwd)
+            zen_agent::prompt::environment_block(&crate::system_prompt::environment_info(cwd))
         ),
         None => system_prompt.to_string(),
     };
