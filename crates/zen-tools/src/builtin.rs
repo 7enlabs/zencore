@@ -2276,6 +2276,9 @@ pub fn builtin_tools() -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(crate::computer::ComputerScrollTool),
         std::sync::Arc::new(crate::computer::ComputerTypeTool),
         std::sync::Arc::new(crate::computer::ComputerKeyTool),
+        std::sync::Arc::new(crate::computer::ComputerLaunchTool),
+        std::sync::Arc::new(crate::computer::ComputerFocusTool),
+        std::sync::Arc::new(crate::computer::ComputerCloseTool),
         std::sync::Arc::new(TodoWriteTool),
     ]
 }
@@ -2797,6 +2800,9 @@ mod tests {
                 "computer_scroll",
                 "computer_type",
                 "computer_key",
+                "computer_launch",
+                "computer_focus",
+                "computer_close",
                 "TodoWrite"
             ]
         );
@@ -2832,6 +2838,9 @@ mod tests {
                 && !readonly("computer_scroll")
                 && !readonly("computer_type")
                 && !readonly("computer_key")
+                && !readonly("computer_launch")
+                && !readonly("computer_focus")
+                && !readonly("computer_close")
         );
     }
 

@@ -288,6 +288,11 @@ pub fn is_edit_tool(name: &str) -> bool {
             | crate::computer::COMPUTER_SCROLL
             | crate::computer::COMPUTER_TYPE
             | crate::computer::COMPUTER_KEY
+            // Computer-use (stage 2 Phase 3): the three window/app
+            // tools, same ACP mapping.
+            | crate::computer::COMPUTER_LAUNCH
+            | crate::computer::COMPUTER_FOCUS
+            | crate::computer::COMPUTER_CLOSE
     )
 }
 
@@ -765,7 +770,9 @@ impl RulePermissions {
             } else {
                 ctx.session_id.clone()
             };
-            let window = crate::computer::focused_window_label(&session_key);
+            // Phase 3: the audit names the target window/app of
+            // the call, not just the focused window.
+            let window = crate::computer::audit_target_label(&session_key, tool_name, input);
             eprintln!(
                 "{}",
                 computer_permission_audit_line(
@@ -935,19 +942,22 @@ impl RulePermissions {
                 } else {
                     ctx.session_id.clone()
                 };
-                let chord = if tool_name == crate::computer::COMPUTER_KEY {
-                    input
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .and_then(|k| crate::computer::parse_key_chord(k).ok())
+                // Phase 3 window tools classify their target
+                // window/app; Phase 2 input tools classify the
+                // focused window (plus the chord, for key).
+                let mark = if crate::computer::is_computer_window_tool(tool_name) {
+                    crate::computer::classify_window_call(tool_name, &session_key, input)
                 } else {
-                    None
+                    let chord = if tool_name == crate::computer::COMPUTER_KEY {
+                        input
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .and_then(|k| crate::computer::parse_key_chord(k).ok())
+                    } else {
+                        None
+                    };
+                    crate::computer::classify_computer_call(tool_name, &session_key, chord.as_ref())
                 };
-                let mark = crate::computer::classify_computer_call(
-                    tool_name,
-                    &session_key,
-                    chord.as_ref(),
-                );
                 if mark.password {
                     return (
                         PermissionDecision::Ask,
@@ -966,6 +976,15 @@ impl RulePermissions {
                         },
                     );
                 }
+                if mark.unsaved {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.unsaved".into(),
+                        },
+                    );
+                }
                 if mark.unclassified {
                     return (
                         PermissionDecision::Ask,
@@ -975,7 +994,14 @@ impl RulePermissions {
                         },
                     );
                 }
-                if mode == PermissionMode::BypassPermissions {
+                // Phase 3 window tools ask in every mode and no
+                // allow rule auto-allows them (launching an app
+                // is strictly more powerful than a click, whose
+                // plain case an allow rule may pass in Default);
+                // Phase 2 input tools keep the Bypass carve-out.
+                if crate::computer::is_computer_window_tool(tool_name)
+                    || mode == PermissionMode::BypassPermissions
+                {
                     return (
                         PermissionDecision::Ask,
                         GateInfo {
@@ -1355,6 +1381,9 @@ pub fn suggested_rule(tool_name: &str, input: &Value) -> Option<String> {
         "computer_scroll" => Some("ComputerScroll".to_string()),
         "computer_type" => Some("ComputerType".to_string()),
         "computer_key" => Some("ComputerKey".to_string()),
+        "computer_launch" => Some("ComputerLaunch".to_string()),
+        "computer_focus" => Some("ComputerFocus".to_string()),
+        "computer_close" => Some("ComputerClose".to_string()),
         other => Some(other.to_string()),
     }
 }
@@ -3562,6 +3591,256 @@ mod permission_tests {
             suggested_rule("computer_key", &serde_json::json!({})),
             Some("ComputerKey".to_string())
         );
+    }
+
+    // Computer-use (stage 2 Phase 3): window/app tools ask in
+    // every mode, and no allow rule auto-allows them.
+    fn phase3_windows() -> Vec<crate::computer::WindowInfo> {
+        vec![
+            crate::computer::WindowInfo {
+                id: 11,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+            crate::computer::WindowInfo {
+                id: 22,
+                title: "Notes - draft".to_string(),
+                app: "gedit".to_string(),
+                x: 810,
+                y: 10,
+                width: 400,
+                height: 300,
+                focused: false,
+            },
+        ]
+    }
+
+    fn phase3_input(tool: &str) -> Value {
+        match tool {
+            "computer_launch" => serde_json::json!({"app": "xcalc"}),
+            "computer_focus" => serde_json::json!({"window_id": 22}),
+            "computer_close" => serde_json::json!({"window_id": 22}),
+            _ => serde_json::json!({}),
+        }
+    }
+
+    const COMPUTER_WINDOW_TOOLS: [&str; 3] =
+        ["computer_launch", "computer_focus", "computer_close"];
+
+    #[test]
+    fn computer_window_tools_classification() {
+        for tool in COMPUTER_WINDOW_TOOLS {
+            assert!(crate::computer::is_computer_tool(tool), "{tool}");
+            assert!(crate::computer::is_computer_mutating(tool), "{tool}");
+            assert!(crate::computer::is_computer_window_tool(tool), "{tool}");
+            assert!(!tool_is_read_only(tool), "{tool}");
+            assert!(is_edit_tool(tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn computer_window_tools_deny_in_plan() {
+        let (dir, ctx) = browser_ctx();
+        crate::computer::seed_windows_for_test("perm-session", phase3_windows());
+        let p = browser_perms(PermissionMode::Plan, &[], &[], &[]);
+        for tool in COMPUTER_WINDOW_TOOLS {
+            let (d, info) = p.gate_decision(tool, &phase3_input(tool), false, &ctx);
+            assert!(is_deny(&d), "{tool}: expected Deny, got {d:?}");
+            assert_eq!(info.reason_code, "mode.plan.computer", "{tool}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_window_tools_ask_in_every_mode() {
+        let (dir, ctx) = browser_ctx();
+        crate::computer::seed_windows_for_test("perm-session", phase3_windows());
+        crate::computer::seed_unsaved_state_for_test(
+            "perm-session",
+            22,
+            crate::computer::UnsavedState::Clean,
+        );
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::AskAll,
+            PermissionMode::BypassPermissions,
+            PermissionMode::DontAsk,
+        ] {
+            let p = browser_perms(mode, &[], &[], &[]);
+            for tool in COMPUTER_WINDOW_TOOLS {
+                let (d, info) = p.gate_decision(tool, &phase3_input(tool), false, &ctx);
+                assert!(is_ask(&d), "{mode:?} {tool}: expected Ask, got {d:?}");
+                assert_eq!(info.reason_code, "computer.mutating", "{mode:?} {tool}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_window_tools_allow_rule_never_auto_allows() {
+        // Stricter than the Phase 2 plain-click case: an
+        // explicit allow rule for the window tools still asks,
+        // in Default and Bypass alike.
+        let (dir, ctx) = browser_ctx();
+        crate::computer::seed_windows_for_test("perm-session", phase3_windows());
+        crate::computer::seed_unsaved_state_for_test(
+            "perm-session",
+            22,
+            crate::computer::UnsavedState::Clean,
+        );
+        for mode in [PermissionMode::Default, PermissionMode::BypassPermissions] {
+            let p = browser_perms(
+                mode,
+                &["ComputerLaunch", "ComputerFocus", "ComputerClose"],
+                &[],
+                &[],
+            );
+            for tool in COMPUTER_WINDOW_TOOLS {
+                let (d, info) = p.gate_decision(tool, &phase3_input(tool), false, &ctx);
+                assert!(is_ask(&d), "{mode:?} {tool}: expected Ask, got {d:?}");
+                assert_eq!(info.reason_code, "computer.mutating", "{mode:?} {tool}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_close_unsaved_asks_separately_despite_allow_rule() {
+        let dir = tmpdir("computer-close-unsaved-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-close-unsaved-test");
+        crate::computer::seed_windows_for_test("computer-close-unsaved-test", phase3_windows());
+        // Unknown (nothing seeded): close asks for the
+        // unsaved-changes approval specifically.
+        let p = browser_perms(PermissionMode::Default, &["ComputerClose"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_close",
+            &phase3_input("computer_close"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "unknown unsaved: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.unsaved");
+        // Dirty: same separate approval.
+        crate::computer::seed_unsaved_state_for_test(
+            "computer-close-unsaved-test",
+            22,
+            crate::computer::UnsavedState::Dirty,
+        );
+        let (d, info) = p.gate_decision(
+            "computer_close",
+            &phase3_input("computer_close"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "dirty: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.unsaved");
+        // Clean: still asks (window tools never auto-allow),
+        // but as the plain mutating ask, not the unsaved one.
+        crate::computer::seed_unsaved_state_for_test(
+            "computer-close-unsaved-test",
+            22,
+            crate::computer::UnsavedState::Clean,
+        );
+        let (d, info) = p.gate_decision(
+            "computer_close",
+            &phase3_input("computer_close"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "clean: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.mutating");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_focus_password_target_asks_separately() {
+        let dir = tmpdir("computer-focus-password-gate");
+        let ctx = ToolContext::new(dir.clone(), "computer-focus-password-test");
+        let mut wins = phase3_windows();
+        wins[1].title = "Sign in".to_string();
+        crate::computer::seed_windows_for_test("computer-focus-password-test", wins);
+        let p = browser_perms(PermissionMode::Default, &["ComputerFocus"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_focus",
+            &phase3_input("computer_focus"),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "password focus: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.password");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_launch_destructive_app_asks_separately() {
+        let (dir, ctx) = browser_ctx();
+        let p = browser_perms(PermissionMode::Default, &["ComputerLaunch"], &[], &[]);
+        let (d, info) = p.gate_decision(
+            "computer_launch",
+            &serde_json::json!({"app": "disk-format-tool"}),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "destructive launch: expected Ask, got {d:?}");
+        assert_eq!(info.reason_code, "computer.destructive");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_window_tools_deny_rule_blocks() {
+        let (dir, ctx) = browser_ctx();
+        crate::computer::seed_windows_for_test("perm-session", phase3_windows());
+        let p = browser_perms(PermissionMode::Default, &[], &[], &["ComputerClose"]);
+        let d = p.check(
+            "computer_close",
+            &phase3_input("computer_close"),
+            false,
+            &ctx,
+        );
+        assert!(is_deny(&d), "deny ComputerClose: expected Deny, got {d:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn computer_window_tools_suggested_rules() {
+        assert_eq!(
+            suggested_rule("computer_launch", &serde_json::json!({})),
+            Some("ComputerLaunch".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_focus", &serde_json::json!({})),
+            Some("ComputerFocus".to_string())
+        );
+        assert_eq!(
+            suggested_rule("computer_close", &serde_json::json!({})),
+            Some("ComputerClose".to_string())
+        );
+        // Rule spelling matches only the same tool.
+        let cwd = PathBuf::from("/tmp/work");
+        assert!(rule_matches(
+            "ComputerLaunch",
+            "computer_launch",
+            &json!({}),
+            &cwd
+        ));
+        assert!(!rule_matches(
+            "ComputerLaunch",
+            "computer_focus",
+            &json!({}),
+            &cwd
+        ));
+        assert!(!rule_matches(
+            "ComputerClose",
+            "computer_click",
+            &json!({}),
+            &cwd
+        ));
     }
 
     #[test]

@@ -5084,6 +5084,7 @@ dependencies = [
  "tokio-tungstenite",
  "tungstenite",
  "walkdir",
+ "x11rb",
  "xcap",
  "zen-core",
 ]

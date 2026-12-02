@@ -9,6 +9,18 @@
 //! by enigo 0.6.1 behind one `InputBackend` trait. Tests use fake
 //! backends; live tests are `#[ignore]`-gated and run on a headed
 //! machine (Xvfb + a real window manager on the dev box).
+//! Phase 3 (windows and apps): `computer_launch`,
+//! `computer_focus` and `computer_close`, behind one
+//! `WindowBackend` trait (Linux X11 via EWMH, Windows via
+//! EnumWindows/SetForegroundWindow/WM_CLOSE, macOS via
+//! `open`/AppleScript; platforms without a real backend report
+//! unavailability instead of faking success). Window tools are
+//! stricter than the Phase 2 input tools: no allow rule ever
+//! auto-allows them, in any mode (launching an arbitrary app is
+//! strictly more powerful than a click), and `computer_close`
+//! needs its own approval whenever the window may hold unsaved
+//! changes (a backend that cannot tell always counts as
+//! "may hold").
 //!
 //! Decisions recorded here (Leader, PR #647 body):
 //! - Linux-first. The xcap backend is compiled out on musl builds
@@ -75,6 +87,9 @@ pub const COMPUTER_CLICK: &str = "computer_click";
 pub const COMPUTER_SCROLL: &str = "computer_scroll";
 pub const COMPUTER_TYPE: &str = "computer_type";
 pub const COMPUTER_KEY: &str = "computer_key";
+pub const COMPUTER_LAUNCH: &str = "computer_launch";
+pub const COMPUTER_FOCUS: &str = "computer_focus";
+pub const COMPUTER_CLOSE: &str = "computer_close";
 
 pub fn is_computer_tool(name: &str) -> bool {
     matches!(
@@ -86,16 +101,36 @@ pub fn is_computer_tool(name: &str) -> bool {
             | COMPUTER_SCROLL
             | COMPUTER_TYPE
             | COMPUTER_KEY
+            | COMPUTER_LAUNCH
+            | COMPUTER_FOCUS
+            | COMPUTER_CLOSE
     )
 }
 
-/// The mutating computer tools (plan section 5): desktop input.
-/// The permission gate never auto-allows them in any mode.
+/// The mutating computer tools (plan section 5): desktop input
+/// (Phase 2) and window/app management (Phase 3). The permission
+/// gate never auto-allows them in any mode.
 pub fn is_computer_mutating(name: &str) -> bool {
     matches!(
         name,
-        COMPUTER_MOVE | COMPUTER_CLICK | COMPUTER_SCROLL | COMPUTER_TYPE | COMPUTER_KEY
+        COMPUTER_MOVE
+            | COMPUTER_CLICK
+            | COMPUTER_SCROLL
+            | COMPUTER_TYPE
+            | COMPUTER_KEY
+            | COMPUTER_LAUNCH
+            | COMPUTER_FOCUS
+            | COMPUTER_CLOSE
     )
+}
+
+/// The Phase 3 window/app tools. Stricter than the Phase 2 input
+/// tools at the gate: an allow rule never auto-allows them in
+/// any mode (see the module note), so the gate returns `Ask`
+/// for them directly instead of falling through to the allow
+/// rules.
+pub fn is_computer_window_tool(name: &str) -> bool {
+    matches!(name, COMPUTER_LAUNCH | COMPUTER_FOCUS | COMPUTER_CLOSE)
 }
 
 /// Default downscale cap (Q8, Leader PR #647): the long edge of a
@@ -923,6 +958,966 @@ pub fn default_input_backend() -> Arc<dyn InputBackend> {
     Arc::new(EnigoInputBackend::new())
 }
 
+// ---------------------------------------------------------------------------
+// Windows and apps (Phase 3): launch/focus/close behind one trait.
+// Per-OS implementation follows the Phase 0 matrix: Linux X11 is
+// the measured backend (EWMH via x11rb); Windows and macOS are
+// implemented but headed-unmeasured (the phase PR states this);
+// Wayland window management needs the desktop portal per session
+// and reports unavailability instead of injecting silently.
+// ---------------------------------------------------------------------------
+
+/// Whether a window may hold unsaved changes, best effort (plan
+/// Phase 3). No supported OS exposes a reliable per-window dirty
+/// flag to another process (X11 has no standard flag at all), so
+/// real backends report `Unknown` and `computer_close` always
+/// asks for its own approval; `Clean` exists for backends that
+/// can prove it and for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedState {
+    Clean,
+    Dirty,
+    Unknown,
+}
+
+impl UnsavedState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnsavedState::Clean => "clean",
+            UnsavedState::Dirty => "dirty",
+            UnsavedState::Unknown => "unknown",
+        }
+    }
+
+    /// Anything but proven-clean may lose work on close, so it
+    /// needs the separate close approval.
+    pub fn may_hold_unsaved(self) -> bool {
+        self != UnsavedState::Clean
+    }
+}
+
+/// The one trait every window/app call goes through (plan
+/// section 7). Production code uses the per-OS backend; tests
+/// use a fake desktop that records calls and mutates its canned
+/// window list. Agent data never enters a shell string: apps
+/// launch through structured argv (`std::process::Command`),
+/// URLs through the OS opener API, and macOS AppleScript
+/// receives its inputs as argv, never interpolated.
+pub trait WindowBackend: Send + Sync {
+    /// Launch an app by name or path with structured argv.
+    /// Returns the spawned pid, or 0 when the OS launcher does
+    /// not expose one (macOS `open`); window matching then
+    /// falls back to the new-window diff.
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String>;
+    /// Open an http(s) URL in the default browser. The caller
+    /// runs the browser target check first (plan risk 6).
+    fn launch_url(&self, url: &str) -> Result<(), String>;
+    fn focus(&self, window_id: u32) -> Result<(), String>;
+    fn close(&self, window_id: u32) -> Result<(), String>;
+    fn unsaved_state(&self, window_id: u32) -> UnsavedState;
+    /// The window owned by `pid`, for launch matching
+    /// (EWMH `_NET_WM_PID` on X11, `EnumWindows` on Windows).
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String>;
+}
+
+/// Pick the window a launch produced: the pid-matched window
+/// wins when it is in the current list; otherwise the smallest
+/// window id that was not open before the launch (an app whose
+/// launcher forked, e.g. a single-instance terminal, still
+/// matches by diff). `None` while no new window has appeared.
+pub fn pick_launched_window(
+    before: &[u32],
+    current: &[WindowInfo],
+    pid_window: Option<u32>,
+) -> Option<WindowInfo> {
+    if let Some(id) = pid_window
+        && let Some(w) = current.iter().find(|w| w.id == id)
+    {
+        return Some(w.clone());
+    }
+    current
+        .iter()
+        .filter(|w| !before.contains(&w.id))
+        .min_by_key(|w| w.id)
+        .cloned()
+}
+
+/// Whether `window_id` is the focused window in this list.
+pub fn window_focused(windows: &[WindowInfo], window_id: u32) -> bool {
+    windows.iter().any(|w| w.id == window_id && w.focused)
+}
+
+/// Whether `window_id` no longer appears in this list.
+pub fn window_gone(windows: &[WindowInfo], window_id: u32) -> bool {
+    !windows.iter().any(|w| w.id == window_id)
+}
+
+/// Host part of a URL for audit lines: the audit logs the host
+/// only, never the full URL (a query string can carry tokens).
+/// Unparseable input yields an empty host.
+pub fn url_host(url: &str) -> String {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => return String::new(),
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        // IPv6 literal: keep up to the closing bracket.
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Spawn a GUI app detached: structured argv only, stdio
+/// nulled, and a reaper thread waits on the child so an exited
+/// app never lingers as a zombie. Returns the child pid.
+fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
+    let child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("launch {program:?}: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Whether an `XDG_SESSION_TYPE` value names a Wayland session,
+/// where EWMH window management does not apply (plan risk 1:
+/// the portal flow asks the user per session; there is no
+/// silent path, so the X11 backend reports unavailability).
+#[cfg(any(test, target_os = "linux"))]
+fn wayland_session_type(session_type: Option<&str>) -> bool {
+    session_type.is_some_and(|t| t.eq_ignore_ascii_case("wayland"))
+}
+
+#[cfg(target_os = "linux")]
+const WAYLAND_UNAVAILABLE: &str = "window management is not available on Wayland without the desktop portal (the compositor must approve remote-desktop access per session); this build ships the X11 backend only, so launch/focus/close are observe-only here";
+
+/// Parse a 32-bit-format X11 property value into cardinals.
+/// A non-32 format or a trailing partial word yields no
+/// phantom values.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_cardinals(value: &[u8], format: u8) -> Vec<u32> {
+    if format != 32 {
+        return Vec::new();
+    }
+    value
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect()
+}
+
+/// EWMH `_NET_ACTIVE_WINDOW` client-message data: source 1
+/// (application), timestamp 0 (CurrentTime), no requestor
+/// active window.
+#[cfg(any(test, target_os = "linux"))]
+fn ewmh_focus_data() -> [u32; 5] {
+    [1, 0, 0, 0, 0]
+}
+
+/// EWMH `_NET_CLOSE_WINDOW` client-message data: timestamp 0
+/// (CurrentTime), source 1 (application).
+#[cfg(any(test, target_os = "linux"))]
+fn ewmh_close_data() -> [u32; 5] {
+    [0, 1, 0, 0, 0]
+}
+
+/// Windows UIPI check, platform-independent core: a target
+/// whose integrity level is above our own is elevated, and a
+/// non-elevated agent cannot focus or close it. Unknown levels
+/// never count as elevated (the focus call itself then reports
+/// the refusal).
+#[cfg(any(test, target_os = "windows"))]
+fn integrity_is_elevated(target: Option<u32>, own: Option<u32>) -> bool {
+    match (target, own) {
+        (Some(t), Some(o)) => t > o,
+        _ => false,
+    }
+}
+
+/// `ShellExecuteW` reports success as a value above 32.
+#[cfg(any(test, target_os = "windows"))]
+fn shell_execute_ok(result: isize) -> bool {
+    result > 32
+}
+
+/// UTF-16 encoding of `s` with the trailing NUL `ShellExecuteW`
+/// expects. `encode_utf16` over a `&str` yields the same units
+/// as the Windows `OsStrExt::encode_wide` path for valid UTF-8.
+#[cfg(any(test, target_os = "windows"))]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Byte length of a SID with `count` sub-authorities: the
+/// 8-byte header plus one little-endian u32 per sub-authority.
+#[cfg(any(test, target_os = "windows"))]
+fn sid_len(count: usize) -> usize {
+    8 + count * 4
+}
+
+/// Whether a token-info buffer can hold the fixed-size
+/// TOKEN_MANDATORY_LABEL header the Windows shell reads
+/// first. Split out so the bound is unit-tested on Linux;
+/// the shell itself only runs on Windows.
+#[cfg(any(test, target_os = "windows"))]
+fn label_fits(buffer_len: usize, label_size: usize) -> Option<()> {
+    (buffer_len >= label_size).then_some(())
+}
+
+/// Byte range of the SID inside a TOKEN_MANDATORY_LABEL
+/// buffer, validated against the buffer length: the SID
+/// offset must land inside the buffer and the full SID its
+/// count byte declares must fit; any failed bound
+/// yields no range, so the caller never slices past the buffer.
+#[cfg(any(test, target_os = "windows"))]
+fn sid_range(buffer_len: usize, sid_offset: usize, count: usize) -> Option<std::ops::Range<usize>> {
+    if count == 0 {
+        return None;
+    }
+    let end = sid_offset.checked_add(sid_len(count))?;
+    (end <= buffer_len).then_some(sid_offset..end)
+}
+
+/// Integrity RID of one SID, parsed from its raw bytes: the
+/// last sub-authority. A SID is revision(1), sub-authority
+/// count(1), authority(6), then count little-endian u32
+/// sub-authorities. `None` for an empty or truncated SID.
+#[cfg(any(test, target_os = "windows"))]
+fn sid_integrity_rid(sid: &[u8]) -> Option<u32> {
+    let count = usize::from(*sid.get(1)?);
+    if count == 0 {
+        return None;
+    }
+    let offset = 8 + (count - 1) * 4;
+    let bytes = sid.get(offset..offset + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+/// The UIPI refusal for acting on an elevated window, or `Ok`
+/// when the target is not above our own integrity level.
+#[cfg(any(test, target_os = "windows"))]
+fn elevation_refusal(
+    window_id: u32,
+    pid: u32,
+    action: &str,
+    target: Option<u32>,
+    own: Option<u32>,
+) -> Result<(), String> {
+    if integrity_is_elevated(target, own) {
+        return Err(format!(
+            "cannot {action} window {window_id}: it belongs to an elevated process (pid {pid}), and Windows UIPI blocks a non-elevated agent from acting on it; run the agent elevated or act on the window manually"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a window id against its `IsWindow` result.
+#[cfg(any(test, target_os = "windows"))]
+fn validate_hwnd(window_id: u32, is_window: i32) -> Result<u32, String> {
+    if is_window == 0 {
+        return Err(format!("no window with id {window_id}"));
+    }
+    Ok(window_id)
+}
+
+/// Map a `SetForegroundWindow` result to the focus outcome.
+#[cfg(any(test, target_os = "windows"))]
+fn foreground_result(window_id: u32, ret: i32) -> Result<(), String> {
+    if ret == 0 {
+        return Err(format!(
+            "SetForegroundWindow refused window {window_id}: the window may be elevated (UIPI) or foreground-locked by another app"
+        ));
+    }
+    Ok(())
+}
+
+/// The error code a close reports: the thread's last-error
+/// code when `PostMessageW` failed, 0 when it succeeded.
+#[cfg(any(test, target_os = "windows"))]
+fn close_error_code(ret: i32, last_error: u32) -> u32 {
+    if ret == 0 { last_error } else { 0 }
+}
+
+/// Map a `PostMessageW(WM_CLOSE)` result (plus the thread's
+/// last-error code on failure) to the close outcome.
+#[cfg(any(test, target_os = "windows"))]
+fn post_close_result(window_id: u32, ret: i32, err: u32) -> Result<(), String> {
+    if ret == 0 {
+        return Err(format!(
+            "PostMessageW(WM_CLOSE) to window {window_id} failed (error {err}); the window may be elevated (UIPI)"
+        ));
+    }
+    Ok(())
+}
+
+/// The window id an `EnumWindows` sweep found: 0 means none.
+#[cfg(any(test, target_os = "windows"))]
+fn found_window(found: u32) -> Option<u32> {
+    if found == 0 { None } else { Some(found) }
+}
+
+/// How one macOS launch runs: a direct binary path spawns
+/// directly (real pid); an app name or .app bundle goes
+/// through `open -a`, which does not expose the pid.
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, PartialEq, Eq)]
+enum MacLaunchPlan {
+    Direct { program: String, args: Vec<String> },
+    Open { args: Vec<String> },
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn mac_launch_plan(app: &str, args: &[String]) -> MacLaunchPlan {
+    if app.contains('/') && !app.ends_with(".app") {
+        return MacLaunchPlan::Direct {
+            program: app.to_string(),
+            args: args.to_vec(),
+        };
+    }
+    let mut open_args = vec!["-a".to_string(), app.to_string()];
+    if !args.is_empty() {
+        open_args.push("--args".to_string());
+        open_args.extend(args.iter().cloned());
+    }
+    MacLaunchPlan::Open { args: open_args }
+}
+
+/// One macOS window row as the pure lookups see it:
+/// (window id, owning pid, title). A pid that could not be
+/// read stays an `Err` so the lookup can surface it.
+#[cfg(any(test, target_os = "macos"))]
+type MacWindowRow = (Option<u32>, Result<u32, String>, String);
+
+#[cfg(any(test, target_os = "macos"))]
+fn find_mac_window(rows: &[MacWindowRow], window_id: u32) -> Result<(u32, String), String> {
+    for (id, pid, title) in rows {
+        if *id == Some(window_id) {
+            return Ok((pid.clone()?, title.clone()));
+        }
+    }
+    Err(format!("no window with id {window_id}"))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn mac_window_for_pid(rows: &[MacWindowRow], pid: u32) -> Option<u32> {
+    for (id, row_pid, _title) in rows {
+        if row_pid.as_ref().ok().copied() == Some(pid) {
+            return *id;
+        }
+    }
+    None
+}
+
+/// The argv for the macOS close script, or the refusal when
+/// the window title could not be read (the Accessibility
+/// window cannot be identified safely without it).
+#[cfg(any(test, target_os = "macos"))]
+fn mac_close_argv(window_id: u32, pid: u32, title: &str) -> Result<Vec<String>, String> {
+    if title.trim().is_empty() {
+        return Err(format!(
+            "cannot close window {window_id}: its title could not be read, so the Accessibility window cannot be identified safely"
+        ));
+    }
+    Ok(vec![pid.to_string(), title.to_string()])
+}
+
+/// Map one finished osascript run to the action outcome.
+#[cfg(any(test, target_os = "macos"))]
+fn osascript_result(action: &str, success: bool, stderr: &str) -> Result<(), String> {
+    if success {
+        Ok(())
+    } else {
+        Err(osascript_error(action, stderr))
+    }
+}
+
+/// Fixed AppleScript for focusing by pid; the pid arrives as
+/// argv (never interpolated into the script text).
+#[cfg(any(test, target_os = "macos"))]
+const MAC_FOCUS_SCRIPT: &str = "on run argv\nset targetPid to (item 1 of argv) as integer\ntell application \"System Events\" to set frontmost of (first process whose unix id is targetPid) to true\nend run";
+
+/// Fixed AppleScript for closing one window by pid + title,
+/// both passed as argv. AXClose presses the window's close
+/// button, so an app with unsaved changes can still show its
+/// save prompt (the session then reports the window as still
+/// open instead of forcing it).
+#[cfg(any(test, target_os = "macos"))]
+const MAC_CLOSE_SCRIPT: &str = "on run argv\nset targetPid to (item 1 of argv) as integer\nset targetTitle to item 2 of argv\ntell application \"System Events\"\ntell (first process whose unix id is targetPid)\nperform action \"AXClose\" of (first window whose name is targetTitle)\nend tell\nend tell\nend run";
+
+/// Turn an osascript failure into a user-actionable error: a
+/// TCC denial names the exact Settings path (plan risk 2)
+/// instead of surfacing a bare AppleScript code.
+#[cfg(any(test, target_os = "macos"))]
+fn osascript_error(action: &str, stderr: &str) -> String {
+    let first = stderr.lines().next().unwrap_or("").trim();
+    if stderr.contains("-1743") || stderr.to_ascii_lowercase().contains("not authorized") {
+        format!(
+            "{action} was refused by macOS privacy controls: grant Accessibility (and Automation for System Events) to this app in System Settings > Privacy & Security > Accessibility, then restart the app and retry"
+        )
+    } else if first.is_empty() {
+        format!("{action} failed: osascript reported no detail")
+    } else {
+        format!("{action} failed: {first}")
+    }
+}
+
+/// Linux X11 backend: EWMH over x11rb (Phase 0 measured stack:
+/// Xvfb + openbox; xfwm4 does not publish the stacking list
+/// xcap needs, and bare Xvfb has no window manager at all).
+#[cfg(target_os = "linux")]
+pub struct X11WindowBackend;
+
+#[cfg(target_os = "linux")]
+fn x11_connect() -> Result<(x11rb::rust_connection::RustConnection, u32), String> {
+    use x11rb::connection::Connection as _;
+    if wayland_session_type(std::env::var("XDG_SESSION_TYPE").ok().as_deref()) {
+        return Err(WAYLAND_UNAVAILABLE.to_string());
+    }
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)
+        .map_err(|e| format!("connect to X server: {e} (window management needs an X11 session with a window manager)"))?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .map(|s| s.root)
+        .ok_or_else(|| "X server reported no screen".to_string())?;
+    Ok((conn, root))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_atom(conn: &x11rb::rust_connection::RustConnection, name: &str) -> Result<u32, String> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    conn.intern_atom(false, name.as_bytes())
+        .map_err(|e| format!("intern atom {name}: {e}"))?
+        .reply()
+        .map(|r| r.atom)
+        .map_err(|e| format!("intern atom {name}: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_send_ewmh(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    window: u32,
+    atom: u32,
+    data: [u32; 5],
+) -> Result<(), String> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    let event = ClientMessageEvent::new(32, window, atom, data);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|e| format!("send EWMH message: {e}"))?
+    .check()
+    .map_err(|e| format!("send EWMH message: {e}"))?;
+    conn.flush().map_err(|e| format!("flush X connection: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_cardinal_property(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    atom: u32,
+    cardinal_atom: u32,
+) -> Result<Vec<u32>, String> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let reply = conn
+        .get_property(false, window, atom, cardinal_atom, 0, u32::MAX)
+        .map_err(|e| format!("read X property: {e}"))?
+        .reply()
+        .map_err(|e| format!("read X property: {e}"))?;
+    Ok(parse_cardinals(&reply.value, reply.format))
+}
+
+#[cfg(target_os = "linux")]
+impl WindowBackend for X11WindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        spawn_detached(app, args)
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        spawn_detached("xdg-open", &[url.to_string()]).map(|_| ())
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let (conn, root) = x11_connect()?;
+        let atom = x11_atom(&conn, "_NET_ACTIVE_WINDOW")?;
+        x11_send_ewmh(&conn, root, window_id, atom, ewmh_focus_data())
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let (conn, root) = x11_connect()?;
+        let atom = x11_atom(&conn, "_NET_CLOSE_WINDOW")?;
+        x11_send_ewmh(&conn, root, window_id, atom, ewmh_close_data())
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // X11/EWMH has no standard per-window dirty flag, so
+        // the state is honestly unknown and close always asks
+        // for its own approval (plan Phase 3).
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        let (conn, root) = x11_connect()?;
+        let cardinal = x11_atom(&conn, "CARDINAL")?;
+        let pid_atom = x11_atom(&conn, "_NET_WM_PID")?;
+        // _NET_CLIENT_LIST is the EWMH list; some window
+        // managers publish only the stacking variant, so fall
+        // back to it when the plain list is empty.
+        let mut clients =
+            x11_cardinal_property(&conn, root, x11_atom(&conn, "_NET_CLIENT_LIST")?, cardinal)?;
+        if clients.is_empty() {
+            clients = x11_cardinal_property(
+                &conn,
+                root,
+                x11_atom(&conn, "_NET_CLIENT_LIST_STACKING")?,
+                cardinal,
+            )?;
+        }
+        for window in clients {
+            let pids = x11_cardinal_property(&conn, window, pid_atom, cardinal)?;
+            if pids.first() == Some(&pid) {
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Windows backend: hand-declared user32/kernel32/advapi32 FFI
+/// (no new dependency; the `windows` crate stays enigo's).
+/// Headed-unmeasured in Phase 3 (no Windows machine in the
+/// spike); the session verifies every effect through the
+/// window list, so a refused call surfaces as an error, never
+/// as fake success.
+#[cfg(target_os = "windows")]
+pub struct WindowsWindowBackend;
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Hwnd = *mut c_void;
+    pub type Handle = *mut c_void;
+    pub type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+
+    pub const WM_CLOSE: u32 = 0x0010;
+    pub const SW_SHOWNORMAL: i32 = 1;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+
+    #[repr(C)]
+    pub struct SidAndAttributes {
+        pub sid: *mut c_void,
+        pub attributes: u32,
+    }
+
+    #[repr(C)]
+    pub struct TokenMandatoryLabel {
+        pub label: SidAndAttributes,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn EnumWindows(callback: EnumWindowsProc, lparam: isize) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        pub fn IsWindow(hwnd: Hwnd) -> i32;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        pub fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        pub fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+    }
+
+    // ShellExecuteW lives in shell32.dll, not user32: declaring
+    // it in the user32 block above compiles but fails the MSVC
+    // link with LNK2019 (PR #671 windows-check, 2026-12-02).
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        pub fn ShellExecuteW(
+            hwnd: Hwnd,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> Handle;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        pub fn CloseHandle(handle: Handle) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        pub fn GetTokenInformation(
+            token: Handle,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+    }
+
+    /// Integrity level (last SID sub-authority) of a process
+    /// token, or `None` when any step fails.
+    pub fn integrity_level(pid: Option<u32>) -> Option<u32> {
+        // SAFETY: every handle opened here is closed before
+        // returning; the token-info buffer is sized by the
+        // first GetTokenInformation call and only read while
+        // it is alive.
+        unsafe {
+            let (process, owned) = match pid {
+                Some(pid) => {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if h.is_null() {
+                        return None;
+                    }
+                    (h, true)
+                }
+                None => (GetCurrentProcess(), false),
+            };
+            let mut token: Handle = std::ptr::null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            if owned {
+                CloseHandle(process);
+            }
+            if opened == 0 || token.is_null() {
+                return None;
+            }
+            let mut len: u32 = 0;
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            );
+            if len == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buffer = vec![0u8; len as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                buffer.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            super::label_fits(buffer.len(), std::mem::size_of::<TokenMandatoryLabel>())?;
+            let label = &*(buffer.as_ptr().cast::<TokenMandatoryLabel>());
+            // Read for completeness: the integrity RID below is
+            // the value that matters, attributes carries flags
+            // (e.g. SE_GROUP_INTEGRITY) this check does not need.
+            let _ = label.label.attributes;
+            let sid = label.label.sid;
+            if sid.is_null() {
+                return None;
+            }
+            // The SID lives inside the token-info buffer;
+            // validate every bound against the buffer length
+            // before slicing it, so a short or corrupt
+            // buffer yields None instead of an
+            // out-of-bounds read. The SID header is 8
+            // bytes; its count byte sizes the full SID.
+            let sid_offset = (sid as usize).checked_sub(buffer.as_ptr() as usize)?;
+            let header_end = sid_offset.checked_add(8)?;
+            let header = buffer.get(sid_offset..header_end)?;
+            let count = usize::from(header[1]);
+            let range = super::sid_range(buffer.len(), sid_offset, count)?;
+            super::sid_integrity_rid(&buffer[range])
+        }
+    }
+
+    pub struct EnumCtx {
+        pub pid: u32,
+        pub found: u32,
+    }
+
+    pub unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        // SAFETY: lparam is the &mut EnumCtx the caller passed
+        // to EnumWindows; it outlives the enumeration.
+        unsafe {
+            let ctx = &mut *(lparam as *mut EnumCtx);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.pid {
+                ctx.found = hwnd as usize as u32;
+                return 0;
+            }
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsWindowBackend {
+    fn hwnd(window_id: u32) -> Result<win32::Hwnd, String> {
+        let hwnd = window_id as usize as win32::Hwnd;
+        // SAFETY: IsWindow only reads the handle value.
+        validate_hwnd(window_id, unsafe { win32::IsWindow(hwnd) })?;
+        Ok(hwnd)
+    }
+
+    fn pid_of(hwnd: win32::Hwnd) -> u32 {
+        let mut pid: u32 = 0;
+        // SAFETY: pid is a live local the call writes through.
+        unsafe { win32::GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    fn refuse_if_elevated(window_id: u32, pid: u32, action: &str) -> Result<(), String> {
+        elevation_refusal(
+            window_id,
+            pid,
+            action,
+            win32::integrity_level(Some(pid)),
+            win32::integrity_level(None),
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowBackend for WindowsWindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        spawn_detached(app, args)
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        let operation = wide("open");
+        let file = wide(url);
+        // SAFETY: both wide strings are NUL-terminated and
+        // outlive the call; null HWND/params/directory are
+        // documented ShellExecuteW inputs.
+        let result = unsafe {
+            win32::ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                win32::SW_SHOWNORMAL,
+            )
+        };
+        if shell_execute_ok(result) {
+            Ok(())
+        } else {
+            Err(format!(
+                "open URL in default browser: ShellExecuteW returned {result}"
+            ))
+        }
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let hwnd = Self::hwnd(window_id)?;
+        Self::refuse_if_elevated(window_id, Self::pid_of(hwnd), "focus")?;
+        // SAFETY: hwnd was validated by IsWindow above.
+        foreground_result(window_id, unsafe { win32::SetForegroundWindow(hwnd) })
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let hwnd = Self::hwnd(window_id)?;
+        Self::refuse_if_elevated(window_id, Self::pid_of(hwnd), "close")?;
+        // SAFETY: hwnd was validated by IsWindow above.
+        // WM_CLOSE asks the app to close; it may still show a
+        // save prompt, which the session's disappearance check
+        // reports instead of forcing the window shut.
+        let ret = unsafe { win32::PostMessageW(hwnd, win32::WM_CLOSE, 0, 0) };
+        // SAFETY: GetLastError reads thread-local state; read
+        // unconditionally, the pure mapping decides its use.
+        let code = close_error_code(ret, unsafe { win32::GetLastError() });
+        post_close_result(window_id, ret, code)
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // Windows exposes no reliable per-window dirty flag to
+        // another process; WM_CLOSE lets the app prompt, and
+        // close always asks for its own approval first.
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        let mut ctx = win32::EnumCtx { pid, found: 0 };
+        // SAFETY: ctx outlives the synchronous enumeration.
+        unsafe { win32::EnumWindows(win32::enum_proc, &mut ctx as *mut _ as isize) };
+        Ok(found_window(ctx.found))
+    }
+}
+
+/// macOS backend: `open` for launch, System Events AppleScript
+/// (argv-passed) for focus/close, xcap for pid/title lookup.
+/// Headed-unmeasured in Phase 3; TCC denials surface with the
+/// Settings path, and the session verifies every effect
+/// through the window list.
+#[cfg(target_os = "macos")]
+pub struct MacWindowBackend;
+
+#[cfg(target_os = "macos")]
+fn mac_window_rows() -> Result<Vec<MacWindowRow>, String> {
+    let windows = xcap::Window::all().map_err(|e| format!("list windows: {e}"))?;
+    Ok(windows
+        .iter()
+        .map(|w| {
+            let id = w.id().ok();
+            let pid = w
+                .pid()
+                .map_err(|e| format!("window {} pid: {e}", id.unwrap_or(0)));
+            (id, pid, w.title().unwrap_or_default())
+        })
+        .collect())
+}
+
+#[cfg(target_os = "macos")]
+fn mac_window(window_id: u32) -> Result<(u32, String), String> {
+    find_mac_window(&mac_window_rows()?, window_id)
+}
+
+#[cfg(target_os = "macos")]
+fn run_osascript(action: &str, script: &str, argv: &[String]) -> Result<(), String> {
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .arg("--")
+        .args(argv)
+        .output()
+        .map_err(|e| format!("run osascript: {e}"))?;
+    osascript_result(
+        action,
+        output.status.success(),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+#[cfg(target_os = "macos")]
+impl WindowBackend for MacWindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        match mac_launch_plan(app, args) {
+            MacLaunchPlan::Direct { program, args } => spawn_detached(&program, &args),
+            // `open -a` does not expose the pid (0 = match by
+            // window diff).
+            MacLaunchPlan::Open { args } => spawn_detached("open", &args).map(|_| 0),
+        }
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        spawn_detached("open", &[url.to_string()]).map(|_| ())
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let (pid, _title) = mac_window(window_id)?;
+        run_osascript("focus window", MAC_FOCUS_SCRIPT, &[pid.to_string()])
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let (pid, title) = mac_window(window_id)?;
+        let argv = mac_close_argv(window_id, pid, &title)?;
+        run_osascript("close window", MAC_CLOSE_SCRIPT, &argv)
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // Accessibility exposes no reliable dirty flag across
+        // apps; AXClose lets the app prompt, and close always
+        // asks for its own approval first.
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        Ok(mac_window_for_pid(&mac_window_rows()?, pid))
+    }
+}
+
+/// Platforms without a Phase 3 backend: window management is
+/// observe-only there (plan Phase 0 rule), reported clearly
+/// instead of faked.
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+))]
+pub struct UnavailableWindowBackend;
+
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+))]
+impl WindowBackend for UnavailableWindowBackend {
+    fn launch(&self, _app: &str, _args: &[String]) -> Result<u32, String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn launch_url(&self, _url: &str) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn focus(&self, _window_id: u32) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn close(&self, _window_id: u32) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        UnsavedState::Unknown
+    }
+    fn window_for_pid(&self, _pid: u32) -> Result<Option<u32>, String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(target_os = "linux", target_os = "windows", target_os = "macos"))
+))]
+const WINDOW_UNAVAILABLE: &str = "window management is not available on this platform (observe-only: computer_windows and computer_screenshot still work where a capture backend exists)";
+
+/// The window backend the tools use, per the Phase 0 matrix.
+pub fn default_window_backend() -> Arc<dyn WindowBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(X11WindowBackend)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsWindowBackend)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MacWindowBackend)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Arc::new(UnavailableWindowBackend)
+    }
+}
+
 /// Union of all monitor rectangles: (min_x, min_y, max_x, max_y)
 /// with max exclusive. `None` when there are no monitors.
 pub fn desktop_bounds(monitors: &[MonitorInfo]) -> Option<(i32, i32, i32, i32)> {
@@ -971,6 +1966,11 @@ pub struct ComputerMark {
     /// moves before the input lands, the runtime re-check refuses
     /// instead of letting approved text land in another window.
     pub window_id: u32,
+    /// Phase 3: the close target may hold unsaved changes, so
+    /// closing it needs its own approval on top of the tool
+    /// approval (plan Phase 3). Set whenever the backend cannot
+    /// prove the window clean.
+    pub unsaved: bool,
 }
 
 /// What the live target turned out to be at runtime.
@@ -979,6 +1979,8 @@ pub struct ComputerRuntimeFlags {
     pub password: bool,
     pub destructive: bool,
     pub unclassified: bool,
+    /// Phase 3 close target may hold unsaved changes.
+    pub unsaved: bool,
 }
 
 static GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
@@ -995,6 +1997,17 @@ static RUNTIME_FLAGS: std::sync::LazyLock<
 > = std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 static LAST_FOCUSED: std::sync::LazyLock<StdMutex<HashMap<String, WindowInfo>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Phase 3: the last full window list per session, so the gate
+/// can classify a focus/close target by id without a display
+/// round-trip of its own. Updated by every session window read.
+static LAST_WINDOWS: std::sync::LazyLock<StdMutex<HashMap<String, Vec<WindowInfo>>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Phase 3 test seam state: seeded unsaved states per
+/// (session, window id) for gate tests without a display.
+static SEEDED_UNSAVED: std::sync::LazyLock<StdMutex<HashMap<(String, u32), UnsavedState>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 fn mark_signature(tool: &str, focused_id: u32) -> String {
@@ -1038,6 +2051,9 @@ pub fn flags_for_window(w: &WindowInfo) -> ComputerRuntimeFlags {
         // destructive heuristics above, so the window counts as
         // unclassified and needs its own approval (M2).
         unclassified: w.title.trim().is_empty(),
+        // Unsaved state comes from the window backend, not the
+        // title heuristics; the close path sets it separately.
+        unsaved: false,
     }
 }
 
@@ -1079,6 +2095,105 @@ pub(crate) fn seed_focused_window_for_test(session_key: &str, w: WindowInfo) {
 fn record_last_focused(session_key: &str, w: &WindowInfo) {
     let mut cache = LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(session_key.to_string(), w.clone());
+}
+
+fn record_last_windows(session_key: &str, windows: &[WindowInfo]) {
+    let mut cache = LAST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(session_key.to_string(), windows.to_vec());
+    if let Some(w) = windows.iter().find(|w| w.focused) {
+        record_last_focused(session_key, w);
+    }
+}
+
+/// Test seam: seed the window-list cache so gate tests can
+/// classify focus/close targets without a display.
+#[cfg(test)]
+pub(crate) fn seed_windows_for_test(session_key: &str, windows: Vec<WindowInfo>) {
+    record_last_windows(session_key, &windows);
+}
+
+/// Test seam: seed one window's unsaved state for gate tests.
+#[cfg(test)]
+pub(crate) fn seed_unsaved_state_for_test(session_key: &str, window_id: u32, state: UnsavedState) {
+    let mut seeded = SEEDED_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    seeded.insert((session_key.to_string(), window_id), state);
+}
+
+/// The session's current window list for gate classification:
+/// live through the session when it exists and is not locked,
+/// otherwise the last list any computer call saw.
+pub fn windows_for(session_key: &str) -> Option<Vec<WindowInfo>> {
+    let session = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session_key).cloned()
+    };
+    if let Some(session) = session
+        && let Ok(s) = session.try_lock()
+        && let Ok(windows) = s.list_windows()
+    {
+        return Some(windows);
+    }
+    let cache = LAST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(session_key).cloned()
+}
+
+/// One window by id for gate classification and audit.
+pub fn window_for(session_key: &str, window_id: u32) -> Option<WindowInfo> {
+    windows_for(session_key)?
+        .into_iter()
+        .find(|w| w.id == window_id)
+}
+
+/// Unsaved state of one window for gate classification: live
+/// through the session's window backend when available,
+/// otherwise the seeded test state, otherwise `Unknown`
+/// (fail-closed: close asks for its own approval).
+pub fn unsaved_state_for(session_key: &str, window_id: u32) -> UnsavedState {
+    let session = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session_key).cloned()
+    };
+    if let Some(session) = session
+        && let Ok(s) = session.try_lock()
+    {
+        return s.unsaved_state(window_id);
+    }
+    let seeded = SEEDED_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    seeded
+        .get(&(session_key.to_string(), window_id))
+        .copied()
+        .unwrap_or(UnsavedState::Unknown)
+}
+
+/// Audit target label for one computer call (plan section 6):
+/// the window/app the call acts on. Input tools name the
+/// focused window; focus/close name their target window;
+/// launch names the app (or the URL host, never the full URL).
+pub fn audit_target_label(session_key: &str, tool_name: &str, input: &Value) -> String {
+    if tool_name == COMPUTER_LAUNCH {
+        if let Some(app) = input.get("app").and_then(Value::as_str) {
+            let app = app.replace(['\n', '\r'], " ");
+            return format!("app \"{app}\"");
+        }
+        if let Some(url) = input.get("url").and_then(Value::as_str) {
+            return format!("url host \"{}\"", url_host(url));
+        }
+        return "unknown".to_string();
+    }
+    if tool_name == COMPUTER_FOCUS || tool_name == COMPUTER_CLOSE {
+        if let Some(id) = input
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        {
+            return match window_for(session_key, id) {
+                Some(w) => window_label(&w),
+                None => format!("window {id}"),
+            };
+        }
+        return "unknown".to_string();
+    }
+    focused_window_label(session_key)
 }
 
 /// The focused window for a session, for gate classification and
@@ -1124,6 +2239,30 @@ fn audit_line(tool: &str, detail: &str, focused: Option<&WindowInfo>, shot: &Sho
 fn window_label(w: &WindowInfo) -> String {
     let title = w.title.replace(['\n', '\r'], " ");
     format!("\"{title}\" ({})", w.app)
+}
+
+/// The audit line for one performed Phase 3 window call (plan
+/// section 6): tool, action detail, target window/app. Never
+/// includes typed text, clipboard content, or pixels.
+fn window_audit_line(tool: &str, detail: &str, target_label: &str) -> String {
+    format!("computer window: tool={tool} {detail} window={target_label}")
+}
+
+/// One window in the `computer_windows` line format, shared by
+/// the Phase 3 tool results so ids parse the same way.
+fn window_line(w: &WindowInfo) -> String {
+    let title = w.title.replace(['\n', '\r'], " ");
+    format!(
+        "id={} title=\"{}\" app=\"{}\" {}x{} at {},{} {}",
+        w.id,
+        title,
+        w.app,
+        w.width,
+        w.height,
+        w.x,
+        w.y,
+        if w.focused { "focused" } else { "" }
+    )
 }
 
 fn record_gate_mark(session_key: &str, signature: &str, mark: ComputerMark) {
@@ -1194,6 +2333,7 @@ pub(crate) fn classify_computer_call(
         mark.password |= f.password;
         mark.destructive |= f.destructive;
         mark.unclassified |= f.unclassified;
+        mark.unsaved |= f.unsaved;
     }
     if let Some(c) = chord
         && chord_is_destructive(c)
@@ -1276,6 +2416,116 @@ pub(crate) fn check_computer_gate_mark(
     ))
 }
 
+/// Gate-time classification of one Phase 3 window call (plan
+/// section 6 + Phase 3). Focus/close classify their target
+/// window (title/app heuristics plus, for close, the unsaved
+/// state); launch classifies the app target (a destructive
+/// hint in the app name needs its own approval; a URL launch
+/// is controlled by the browser target check instead). A
+/// target that cannot be found or read is unclassified, so it
+/// asks for its own approval instead of passing (fail-closed,
+/// the Phase 2 M1 rule). Writes the mark for the runtime
+/// re-check and returns it.
+pub(crate) fn classify_window_call(
+    tool_name: &str,
+    session_key: &str,
+    input: &Value,
+) -> ComputerMark {
+    let mut mark = ComputerMark::default();
+    if tool_name == COMPUTER_LAUNCH {
+        mark.window_id = 0;
+        if let Some(app) = input.get("app").and_then(Value::as_str) {
+            mark.destructive = crate::browser::text_hints_destructive(app);
+        }
+    } else {
+        let target_id = input
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id != 0);
+        match target_id {
+            Some(id) => {
+                mark.window_id = id;
+                match window_for(session_key, id) {
+                    Some(w) => {
+                        let f = flags_for_window(&w);
+                        mark.password = f.password;
+                        mark.destructive = f.destructive;
+                        mark.unclassified = f.unclassified;
+                    }
+                    None => mark.unclassified = true,
+                }
+                if tool_name == COMPUTER_CLOSE {
+                    mark.unsaved = unsaved_state_for(session_key, id).may_hold_unsaved();
+                }
+            }
+            None => mark.unclassified = true,
+        }
+    }
+    let sig = mark_signature(tool_name, mark.window_id);
+    if let Some(f) = runtime_flags_for(session_key, &sig) {
+        mark.password |= f.password;
+        mark.destructive |= f.destructive;
+        mark.unclassified |= f.unclassified;
+        mark.unsaved |= f.unsaved;
+    }
+    record_gate_mark(session_key, &sig, mark);
+    record_last_gate_mark(session_key, tool_name, mark);
+    mark
+}
+
+/// Runtime re-check for Phase 3 window calls: the live target
+/// says what the action really acts on. A separate approval
+/// (password, destructive, or unsaved-changes) covers the
+/// window the gate classified; acting on a different window,
+/// or on a target whose live flags exceed the gate mark, is
+/// refused and the real flags are recorded so the next gate
+/// evaluation asks for that specific action.
+pub(crate) fn check_window_gate_mark(
+    session_key: &str,
+    tool_name: &str,
+    target_id: u32,
+    runtime: ComputerRuntimeFlags,
+) -> Result<(), String> {
+    let sig = mark_signature(tool_name, target_id);
+    if let Some(gm) = last_gate_mark(session_key, tool_name)
+        && (gm.password || gm.destructive || gm.unsaved)
+        && gm.window_id != target_id
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        return Err(format!(
+            "refused: the target window changed since approval (approved window {}, now window {target_id}). The approval covered a password, destructive, or unsaved-changes target in the earlier window; ask the user to approve again for the current window, then retry the same call.",
+            gm.window_id
+        ));
+    }
+    if !runtime.password && !runtime.destructive && !runtime.unclassified && !runtime.unsaved {
+        return Ok(());
+    }
+    let mark = gate_mark_for(session_key, &sig);
+    let mut missing: Vec<&str> = Vec::new();
+    if runtime.password && !mark.password {
+        missing.push("a separate approval for a password field");
+    }
+    if runtime.destructive && !mark.destructive {
+        missing.push("a separate approval for a destructive action");
+    }
+    if runtime.unsaved && !mark.unsaved {
+        missing.push("a separate approval to close a window that may hold unsaved changes");
+    }
+    if runtime.unclassified && !mark.unclassified {
+        missing
+            .push("a separate approval for an unclassified window (its title could not be read)");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    record_runtime_flags(session_key, &sig, runtime);
+    Err(format!(
+        "refused: this action needs {} first. The permission gate did not approve this specific action (its mark is missing or stale). Ask the user to approve it, then retry the same call.",
+        missing.join(", ")
+    ))
+}
+
 /// Downscale `img` so its long edge is at most `max_edge` (Lanczos3).
 /// Images already at or below the cap, and `max_edge == 0`, are
 /// returned untouched; never upscales.
@@ -1341,11 +2591,39 @@ pub struct ShotInfo {
 /// agent run, lazy start (the backends need no process — xcap and
 /// enigo are libraries), artifacts written under the session work
 /// dir.
+/// Bounded polling for Phase 3 window effects: re-read the
+/// window list until the effect is visible or the attempts run
+/// out (the #622 lesson: wait on the observed condition with a
+/// reported deadline, never on a fixed sleep as
+/// synchronisation). The interval only paces the re-reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollConfig {
+    pub attempts: usize,
+    pub interval: std::time::Duration,
+}
+
+impl Default for PollConfig {
+    fn default() -> Self {
+        Self {
+            attempts: 100,
+            interval: std::time::Duration::from_millis(100),
+        }
+    }
+}
+
+/// Whether the poll loop sleeps after attempt `attempt`
+/// (0-based): between attempts, never after the last one.
+fn poll_should_sleep(attempt: usize, attempts: usize) -> bool {
+    attempt + 1 < attempts
+}
+
 pub struct ComputerSession {
     work_dir: PathBuf,
     shot_count: u32,
     backend: Arc<dyn ScreenBackend>,
     input: Arc<dyn InputBackend>,
+    window_backend: Arc<dyn WindowBackend>,
+    poll: PollConfig,
     session_key: String,
     last_shot: Option<ShotInfo>,
 }
@@ -1357,11 +2635,31 @@ impl ComputerSession {
         backend: Arc<dyn ScreenBackend>,
         input: Arc<dyn InputBackend>,
     ) -> Self {
+        Self::new_full(
+            session_key,
+            work_dir,
+            backend,
+            input,
+            default_window_backend(),
+            PollConfig::default(),
+        )
+    }
+
+    pub fn new_full(
+        session_key: String,
+        work_dir: PathBuf,
+        backend: Arc<dyn ScreenBackend>,
+        input: Arc<dyn InputBackend>,
+        window_backend: Arc<dyn WindowBackend>,
+        poll: PollConfig,
+    ) -> Self {
         Self {
             work_dir,
             shot_count: 0,
             backend,
             input,
+            window_backend,
+            poll,
             session_key,
             last_shot: None,
         }
@@ -1423,21 +2721,21 @@ impl ComputerSession {
     }
 
     pub fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
-        self.backend.windows()
+        let windows = self.backend.windows()?;
+        record_last_windows(&self.session_key, &windows);
+        Ok(windows)
+    }
+
+    /// Unsaved state of one window through the window backend.
+    pub fn unsaved_state(&self, window_id: u32) -> UnsavedState {
+        self.window_backend.unsaved_state(window_id)
     }
 
     /// The focused window right now, or `None` when the backend
     /// cannot list windows or none is focused. Updates the audit
     /// cache the permission gate reads.
     pub fn focused_window(&self) -> Option<WindowInfo> {
-        let w = self
-            .backend
-            .windows()
-            .ok()?
-            .into_iter()
-            .find(|w| w.focused)?;
-        record_last_focused(&self.session_key, &w);
-        Some(w)
+        self.list_windows().ok()?.into_iter().find(|w| w.focused)
     }
 
     /// The screenshot input coordinates refer to: the last one the
@@ -1797,6 +3095,223 @@ impl ComputerSession {
                 Self::shot_reference(&shot)
             ),
         ))
+    }
+
+    /// Audit line for one performed window call (plan section
+    /// 6): tool, action detail, target window/app. Split from
+    /// the `eprintln!` in `audit_window` so the exact format
+    /// is unit-testable (see `window_audit_line`).
+    fn audit_window(&self, tool: &str, detail: &str, target_label: &str) -> String {
+        let line = window_audit_line(tool, detail, target_label);
+        eprintln!("{line}");
+        line
+    }
+
+    fn audit_window_error(&self, tool: &str, detail: &str, target_label: &str) -> String {
+        self.audit_window(tool, &format!("{detail} outcome=error"), target_label)
+    }
+
+    /// Re-read the window list until `pred` holds or the poll
+    /// budget runs out. Returns the satisfying list; on timeout
+    /// the error reports attempts and elapsed time (#622).
+    fn wait_for_windows<F: Fn(&[WindowInfo]) -> bool>(
+        &self,
+        what: &str,
+        pred: F,
+    ) -> Result<Vec<WindowInfo>, String> {
+        let start = std::time::Instant::now();
+        let mut last_err: Option<String> = None;
+        for attempt in 0..self.poll.attempts {
+            match self.list_windows() {
+                Ok(windows) => {
+                    if pred(&windows) {
+                        return Ok(windows);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if poll_should_sleep(attempt, self.poll.attempts) {
+                std::thread::sleep(self.poll.interval);
+            }
+        }
+        Err(format!(
+            "{what} was not observed after {} window-list reads in {}ms{}",
+            self.poll.attempts,
+            start.elapsed().as_millis(),
+            match last_err {
+                Some(e) => format!(" (last list error: {e})"),
+                None => String::new(),
+            }
+        ))
+    }
+
+    fn find_window(&self, window_id: u32) -> Result<WindowInfo, String> {
+        self.list_windows()?
+            .into_iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| {
+                format!("no window with id {window_id} (list windows with computer_windows)")
+            })
+    }
+
+    /// Launch an app and wait for its window (plan Phase 3):
+    /// snapshot the open windows, re-check the gate mark,
+    /// spawn through the backend, then poll the window list
+    /// for the pid-matched (or first new) window. Returns the
+    /// launched window's id in the result text.
+    pub fn launch_app(&mut self, app: &str, args: &[String]) -> Result<String, String> {
+        let runtime = ComputerRuntimeFlags {
+            destructive: crate::browser::text_hints_destructive(app),
+            ..ComputerRuntimeFlags::default()
+        };
+        check_window_gate_mark(&self.session_key, COMPUTER_LAUNCH, 0, runtime)?;
+        let before: Vec<u32> = self.list_windows()?.iter().map(|w| w.id).collect();
+        let label = format!("app \"{}\"", app.replace(['\n', '\r'], " "));
+        let pid = match self.window_backend.launch(app, args) {
+            Ok(pid) => pid,
+            Err(e) => {
+                self.audit_window_error(COMPUTER_LAUNCH, "launch=app", &label);
+                return Err(e);
+            }
+        };
+        self.finish_launch(&before, pid, &label, &format!("app={app} pid={pid}"))
+    }
+
+    /// Open a URL in the default browser and wait for its
+    /// window. The caller runs the browser target check first
+    /// (plan risk 6); matching is by new-window diff because
+    /// the OS opener does not expose the browser pid.
+    pub fn launch_url(&mut self, url: &str) -> Result<String, String> {
+        check_window_gate_mark(
+            &self.session_key,
+            COMPUTER_LAUNCH,
+            0,
+            ComputerRuntimeFlags::default(),
+        )?;
+        let before: Vec<u32> = self.list_windows()?.iter().map(|w| w.id).collect();
+        let host = url_host(url);
+        let label = format!("url host \"{host}\"");
+        if let Err(e) = self.window_backend.launch_url(url) {
+            self.audit_window_error(COMPUTER_LAUNCH, "launch=url", &label);
+            return Err(e);
+        }
+        self.finish_launch(&before, 0, &label, &format!("url_host={host}"))
+    }
+
+    fn finish_launch(
+        &self,
+        before: &[u32],
+        pid: u32,
+        label: &str,
+        detail: &str,
+    ) -> Result<String, String> {
+        let backend = self.window_backend.clone();
+        let before_owned = before.to_vec();
+        let windows = match self.wait_for_windows("the launched window", |windows| {
+            let pid_window = if pid == 0 {
+                None
+            } else {
+                backend.window_for_pid(pid).ok().flatten()
+            };
+            pick_launched_window(&before_owned, windows, pid_window).is_some()
+        }) {
+            Ok(windows) => windows,
+            Err(e) => {
+                self.audit_window_error(COMPUTER_LAUNCH, detail, label);
+                return Err(format!(
+                    "launched, but its window did not appear: {e}; the app may have exited or opened no window"
+                ));
+            }
+        };
+        let pid_window = if pid == 0 {
+            None
+        } else {
+            self.window_backend.window_for_pid(pid).ok().flatten()
+        };
+        let window = pick_launched_window(before, &windows, pid_window)
+            .ok_or_else(|| "launched window vanished before it could be reported".to_string())?;
+        self.audit_window(
+            COMPUTER_LAUNCH,
+            &format!("{detail} window_id={}", window.id),
+            &window_label(&window),
+        );
+        Ok(format!(
+            "launched {}; window {}",
+            label,
+            window_line(&window)
+        ))
+    }
+
+    /// Focus one window and verify the focused flag moved to
+    /// it (plan Phase 3 acceptance: screenshot shows the
+    /// launched app focused).
+    pub fn focus_window(&mut self, window_id: u32) -> Result<String, String> {
+        let target = self.find_window(window_id)?;
+        let label = window_label(&target);
+        let runtime = flags_for_window(&target);
+        check_window_gate_mark(&self.session_key, COMPUTER_FOCUS, window_id, runtime)?;
+        if let Err(e) = self.window_backend.focus(window_id) {
+            self.audit_window_error(COMPUTER_FOCUS, &format!("window_id={window_id}"), &label);
+            return Err(e);
+        }
+        let windows = match self.wait_for_windows("the focus change", |windows| {
+            window_focused(windows, window_id)
+        }) {
+            Ok(windows) => windows,
+            Err(e) => {
+                self.audit_window_error(COMPUTER_FOCUS, &format!("window_id={window_id}"), &label);
+                return Err(format!(
+                    "focus request sent, but window {window_id} did not become focused: {e}"
+                ));
+            }
+        };
+        let focused = windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| format!("window {window_id} vanished after focus"))?;
+        self.audit_window(
+            COMPUTER_FOCUS,
+            &format!("window_id={window_id}"),
+            &window_label(focused),
+        );
+        Ok(format!("focused window {}", window_line(focused)))
+    }
+
+    /// Close one window and verify it left the window list.
+    /// The gate asks separately whenever the window may hold
+    /// unsaved changes; the runtime re-check enforces that
+    /// approval here. A window that stays open (its app is
+    /// showing a save prompt) is reported, never force-killed.
+    pub fn close_window(&mut self, window_id: u32) -> Result<String, String> {
+        let target = self.find_window(window_id)?;
+        let label = window_label(&target);
+        let unsaved = self.window_backend.unsaved_state(window_id);
+        let mut runtime = flags_for_window(&target);
+        runtime.unsaved = unsaved.may_hold_unsaved();
+        check_window_gate_mark(&self.session_key, COMPUTER_CLOSE, window_id, runtime)?;
+        let detail = format!("window_id={window_id} unsaved={}", unsaved.as_str());
+        if let Err(e) = self.window_backend.close(window_id) {
+            self.audit_window_error(COMPUTER_CLOSE, &detail, &label);
+            return Err(e);
+        }
+        match self.wait_for_windows("the window to close", |windows| {
+            window_gone(windows, window_id)
+        }) {
+            Ok(_) => {
+                self.audit_window(COMPUTER_CLOSE, &detail, &label);
+                Ok(format!(
+                    "closed window id={window_id} {} (unsaved state: {})",
+                    label,
+                    unsaved.as_str()
+                ))
+            }
+            Err(e) => {
+                self.audit_window_error(COMPUTER_CLOSE, &detail, &label);
+                Err(format!(
+                    "close request sent, but window {window_id} is still open: {e}; the app may be showing a save prompt - screenshot the desktop, answer the prompt, then retry"
+                ))
+            }
+        }
     }
 
     fn primary_monitor_index(&self) -> Result<usize, String> {
@@ -2178,6 +3693,107 @@ fn parse_key_args(args: &Value) -> Result<KeyArgs, String> {
     })
 }
 
+/// What `computer_launch` opens: an app (name or path, with
+/// structured argv) or an http(s) URL in the default browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTarget {
+    App { app: String, args: Vec<String> },
+    Url { url: String },
+}
+
+/// Longest app name/path one launch call accepts.
+pub const MAX_APP_CHARS: usize = 512;
+/// Most argv entries one launch call accepts.
+pub const MAX_LAUNCH_ARGS: usize = 32;
+/// Longest single argv entry one launch call accepts.
+pub const MAX_LAUNCH_ARG_CHARS: usize = 1024;
+
+fn parse_launch_args(args: &Value) -> Result<LaunchTarget, String> {
+    let app = args.get("app");
+    let url = args.get("url");
+    match (app, url) {
+        (Some(_), Some(_)) => {
+            return Err("pass exactly one of app and url".to_string());
+        }
+        (None, None) => {
+            return Err("pass exactly one of app and url".to_string());
+        }
+        _ => {}
+    }
+    if let Some(url) = url {
+        if args.get("args").is_some() {
+            return Err("args only applies to app launches".to_string());
+        }
+        let url = url
+            .as_str()
+            .ok_or_else(|| "url must be a string".to_string())?;
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(
+                "url must start with http:// or https:// (other schemes are not opened)"
+                    .to_string(),
+            );
+        }
+        if url.contains('\0') {
+            return Err("url must not contain NUL bytes".to_string());
+        }
+        return Ok(LaunchTarget::Url {
+            url: url.to_string(),
+        });
+    }
+    let app = app
+        .and_then(Value::as_str)
+        .ok_or_else(|| "app must be a string".to_string())?;
+    if app.trim().is_empty() {
+        return Err("app must not be empty".to_string());
+    }
+    if app.contains('\0') {
+        return Err("app must not contain NUL bytes".to_string());
+    }
+    if app.chars().count() > MAX_APP_CHARS {
+        return Err(format!("app must be at most {MAX_APP_CHARS} characters"));
+    }
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(raw) = args.get("args") {
+        let items = raw
+            .as_array()
+            .ok_or_else(|| "args must be an array of strings".to_string())?;
+        if items.len() > MAX_LAUNCH_ARGS {
+            return Err(format!("args must have at most {MAX_LAUNCH_ARGS} entries"));
+        }
+        for item in items {
+            let item = item
+                .as_str()
+                .ok_or_else(|| "args must be an array of strings".to_string())?;
+            if item.contains('\0') {
+                return Err("args must not contain NUL bytes".to_string());
+            }
+            if item.chars().count() > MAX_LAUNCH_ARG_CHARS {
+                return Err(format!(
+                    "each args entry must be at most {MAX_LAUNCH_ARG_CHARS} characters"
+                ));
+            }
+            argv.push(item.to_string());
+        }
+    }
+    Ok(LaunchTarget::App {
+        app: app.to_string(),
+        args: argv,
+    })
+}
+
+fn parse_window_id_args(args: &Value) -> Result<u32, String> {
+    let id = args
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "window_id must be an integer".to_string())?;
+    let id = u32::try_from(id).map_err(|_| format!("window_id {id} does not fit in u32"))?;
+    if id == 0 {
+        return Err("window_id must be a window id from computer_windows".to_string());
+    }
+    Ok(id)
+}
+
 // ---------------------------------------------------------------------------
 // The five input tools (Phase 2). All mutating: the permission gate
 // asks on every call in every mode (permissions.rs 2c), and each
@@ -2388,6 +4004,152 @@ impl Tool for ComputerKeyTool {
         match s.press_key(&a.chord) {
             Ok(text) => ToolOutput::ok(text),
             Err(e) => tool_err(COMPUTER_KEY, e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The three window/app tools (Phase 3). All mutating: the
+// permission gate asks on every call in every mode and no allow
+// rule auto-allows them (permissions.rs 2c), and each call
+// re-checks its gate mark against the live target window.
+// ---------------------------------------------------------------------------
+
+pub struct ComputerLaunchTool;
+
+#[async_trait]
+impl Tool for ComputerLaunchTool {
+    fn name(&self) -> &str {
+        COMPUTER_LAUNCH
+    }
+    fn description(&self) -> &str {
+        "Launch a desktop app by name or path (or open an http(s) URL) and return its window id. Always asks; no allow rule auto-allows it."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name (resolved by the OS) or executable path; pass exactly one of app and url"},
+                "url": {"type": "string", "description": "http(s) URL to open in the default browser; checked against the browser network rules"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Structured argv for app launches (never a shell string)"}
+            },
+            "required": [],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let target = match parse_launch_args(&args) {
+            Ok(t) => t,
+            Err(e) => return tool_err(COMPUTER_LAUNCH, e),
+        };
+        // Plan risk 6: a URL opened through the desktop goes
+        // through the same target check as browser_navigate,
+        // so the desktop cannot bypass the browser network
+        // rules (private-network targets stay refused unless
+        // the session allows them).
+        if let LaunchTarget::Url { url } = &target {
+            let pinned = crate::builtin::PinnedResolver::default();
+            if let Err(e) =
+                crate::builtin::check_fetch_target(url, ctx.allow_private_network, &pinned).await
+            {
+                return tool_err(COMPUTER_LAUNCH, e);
+            }
+        }
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_LAUNCH, e),
+        };
+        let mut s = session.lock().await;
+        let result = match &target {
+            LaunchTarget::App { app, args } => s.launch_app(app, args),
+            LaunchTarget::Url { url } => s.launch_url(url),
+        };
+        match result {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_LAUNCH, e),
+        }
+    }
+}
+
+pub struct ComputerFocusTool;
+
+#[async_trait]
+impl Tool for ComputerFocusTool {
+    fn name(&self) -> &str {
+        COMPUTER_FOCUS
+    }
+    fn description(&self) -> &str {
+        "Bring one desktop window (by id from computer_windows) to the foreground and verify it focused. Always asks; no allow rule auto-allows it."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer", "description": "Window id from computer_windows"}
+            },
+            "required": ["window_id"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let window_id = match parse_window_id_args(&args) {
+            Ok(id) => id,
+            Err(e) => return tool_err(COMPUTER_FOCUS, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_FOCUS, e),
+        };
+        let mut s = session.lock().await;
+        match s.focus_window(window_id) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_FOCUS, e),
+        }
+    }
+}
+
+pub struct ComputerCloseTool;
+
+#[async_trait]
+impl Tool for ComputerCloseTool {
+    fn name(&self) -> &str {
+        COMPUTER_CLOSE
+    }
+    fn description(&self) -> &str {
+        "Close one desktop window (by id) and verify it closed. Always asks, separately if it may hold unsaved changes; no allow rule auto-allows."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer", "description": "Window id from computer_windows"}
+            },
+            "required": ["window_id"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let window_id = match parse_window_id_args(&args) {
+            Ok(id) => id,
+            Err(e) => return tool_err(COMPUTER_CLOSE, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_CLOSE, e),
+        };
+        let mut s = session.lock().await;
+        match s.close_window(window_id) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_CLOSE, e),
         }
     }
 }
@@ -4387,6 +6149,7 @@ mod tests {
                 password: true,
                 destructive: false,
                 unclassified: false,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_TYPE, key, None);
@@ -4434,6 +6197,7 @@ mod tests {
                 password: true,
                 destructive: false,
                 unclassified: false,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_CLICK, key, None);
@@ -4500,6 +6264,7 @@ mod tests {
                 password: false,
                 destructive: false,
                 unclassified: true,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_TYPE, key, None);
@@ -4594,6 +6359,1883 @@ mod tests {
         }
     }
 
+    // -----------------------------------------------------------------
+    // Phase 3: window/app tools behind the WindowBackend trait.
+    // -----------------------------------------------------------------
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum WindowEvent {
+        Launch { app: String, args: Vec<String> },
+        LaunchUrl { url: String },
+        Focus(u32),
+        Close(u32),
+    }
+
+    /// Fake desktop (plan section 7): one shared state behind
+    /// both the screen and window traits, so launch/focus/close
+    /// mutate the same window list the session verifies
+    /// against. Scriptable: delayed focus, a stuck close (the
+    /// app's save prompt), per-window unsaved states, and
+    /// backend failures.
+    #[derive(Clone, Default)]
+    struct FakeDesktop {
+        state: Arc<StdMutex<FakeDesktopState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeDesktopState {
+        windows: Vec<WindowInfo>,
+        events: Vec<WindowEvent>,
+        launch_window: Option<WindowInfo>,
+        launch_pid: u32,
+        pid_window: Option<u32>,
+        pid_zero_window: Option<u32>,
+        launch_extra_window: Option<WindowInfo>,
+        launch_delay_calls: usize,
+        pending_launch_window: Option<(WindowInfo, usize)>,
+        unsaved: HashMap<u32, UnsavedState>,
+        fail_launch: bool,
+        fail_focus: bool,
+        fail_close: bool,
+        focus_delay_calls: usize,
+        pending_focus: Option<(u32, usize)>,
+        close_stuck: bool,
+    }
+
+    impl FakeDesktop {
+        fn new(windows: Vec<WindowInfo>) -> Self {
+            let d = Self::default();
+            d.state.lock().unwrap().windows = windows;
+            d
+        }
+
+        fn events(&self) -> Vec<WindowEvent> {
+            self.state.lock().unwrap().events.clone()
+        }
+
+        fn set_launch(&self, window: WindowInfo, pid: u32, pid_window: Option<u32>) {
+            let mut st = self.state.lock().unwrap();
+            st.launch_window = Some(window);
+            st.launch_pid = pid;
+            st.pid_window = pid_window;
+        }
+
+        fn set_unsaved(&self, window_id: u32, state: UnsavedState) {
+            self.state.lock().unwrap().unsaved.insert(window_id, state);
+        }
+
+        fn apply_focus(st: &mut FakeDesktopState, window_id: u32) {
+            for w in &mut st.windows {
+                w.focused = w.id == window_id;
+            }
+        }
+    }
+
+    impl ScreenBackend for FakeDesktop {
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, String> {
+            Ok(canned_monitors())
+        }
+        fn capture_monitor(&self, _index: usize) -> Result<RgbaImage, String> {
+            Ok(RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])))
+        }
+        fn capture_region(
+            &self,
+            _x: i32,
+            _y: i32,
+            width: u32,
+            height: u32,
+        ) -> Result<RgbaImage, String> {
+            Ok(RgbaImage::from_pixel(
+                width,
+                height,
+                Rgba([10, 20, 30, 255]),
+            ))
+        }
+        fn capture_window(&self, window_id: u32) -> Result<RgbaImage, String> {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .windows
+                .iter()
+                .any(|w| w.id == window_id)
+            {
+                Ok(RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])))
+            } else {
+                Err(format!("no window with id {window_id}"))
+            }
+        }
+        fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            let mut st = self.state.lock().unwrap();
+            if let Some((w, remaining)) = st.pending_launch_window.take() {
+                if remaining <= 1 {
+                    let id = w.id;
+                    st.windows.push(w);
+                    Self::apply_focus(&mut st, id);
+                } else {
+                    st.pending_launch_window = Some((w, remaining - 1));
+                }
+            }
+            if let Some((id, remaining)) = st.pending_focus {
+                if remaining <= 1 {
+                    st.pending_focus = None;
+                    Self::apply_focus(&mut st, id);
+                } else {
+                    st.pending_focus = Some((id, remaining - 1));
+                }
+            }
+            Ok(st.windows.clone())
+        }
+    }
+
+    impl WindowBackend for FakeDesktop {
+        fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Launch {
+                app: app.to_string(),
+                args: args.to_vec(),
+            });
+            if st.fail_launch {
+                return Err("fake launch failure".to_string());
+            }
+            if let Some(w) = st.launch_extra_window.take() {
+                st.windows.push(w);
+            }
+            if let Some(w) = st.launch_window.take() {
+                if st.launch_delay_calls > 0 {
+                    st.pending_launch_window = Some((w, st.launch_delay_calls));
+                } else {
+                    let id = w.id;
+                    st.windows.push(w);
+                    Self::apply_focus(&mut st, id);
+                }
+            }
+            Ok(st.launch_pid)
+        }
+        fn launch_url(&self, url: &str) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::LaunchUrl {
+                url: url.to_string(),
+            });
+            if st.fail_launch {
+                return Err("fake launch failure".to_string());
+            }
+            if let Some(w) = st.launch_extra_window.take() {
+                st.windows.push(w);
+            }
+            if let Some(w) = st.launch_window.take() {
+                if st.launch_delay_calls > 0 {
+                    st.pending_launch_window = Some((w, st.launch_delay_calls));
+                } else {
+                    let id = w.id;
+                    st.windows.push(w);
+                    Self::apply_focus(&mut st, id);
+                }
+            }
+            Ok(())
+        }
+        fn focus(&self, window_id: u32) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Focus(window_id));
+            if st.fail_focus {
+                return Err("fake focus failure".to_string());
+            }
+            if !st.windows.iter().any(|w| w.id == window_id) {
+                return Err(format!("no window with id {window_id}"));
+            }
+            if st.focus_delay_calls == 0 {
+                Self::apply_focus(&mut st, window_id);
+            } else {
+                st.pending_focus = Some((window_id, st.focus_delay_calls));
+            }
+            Ok(())
+        }
+        fn close(&self, window_id: u32) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Close(window_id));
+            if st.fail_close {
+                return Err("fake close failure".to_string());
+            }
+            if !st.close_stuck {
+                st.windows.retain(|w| w.id != window_id);
+            }
+            Ok(())
+        }
+        fn unsaved_state(&self, window_id: u32) -> UnsavedState {
+            self.state
+                .lock()
+                .unwrap()
+                .unsaved
+                .get(&window_id)
+                .copied()
+                .unwrap_or(UnsavedState::Unknown)
+        }
+        fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+            let st = self.state.lock().unwrap();
+            Ok(if pid == 0 {
+                st.pid_zero_window
+            } else if pid == st.launch_pid {
+                st.pid_window
+            } else {
+                None
+            })
+        }
+    }
+
+    fn desktop_session(name: &str, desktop: FakeDesktop) -> (ComputerSession, PathBuf) {
+        let dir = tmpdir(name);
+        let s = ComputerSession::new_full(
+            format!("fake-{name}"),
+            dir.clone(),
+            Arc::new(desktop.clone()),
+            Arc::new(FakeInputBackend::default()),
+            Arc::new(desktop),
+            PollConfig {
+                attempts: 6,
+                interval: std::time::Duration::ZERO,
+            },
+        );
+        (s, dir)
+    }
+
+    fn classify_window(s: &ComputerSession, tool: &str, input: Value) -> ComputerMark {
+        // The gate reads the session window list; record it the
+        // way a live session would before classifying.
+        let _ = s.list_windows();
+        classify_window_call(tool, s.session_key(), &input)
+    }
+
+    fn calc_window() -> WindowInfo {
+        WindowInfo {
+            id: 42,
+            title: "Calculator".to_string(),
+            app: "xcalc".to_string(),
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 400,
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn phase3_tools_are_mutating_window_tools() {
+        for tool in [COMPUTER_LAUNCH, COMPUTER_FOCUS, COMPUTER_CLOSE] {
+            assert!(is_computer_tool(tool), "{tool}");
+            assert!(is_computer_mutating(tool), "{tool}");
+            assert!(is_computer_window_tool(tool), "{tool}");
+        }
+        for tool in [
+            COMPUTER_SCREENSHOT,
+            COMPUTER_WINDOWS,
+            COMPUTER_CLICK,
+            COMPUTER_TYPE,
+        ] {
+            assert!(!is_computer_window_tool(tool), "{tool}");
+        }
+        assert!(!is_computer_window_tool("browser_click"));
+    }
+
+    #[test]
+    fn wide_encodes_utf16_with_nul_terminator() {
+        assert_eq!(wide("open"), vec![111u16, 112, 101, 110, 0]);
+        assert_eq!(wide(""), vec![0u16]);
+        assert_eq!(wide("\u{e9}"), vec![233u16, 0]);
+        assert_eq!(
+            wide("https://x"),
+            vec![104u16, 116, 116, 112, 115, 58, 47, 47, 120, 0]
+        );
+    }
+
+    #[test]
+    fn sid_integrity_rid_reads_last_subauthority() {
+        // S-1-16-8192 (medium): revision 1, count 1, authority 16.
+        let medium = [1u8, 1, 0, 0, 0, 0, 0, 16, 0x00, 0x20, 0x00, 0x00];
+        assert_eq!(sid_integrity_rid(&medium), Some(8192));
+        // Two sub-authorities: the last one is the RID.
+        let two = [
+            1u8, 2, 0, 0, 0, 0, 0, 16, 16, 0, 0, 0, 0x00, 0x30, 0x00, 0x00,
+        ];
+        assert_eq!(sid_integrity_rid(&two), Some(12288));
+        assert_eq!(sid_integrity_rid(&[1u8, 0, 0, 0, 0, 0, 0, 16]), None);
+        assert_eq!(sid_integrity_rid(&[1u8, 1, 0, 0, 0, 0, 0, 16, 0x00]), None);
+        assert_eq!(sid_integrity_rid(&[]), None);
+        assert_eq!(sid_integrity_rid(&[1u8]), None);
+    }
+
+    #[test]
+    fn label_fits_requires_the_whole_header() {
+        assert_eq!(label_fits(16, 16), Some(()));
+        assert_eq!(label_fits(17, 16), Some(()));
+        assert_eq!(label_fits(15, 16), None);
+        assert_eq!(label_fits(0, 16), None);
+    }
+
+    #[test]
+    fn sid_range_validates_every_bound() {
+        // One sub-authority: SID is 12 bytes at offset 16.
+        assert_eq!(sid_range(28, 16, 1), Some(16..28));
+        // Two sub-authorities: SID is 16 bytes.
+        assert_eq!(sid_range(32, 16, 2), Some(16..32));
+        // Declared SID runs one byte past the buffer.
+        assert_eq!(sid_range(27, 16, 1), None);
+        // Offset already past the buffer.
+        assert_eq!(sid_range(28, 29, 1), None);
+        // A SID with no sub-authorities carries no RID.
+        assert_eq!(sid_range(28, 16, 0), None);
+        // Offset arithmetic must not wrap.
+        assert_eq!(sid_range(usize::MAX, usize::MAX - 4, 1), None);
+    }
+
+    #[test]
+    fn elevation_refusal_blocks_only_higher_integrity() {
+        let err = elevation_refusal(42, 777, "focus", Some(12288), Some(8192)).unwrap_err();
+        assert_eq!(
+            err,
+            "cannot focus window 42: it belongs to an elevated process (pid 777), and Windows UIPI blocks a non-elevated agent from acting on it; run the agent elevated or act on the window manually"
+        );
+        assert!(elevation_refusal(42, 777, "close", Some(8192), Some(8192)).is_ok());
+        assert!(elevation_refusal(42, 777, "close", Some(4096), Some(8192)).is_ok());
+        assert!(elevation_refusal(42, 777, "close", None, Some(8192)).is_ok());
+        assert!(elevation_refusal(42, 777, "close", Some(12288), None).is_ok());
+    }
+
+    #[test]
+    fn windows_result_helpers_are_exact() {
+        assert_eq!(validate_hwnd(42, 1), Ok(42));
+        assert_eq!(
+            validate_hwnd(42, 0),
+            Err("no window with id 42".to_string())
+        );
+        assert!(foreground_result(7, 1).is_ok());
+        assert_eq!(
+            foreground_result(7, 0),
+            Err("SetForegroundWindow refused window 7: the window may be elevated (UIPI) or foreground-locked by another app".to_string())
+        );
+        assert!(post_close_result(7, 1, 0).is_ok());
+        assert_eq!(
+            post_close_result(7, 0, 5),
+            Err("PostMessageW(WM_CLOSE) to window 7 failed (error 5); the window may be elevated (UIPI)".to_string())
+        );
+        assert_eq!(found_window(0), None);
+        assert_eq!(found_window(9), Some(9));
+        assert_eq!(sid_len(0), 8);
+        assert_eq!(sid_len(1), 12);
+        assert_eq!(sid_len(2), 16);
+        assert_eq!(sid_len(5), 28);
+        assert_eq!(close_error_code(0, 5), 5);
+        assert_eq!(close_error_code(1, 5), 0);
+        assert_eq!(close_error_code(0, 0), 0);
+    }
+
+    #[test]
+    fn mac_launch_plan_picks_direct_binary_vs_open() {
+        assert_eq!(
+            mac_launch_plan("/usr/bin/xcalc", &["-rpn".to_string()]),
+            MacLaunchPlan::Direct {
+                program: "/usr/bin/xcalc".to_string(),
+                args: vec!["-rpn".to_string()],
+            }
+        );
+        assert_eq!(
+            mac_launch_plan("/Applications/Calculator.app", &[]),
+            MacLaunchPlan::Open {
+                args: vec!["-a".to_string(), "/Applications/Calculator.app".to_string()],
+            }
+        );
+        assert_eq!(
+            mac_launch_plan("Calculator", &["--flag".to_string()]),
+            MacLaunchPlan::Open {
+                args: vec![
+                    "-a".to_string(),
+                    "Calculator".to_string(),
+                    "--args".to_string(),
+                    "--flag".to_string(),
+                ],
+            }
+        );
+        assert_eq!(
+            mac_launch_plan("Calculator", &[]),
+            MacLaunchPlan::Open {
+                args: vec!["-a".to_string(), "Calculator".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn find_mac_window_matches_id_and_propagates_pid_errors() {
+        let rows: Vec<MacWindowRow> = vec![
+            (Some(5), Ok(111), "Calc".to_string()),
+            (
+                Some(6),
+                Err("window 6 pid: boom".to_string()),
+                "Notes".to_string(),
+            ),
+            (None, Ok(222), "Ghost".to_string()),
+        ];
+        assert_eq!(find_mac_window(&rows, 5), Ok((111, "Calc".to_string())));
+        assert_eq!(
+            find_mac_window(&rows, 6),
+            Err("window 6 pid: boom".to_string())
+        );
+        assert_eq!(
+            find_mac_window(&rows, 7),
+            Err("no window with id 7".to_string())
+        );
+        assert_eq!(mac_window_for_pid(&rows, 111), Some(5));
+        assert_eq!(mac_window_for_pid(&rows, 222), None);
+        assert_eq!(mac_window_for_pid(&rows, 999), None);
+    }
+
+    #[test]
+    fn mac_close_argv_requires_title_and_osascript_result_maps_status() {
+        assert_eq!(
+            mac_close_argv(42, 4242, "Notes - draft"),
+            Ok(vec!["4242".to_string(), "Notes - draft".to_string()])
+        );
+        let err = mac_close_argv(42, 4242, "  ").unwrap_err();
+        assert_eq!(
+            err,
+            "cannot close window 42: its title could not be read, so the Accessibility window cannot be identified safely"
+        );
+        assert!(mac_close_argv(42, 4242, "").is_err());
+        assert!(osascript_result("focus window", true, "").is_ok());
+        let denied = osascript_result("close window", false, "execution error -1743").unwrap_err();
+        assert!(
+            denied.contains("System Settings > Privacy & Security > Accessibility"),
+            "{denied}"
+        );
+        assert_eq!(
+            osascript_result("focus window", false, "boom").unwrap_err(),
+            "focus window failed: boom"
+        );
+    }
+
+    #[test]
+    fn unavailable_window_backend_always_errors() {
+        let backend = UnavailableWindowBackend;
+        assert_eq!(
+            backend.launch("xcalc", &[]),
+            Err(WINDOW_UNAVAILABLE.to_string())
+        );
+        assert_eq!(
+            backend.launch_url("https://example.com"),
+            Err(WINDOW_UNAVAILABLE.to_string())
+        );
+        assert_eq!(backend.focus(42), Err(WINDOW_UNAVAILABLE.to_string()));
+        assert_eq!(backend.close(42), Err(WINDOW_UNAVAILABLE.to_string()));
+        assert_eq!(
+            backend.window_for_pid(4242),
+            Err(WINDOW_UNAVAILABLE.to_string())
+        );
+        assert_eq!(backend.unsaved_state(42), UnsavedState::Unknown);
+    }
+
+    #[test]
+    fn poll_should_sleep_boundaries() {
+        assert!(poll_should_sleep(0, 3));
+        assert!(poll_should_sleep(1, 3));
+        assert!(!poll_should_sleep(2, 3));
+        assert!(!poll_should_sleep(0, 1));
+        assert!(!poll_should_sleep(0, 0));
+    }
+
+    #[test]
+    fn audit_window_lines_are_exact() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (s, dir) = desktop_session("audit-window", desktop);
+        assert_eq!(
+            s.audit_window(
+                COMPUTER_CLOSE,
+                "window_id=22 unsaved=unknown",
+                "\"Notes - draft\" (gedit)"
+            ),
+            "computer window: tool=computer_close window_id=22 unsaved=unknown window=\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(
+            s.audit_window_error(COMPUTER_FOCUS, "window_id=22", "\"Notes - draft\" (gedit)"),
+            "computer window: tool=computer_focus window_id=22 outcome=error window=\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(s.find_window(22).map(|w| w.id), Ok(22));
+        assert_eq!(
+            s.find_window(99),
+            Err("no window with id 99 (list windows with computer_windows)".to_string())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_window_call_merges_runtime_flags() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (s, dir) = desktop_session("classify-merge", desktop);
+        let key = s.session_key().to_string();
+        let sig = mark_signature(COMPUTER_FOCUS, 22);
+        // Baseline: the plain Notes window classifies clean.
+        let base = classify_window(&s, COMPUTER_FOCUS, json!({"window_id": 22}));
+        assert!(!base.password && !base.destructive && !base.unclassified && !base.unsaved);
+        for (name, flags) in [
+            (
+                "password",
+                ComputerRuntimeFlags {
+                    password: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "destructive",
+                ComputerRuntimeFlags {
+                    destructive: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unclassified",
+                ComputerRuntimeFlags {
+                    unclassified: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unsaved",
+                ComputerRuntimeFlags {
+                    unsaved: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            record_runtime_flags(&key, &sig, flags);
+            let mark = classify_window(&s, COMPUTER_FOCUS, json!({"window_id": 22}));
+            let merged = match name {
+                "password" => mark.password,
+                "destructive" => mark.destructive,
+                "unclassified" => mark.unclassified,
+                _ => mark.unsaved,
+            };
+            assert!(merged, "runtime {name} flag must merge into the gate mark");
+            record_runtime_flags(&key, &sig, ComputerRuntimeFlags::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_computer_call_merges_runtime_flags() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (s, dir) = desktop_session("classify-input-merge", desktop);
+        let key = s.session_key().to_string();
+        let _ = s.list_windows();
+        // Focused Terminal (id 11) classifies clean on its own.
+        let base = classify_computer_call(COMPUTER_CLICK, &key, None);
+        assert!(!base.password && !base.destructive && !base.unclassified && !base.unsaved);
+        assert_eq!(base.window_id, 11);
+        let sig = mark_signature(COMPUTER_CLICK, 11);
+        for (name, flags) in [
+            (
+                "password",
+                ComputerRuntimeFlags {
+                    password: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "destructive",
+                ComputerRuntimeFlags {
+                    destructive: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unclassified",
+                ComputerRuntimeFlags {
+                    unclassified: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unsaved",
+                ComputerRuntimeFlags {
+                    unsaved: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            record_runtime_flags(&key, &sig, flags);
+            let mark = classify_computer_call(COMPUTER_CLICK, &key, None);
+            let merged = match name {
+                "password" => mark.password,
+                "destructive" => mark.destructive,
+                "unclassified" => mark.unclassified,
+                _ => mark.unsaved,
+            };
+            assert!(
+                merged,
+                "runtime {name} flag must merge into the input gate mark"
+            );
+            record_runtime_flags(&key, &sig, ComputerRuntimeFlags::default());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_window_gate_mark_refuses_single_flag_window_change() {
+        for (name, mark) in [
+            (
+                "password",
+                ComputerMark {
+                    window_id: 42,
+                    password: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "destructive",
+                ComputerMark {
+                    window_id: 42,
+                    destructive: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "unsaved",
+                ComputerMark {
+                    window_id: 42,
+                    unsaved: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let key = format!("gate-change-{name}");
+            record_last_gate_mark(&key, COMPUTER_FOCUS, mark);
+            let err =
+                check_window_gate_mark(&key, COMPUTER_FOCUS, 43, ComputerRuntimeFlags::default())
+                    .unwrap_err();
+            assert!(
+                err.contains("target window changed since approval"),
+                "{name}: {err}"
+            );
+            assert!(
+                err.contains("approved window 42, now window 43"),
+                "{name}: {err}"
+            );
+            // The same window the approval covered still passes.
+            assert!(
+                check_window_gate_mark(&key, COMPUTER_FOCUS, 42, ComputerRuntimeFlags::default())
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn check_window_gate_mark_requires_each_runtime_flag() {
+        let key = "gate-flags";
+        for (flags, needle) in [
+            (
+                ComputerRuntimeFlags {
+                    password: true,
+                    ..Default::default()
+                },
+                "password field",
+            ),
+            (
+                ComputerRuntimeFlags {
+                    destructive: true,
+                    ..Default::default()
+                },
+                "destructive action",
+            ),
+            (
+                ComputerRuntimeFlags {
+                    unsaved: true,
+                    ..Default::default()
+                },
+                "unsaved changes",
+            ),
+            (
+                ComputerRuntimeFlags {
+                    unclassified: true,
+                    ..Default::default()
+                },
+                "unclassified window",
+            ),
+        ] {
+            let err = check_window_gate_mark(key, COMPUTER_FOCUS, 42, flags).unwrap_err();
+            assert!(err.contains(needle), "{err}");
+        }
+        assert!(
+            check_window_gate_mark(key, COMPUTER_FOCUS, 42, ComputerRuntimeFlags::default())
+                .is_ok()
+        );
+        // A mark covering the runtime flag lets the call through.
+        let sig = mark_signature(COMPUTER_FOCUS, 42);
+        record_gate_mark(
+            key,
+            &sig,
+            ComputerMark {
+                window_id: 42,
+                password: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            check_window_gate_mark(
+                key,
+                COMPUTER_FOCUS,
+                42,
+                ComputerRuntimeFlags {
+                    password: true,
+                    ..Default::default()
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn launch_url_ignores_pid_zero_match_and_waits_for_new_window() {
+        let old = WindowInfo {
+            id: 99,
+            title: "Old".to_string(),
+            app: "browser".to_string(),
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            focused: true,
+        };
+        let desktop = FakeDesktop::new(vec![old]);
+        {
+            let mut st = desktop.state.lock().unwrap();
+            st.pid_zero_window = Some(99);
+            st.launch_delay_calls = 2;
+            st.launch_window = Some(WindowInfo {
+                id: 55,
+                title: "Example".to_string(),
+                app: "browser".to_string(),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                focused: false,
+            });
+        }
+        let (mut s, dir) = desktop_session("launch-url-pid0", desktop);
+        let out = s.launch_url("https://example.com/").expect("launch url");
+        assert!(out.contains("id=55"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_app_prefers_pid_window_over_smaller_new_window() {
+        let desktop = FakeDesktop::new(canned_windows());
+        {
+            let mut st = desktop.state.lock().unwrap();
+            st.launch_pid = 4242;
+            st.pid_window = Some(77);
+            st.launch_extra_window = Some(WindowInfo {
+                id: 55,
+                title: "Other".to_string(),
+                app: "other".to_string(),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                focused: false,
+            });
+            st.launch_window = Some(WindowInfo {
+                id: 77,
+                title: "Calculator".to_string(),
+                app: "xcalc".to_string(),
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                focused: false,
+            });
+        }
+        let (mut s, dir) = desktop_session("launch-pid-pick", desktop);
+        let out = s.launch_app("xcalc", &[]).expect("launch app");
+        assert!(out.contains("id=77"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_launch_args_boundaries_are_exact() {
+        let app_ok = "a".repeat(512);
+        assert!(parse_launch_args(&json!({"app": app_ok})).is_ok());
+        let app_long = "a".repeat(513);
+        assert_eq!(
+            parse_launch_args(&json!({"app": app_long})),
+            Err("app must be at most 512 characters".to_string())
+        );
+        let args_ok: Vec<String> = (0..32).map(|i| i.to_string()).collect();
+        assert!(parse_launch_args(&json!({"app": "xcalc", "args": args_ok})).is_ok());
+        let args_many: Vec<String> = (0..33).map(|i| i.to_string()).collect();
+        assert_eq!(
+            parse_launch_args(&json!({"app": "xcalc", "args": args_many})),
+            Err("args must have at most 32 entries".to_string())
+        );
+        let arg_ok = "b".repeat(1024);
+        assert!(parse_launch_args(&json!({"app": "xcalc", "args": [arg_ok]})).is_ok());
+        let arg_long = "b".repeat(1025);
+        assert_eq!(
+            parse_launch_args(&json!({"app": "xcalc", "args": [arg_long]})),
+            Err("each args entry must be at most 1024 characters".to_string())
+        );
+    }
+
+    #[test]
+    fn window_tool_descriptions_and_schemas_are_exact() {
+        assert_eq!(
+            ComputerLaunchTool.description(),
+            "Launch a desktop app by name or path (or open an http(s) URL) and return its window id. Always asks; no allow rule auto-allows it."
+        );
+        assert_eq!(
+            ComputerLaunchTool.parameters_schema(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string", "description": "App name (resolved by the OS) or executable path; pass exactly one of app and url"},
+                    "url": {"type": "string", "description": "http(s) URL to open in the default browser; checked against the browser network rules"},
+                    "args": {"type": "array", "items": {"type": "string"}, "description": "Structured argv for app launches (never a shell string)"}
+                },
+                "required": [],
+                "additionalProperties": false
+            })
+        );
+        assert_eq!(
+            ComputerFocusTool.description(),
+            "Bring one desktop window (by id from computer_windows) to the foreground and verify it focused. Always asks; no allow rule auto-allows it."
+        );
+        assert_eq!(
+            ComputerCloseTool.description(),
+            "Close one desktop window (by id) and verify it closed. Always asks, separately if it may hold unsaved changes; no allow rule auto-allows."
+        );
+        let focus_schema = ComputerFocusTool.parameters_schema();
+        assert_eq!(focus_schema["properties"]["window_id"]["type"], "integer");
+        assert_eq!(focus_schema["required"], json!(["window_id"]));
+        let close_schema = ComputerCloseTool.parameters_schema();
+        assert_eq!(close_schema["properties"]["window_id"]["type"], "integer");
+        assert_eq!(close_schema["required"], json!(["window_id"]));
+    }
+
+    /// Serialises the tests that mutate process env (DISPLAY,
+    /// PATH) so parallel test threads do not race each other.
+    #[cfg(target_os = "linux")]
+    static ENV_TEST_LOCK: std::sync::LazyLock<StdMutex<()>> =
+        std::sync::LazyLock::new(|| StdMutex::new(()));
+
+    #[cfg(target_os = "linux")]
+    struct EnvRestore {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl EnvRestore {
+        fn set(key: &'static str, val: &str) -> Self {
+            let old = std::env::var(key).ok();
+            unsafe { std::env::set_var(key, val) };
+            EnvRestore { key, old }
+        }
+        fn remove(key: &'static str) -> Self {
+            let old = std::env::var(key).ok();
+            unsafe { std::env::remove_var(key) };
+            EnvRestore { key, old }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.old {
+                Some(v) => unsafe { std::env::set_var(self.key, v) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn default_window_backend_is_the_x11_backend() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _display = EnvRestore::remove("DISPLAY");
+        let _session = EnvRestore::set("XDG_SESSION_TYPE", "x11");
+        let backend = default_window_backend();
+        let err = backend.window_for_pid(4242).unwrap_err();
+        assert!(err.contains("connect to X server"), "{err}");
+        assert_eq!(backend.unsaved_state(42), UnsavedState::Unknown);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn default_window_backend_is_the_windows_backend() {
+        let backend = default_window_backend();
+        let err = backend.launch("zen-no-such-program-xyz", &[]).unwrap_err();
+        assert!(err.contains("launch"), "{err}");
+        assert_eq!(backend.unsaved_state(42), UnsavedState::Unknown);
+        assert!(win32::integrity_level(None).is_some());
+        assert_eq!(
+            win32::integrity_level(Some(std::process::id())),
+            win32::integrity_level(None)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn run_osascript_executes_and_reports_errors() {
+        assert!(run_osascript("test action", "return 1", &[]).is_ok());
+        let err = run_osascript("test action", "this is not applescript", &[]).unwrap_err();
+        assert!(err.contains("test action failed"), "{err}");
+        let backend = default_window_backend();
+        assert_eq!(backend.unsaved_state(42), UnsavedState::Unknown);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_launch_spawns_real_process_and_reports_missing() {
+        let backend = X11WindowBackend;
+        let pid = backend
+            .launch("sleep", &["30".to_string()])
+            .expect("launch sleep");
+        assert!(pid > 1, "pid {pid}");
+        assert!(
+            std::path::Path::new(&format!("/proc/{pid}")).exists(),
+            "spawned pid {pid} must exist"
+        );
+        let _ = std::process::Command::new("kill")
+            .arg(pid.to_string())
+            .status();
+        let err = backend.launch("zen-no-such-program-xyz", &[]).unwrap_err();
+        assert!(err.contains("launch"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_launch_url_runs_xdg_open() {
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tmpdir("xdg-open");
+        let marker = dir.join("opened.txt");
+        let script = dir.join("xdg-open");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\nprintf %s \"$1\" > \"{}\"\n", marker.display()),
+        )
+        .expect("write fake xdg-open");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake xdg-open");
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        let _path = EnvRestore::set("PATH", &format!("{}:{old_path}", dir.display()));
+        X11WindowBackend
+            .launch_url("https://example.com/zen")
+            .expect("launch url");
+        let mut seen = String::new();
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&marker) {
+                seen = text;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(seen, "https://example.com/zen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One Xvfb server for the EWMH round-trip test, killed on
+    /// drop. Returns the display name (":97" style).
+    #[cfg(target_os = "linux")]
+    struct XvfbGuard {
+        child: std::process::Child,
+        display: String,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for XvfbGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_xvfb() -> Option<(XvfbGuard, x11rb::rust_connection::RustConnection, usize)> {
+        // Try a range of displays: a socket file alone proves
+        // nothing (stale sockets outlive killed servers), so a
+        // display counts only when a connection succeeds. The
+        // successful probe connection is returned and kept open
+        // as the test listener: dropping it would take the
+        // server to zero clients, and the X server resets in
+        // that window, resetting the next connect (CI mutants
+        // baseline 2026-12-02, shard 11: Connection reset by
+        // peer after retries; box repro 1 failure in 15 runs).
+        for n in 90u32..=96 {
+            let display = format!(":{n}");
+            let child = std::process::Command::new("Xvfb")
+                .arg(&display)
+                .args(["-screen", "0", "800x600x24"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            let mut child = match child {
+                Ok(c) => c,
+                Err(_) => return None,
+            };
+            let mut ready = None;
+            for _ in 0..50 {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                if let Ok(pair) = x11rb::rust_connection::RustConnection::connect(Some(&display)) {
+                    // The connect may have reached a foreign
+                    // server already holding this display while
+                    // our child died on the bind; only a live
+                    // child proves this server is ours.
+                    if child.try_wait().ok().flatten().is_none() {
+                        ready = Some(pair);
+                    }
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            if let Some((conn, screen)) = ready {
+                return Some((XvfbGuard { child, display }, conn, screen));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_ewmh_round_trip_on_xvfb() {
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, WindowClass,
+        };
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // start_xvfb returns its probe connection as the
+        // listener, so the server never drops to zero clients
+        // between readiness and the creator connect. The
+        // whole-bring-up retry stays as a backstop for a
+        // server that dies outright during bring-up.
+        // Skipping stays reserved for machines with no Xvfb
+        // server at all, as before.
+        let mut last_err = String::new();
+        let mut setup = None;
+        for attempt in 0..3u64 {
+            let Some((xvfb, listener, screen)) = start_xvfb() else {
+                if attempt > 0 {
+                    // A retry found no usable display at all;
+                    // name that instead of reprinting the
+                    // previous attempt connect error.
+                    last_err = format!(
+                        "start_xvfb found no usable display on attempt {}; last error: {last_err}",
+                        attempt + 1
+                    );
+                }
+                break;
+            };
+            match x11rb::rust_connection::RustConnection::connect(Some(&xvfb.display)) {
+                Ok((creator, _)) => {
+                    setup = Some((xvfb, listener, screen, creator));
+                    break;
+                }
+                Err(e) => {
+                    last_err = format!("connect creator: {e}");
+                    drop(listener);
+                    drop(xvfb);
+                    std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+                }
+            }
+        }
+        let Some((xvfb, listener, screen, creator)) = setup else {
+            if last_err.is_empty() {
+                // No Xvfb on this machine: the EWMH helpers
+                // need a live X server, so this test cannot
+                // run here.
+                return;
+            }
+            panic!("x11 bring-up failed after retries: {last_err}");
+        };
+        let _display = EnvRestore::set("DISPLAY", &xvfb.display);
+        let _session = EnvRestore::set("XDG_SESSION_TYPE", "x11");
+        let root = listener.setup().roots[screen].root;
+        let root_depth = listener.setup().roots[screen].root_depth;
+        let root_visual = listener.setup().roots[screen].root_visual;
+        listener
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::SUBSTRUCTURE_REDIRECT),
+            )
+            .expect("select root events")
+            .check()
+            .expect("select root events check");
+        listener.flush().expect("flush listener");
+
+        let window = creator.generate_id().expect("window id");
+        creator
+            .create_window(
+                root_depth,
+                window,
+                root,
+                0,
+                0,
+                200,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                root_visual,
+                &CreateWindowAux::new(),
+            )
+            .expect("create window")
+            .check()
+            .expect("create window check");
+        creator
+            .map_window(window)
+            .expect("map window")
+            .check()
+            .expect("map check");
+        creator.flush().expect("flush creator");
+
+        // x11_atom interns a real atom that round-trips by name.
+        let active_atom = x11_atom(&creator, "_NET_ACTIVE_WINDOW").expect("intern atom");
+        assert!(active_atom > 1, "atom {active_atom}");
+        let name = creator
+            .get_atom_name(active_atom)
+            .expect("get atom name")
+            .reply()
+            .expect("atom name reply");
+        assert_eq!(name.name, b"_NET_ACTIVE_WINDOW".to_vec());
+
+        // x11_cardinal_property reads back what was written.
+        let cardinal = x11_atom(&creator, "CARDINAL").expect("cardinal atom");
+        let pid_atom = x11_atom(&creator, "_NET_WM_PID").expect("pid atom");
+        creator
+            .change_property32(PropMode::REPLACE, window, pid_atom, cardinal, &[4242])
+            .expect("set pid property")
+            .check()
+            .expect("set pid check");
+        creator.flush().expect("flush property");
+        assert_eq!(
+            x11_cardinal_property(&creator, window, pid_atom, cardinal),
+            Ok(vec![4242])
+        );
+
+        let next_client_message = |listener: &x11rb::rust_connection::RustConnection| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                match listener.poll_for_event() {
+                    Ok(Some(Event::ClientMessage(ev))) => return Some(ev),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // x11_send_ewmh delivers to mask listeners: the mask
+        // must be SUBSTRUCTURE_REDIRECT|SUBSTRUCTURE_NOTIFY.
+        // Sending to the created window (not root) makes the
+        // check discriminate: a zero mask would deliver to the
+        // window's creator instead of this listener.
+        listener
+            .change_window_attributes(
+                window,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .expect("select window events")
+            .check()
+            .expect("select window events check");
+        listener.flush().expect("flush window select");
+        x11_send_ewmh(&creator, window, window, active_atom, [1, 0, 0, 0, 0]).expect("send ewmh");
+        let ev: ClientMessageEvent = next_client_message(&listener).expect("client message");
+        assert_eq!(ev.type_, active_atom);
+        assert_eq!(ev.window, window);
+        assert_eq!(ev.format, 32);
+        assert_eq!(ev.data.as_data32(), [1, 0, 0, 0, 0]);
+
+        // Backend focus/close send the same EWMH messages.
+        let backend = X11WindowBackend;
+        backend.focus(window).expect("focus");
+        let ev = next_client_message(&listener).expect("focus message");
+        assert_eq!(ev.type_, active_atom);
+        assert_eq!(ev.window, window);
+        assert_eq!(ev.data.as_data32(), [1, 0, 0, 0, 0]);
+
+        let close_atom = x11_atom(&creator, "_NET_CLOSE_WINDOW").expect("close atom");
+        backend.close(window).expect("close");
+        let ev = next_client_message(&listener).expect("close message");
+        assert_eq!(ev.type_, close_atom);
+        assert_eq!(ev.window, window);
+        assert_eq!(ev.data.as_data32(), [0, 1, 0, 0, 0]);
+
+        // window_for_pid matches through _NET_CLIENT_LIST.
+        let list_atom = x11_atom(&creator, "_NET_CLIENT_LIST").expect("client list atom");
+        creator
+            .change_property32(PropMode::REPLACE, root, list_atom, cardinal, &[window])
+            .expect("set client list")
+            .check()
+            .expect("set client list check");
+        creator.flush().expect("flush client list");
+        assert_eq!(backend.window_for_pid(4242), Ok(Some(window)));
+        assert_eq!(backend.window_for_pid(9999), Ok(None));
+        assert_eq!(backend.unsaved_state(window), UnsavedState::Unknown);
+    }
+
+    #[test]
+    fn pick_launched_window_prefers_pid_match_then_smallest_new() {
+        let before = [11u32, 22];
+        let current = vec![
+            WindowInfo {
+                id: 11,
+                title: "Terminal".into(),
+                app: "term".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: false,
+            },
+            WindowInfo {
+                id: 30,
+                title: "B".into(),
+                app: "b".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: false,
+            },
+            WindowInfo {
+                id: 42,
+                title: "Calculator".into(),
+                app: "xcalc".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: true,
+            },
+        ];
+        // Pid match wins over the smaller new id.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(42)).map(|w| w.id),
+            Some(42)
+        );
+        // No pid match: smallest new id.
+        assert_eq!(
+            pick_launched_window(&before, &current, None).map(|w| w.id),
+            Some(30)
+        );
+        // Pid match absent from the list falls back to the diff.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(99)).map(|w| w.id),
+            Some(30)
+        );
+        // Pid match on a pre-existing window (single-instance
+        // app reusing its window) still returns that window.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(11)).map(|w| w.id),
+            Some(11)
+        );
+        // Nothing new: None.
+        let old_only = vec![current[0].clone()];
+        assert!(pick_launched_window(&before, &old_only, None).is_none());
+        assert!(pick_launched_window(&[], &[], None).is_none());
+    }
+
+    #[test]
+    fn window_focused_and_gone_are_exact() {
+        let wins = canned_windows();
+        assert!(window_focused(&wins, 11));
+        assert!(!window_focused(&wins, 22));
+        assert!(!window_focused(&wins, 99));
+        assert!(!window_gone(&wins, 11));
+        assert!(window_gone(&wins, 99));
+        assert!(window_gone(&[], 11));
+    }
+
+    #[test]
+    fn url_host_keeps_host_only() {
+        assert_eq!(
+            url_host("https://User@Example.COM:8443/p?q=secret"),
+            "example.com"
+        );
+        assert_eq!(url_host("http://127.0.0.1:8080/x"), "127.0.0.1");
+        assert_eq!(url_host("http://[::1]:9/x"), "::1");
+        assert_eq!(url_host("https://example.com"), "example.com");
+        assert_eq!(url_host("https://example.com#frag"), "example.com");
+        assert_eq!(url_host("example.com/no-scheme"), "");
+        assert_eq!(url_host(""), "");
+    }
+
+    #[test]
+    fn unsaved_state_names_and_risk() {
+        assert_eq!(UnsavedState::Clean.as_str(), "clean");
+        assert_eq!(UnsavedState::Dirty.as_str(), "dirty");
+        assert_eq!(UnsavedState::Unknown.as_str(), "unknown");
+        assert!(!UnsavedState::Clean.may_hold_unsaved());
+        assert!(UnsavedState::Dirty.may_hold_unsaved());
+        assert!(UnsavedState::Unknown.may_hold_unsaved());
+    }
+
+    #[test]
+    fn parse_cardinals_reads_32bit_words_only() {
+        assert_eq!(parse_cardinals(&[1, 0, 0, 0, 2, 0, 0, 0], 32), vec![1, 2]);
+        assert_eq!(
+            parse_cardinals(&[0xff, 0xff, 0xff, 0xff], 32),
+            vec![u32::MAX]
+        );
+        assert!(parse_cardinals(&[1, 2, 3], 32).is_empty());
+        assert!(parse_cardinals(&[1, 0, 0, 0], 8).is_empty());
+        assert!(parse_cardinals(&[], 32).is_empty());
+    }
+
+    #[test]
+    fn ewmh_message_data_is_exact() {
+        assert_eq!(ewmh_focus_data(), [1, 0, 0, 0, 0]);
+        assert_eq!(ewmh_close_data(), [0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn integrity_elevation_needs_both_levels() {
+        assert!(integrity_is_elevated(Some(12288), Some(8192)));
+        assert!(!integrity_is_elevated(Some(8192), Some(8192)));
+        assert!(!integrity_is_elevated(Some(4096), Some(8192)));
+        assert!(!integrity_is_elevated(None, Some(8192)));
+        assert!(!integrity_is_elevated(Some(12288), None));
+        assert!(!integrity_is_elevated(None, None));
+    }
+
+    #[test]
+    fn shell_execute_threshold_is_32() {
+        assert!(!shell_execute_ok(0));
+        assert!(!shell_execute_ok(32));
+        assert!(shell_execute_ok(33));
+    }
+
+    #[test]
+    fn osascript_error_names_tcc_path_on_denial() {
+        let denied = osascript_error(
+            "focus window",
+            "execution error: Not authorized to send Apple events (-1743)",
+        );
+        assert!(
+            denied.contains("Privacy & Security > Accessibility"),
+            "{denied}"
+        );
+        let plain = osascript_error(
+            "close window",
+            "execution error: window missing\nsecond line",
+        );
+        assert_eq!(
+            plain,
+            "close window failed: execution error: window missing"
+        );
+        let empty = osascript_error("close window", "");
+        assert_eq!(empty, "close window failed: osascript reported no detail");
+    }
+
+    #[test]
+    fn mac_scripts_pass_inputs_as_argv_never_interpolated() {
+        // The scripts are fixed text; pid/title arrive as argv
+        // items, so agent data never enters AppleScript code.
+        assert!(MAC_FOCUS_SCRIPT.starts_with("on run argv"));
+        assert!(MAC_FOCUS_SCRIPT.contains("item 1 of argv"));
+        assert!(MAC_CLOSE_SCRIPT.starts_with("on run argv"));
+        assert!(MAC_CLOSE_SCRIPT.contains("item 2 of argv"));
+        assert!(MAC_CLOSE_SCRIPT.contains("AXClose"));
+        assert!(!MAC_FOCUS_SCRIPT.contains("{pid}"));
+        assert!(!MAC_CLOSE_SCRIPT.contains("{title}"));
+    }
+
+    #[test]
+    fn wayland_session_detection() {
+        assert!(wayland_session_type(Some("wayland")));
+        assert!(wayland_session_type(Some("Wayland")));
+        assert!(!wayland_session_type(Some("x11")));
+        assert!(!wayland_session_type(Some("tty")));
+        assert!(!wayland_session_type(None));
+    }
+
+    #[test]
+    fn parse_launch_args_accepts_app_and_url_forms() {
+        assert_eq!(
+            parse_launch_args(&json!({"app": "xcalc"})).unwrap(),
+            LaunchTarget::App {
+                app: "xcalc".into(),
+                args: vec![]
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&json!({"app": "/usr/bin/xterm", "args": ["-e", "bc"]})).unwrap(),
+            LaunchTarget::App {
+                app: "/usr/bin/xterm".into(),
+                args: vec!["-e".into(), "bc".into()]
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&json!({"url": "HTTPS://example.com/x"})).unwrap(),
+            LaunchTarget::Url {
+                url: "HTTPS://example.com/x".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_launch_args_rejects_bad_forms() {
+        for (input, needle) in [
+            (json!({}), "exactly one"),
+            (
+                json!({"app": "x", "url": "https://example.com"}),
+                "exactly one",
+            ),
+            (
+                json!({"url": "https://example.com", "args": []}),
+                "args only applies",
+            ),
+            (json!({"url": "ftp://example.com"}), "http:// or https://"),
+            (json!({"url": "file:///etc/passwd"}), "http:// or https://"),
+            (json!({"url": 42}), "url must be a string"),
+            (json!({"app": "  "}), "app must not be empty"),
+            (json!({"app": 42}), "app must be a string"),
+            (json!({"app": "x", "args": "nope"}), "array of strings"),
+            (json!({"app": "x", "args": [42]}), "array of strings"),
+        ] {
+            let err = parse_launch_args(&input).unwrap_err();
+            assert!(err.contains(needle), "{input}: {err}");
+        }
+        let many: Vec<String> = (0..=MAX_LAUNCH_ARGS).map(|i| i.to_string()).collect();
+        let err = parse_launch_args(&json!({"app": "x", "args": many})).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        let long_app = "a".repeat(MAX_APP_CHARS + 1);
+        let err = parse_launch_args(&json!({"app": long_app})).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn parse_window_id_args_is_exact() {
+        assert_eq!(parse_window_id_args(&json!({"window_id": 42})).unwrap(), 42);
+        for (input, needle) in [
+            (json!({}), "must be an integer"),
+            (json!({"window_id": 0}), "from computer_windows"),
+            (json!({"window_id": "42"}), "must be an integer"),
+            (json!({"window_id": 4294967296u64}), "does not fit in u32"),
+        ] {
+            let err = parse_window_id_args(&input).unwrap_err();
+            assert!(err.contains(needle), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn launch_returns_pid_matched_window_id() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_launch(calc_window(), 777, Some(42));
+        let (mut s, dir) = desktop_session("launch-pid", desktop.clone());
+        let out = s.launch_app("xcalc", &[]).expect("launch");
+        assert!(out.contains("id=42"), "{out}");
+        assert!(out.contains("xcalc"), "{out}");
+        assert_eq!(
+            desktop.events(),
+            vec![WindowEvent::Launch {
+                app: "xcalc".into(),
+                args: vec![]
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_falls_back_to_new_window_diff() {
+        let desktop = FakeDesktop::new(canned_windows());
+        // Pid known but the backend maps it to no window (the
+        // launcher forked): the new-window diff still matches.
+        desktop.set_launch(calc_window(), 777, None);
+        let (mut s, dir) = desktop_session("launch-diff", desktop);
+        let out = s
+            .launch_app("xcalc", &["-rpn".to_string()])
+            .expect("launch");
+        assert!(out.contains("id=42"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_url_matches_by_diff() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let mut browser = calc_window();
+        browser.title = "Example".into();
+        browser.app = "firefox".into();
+        desktop.set_launch(browser, 0, None);
+        let (mut s, dir) = desktop_session("launch-url", desktop.clone());
+        let out = s.launch_url("https://example.com/").expect("launch url");
+        assert!(out.contains("id=42"), "{out}");
+        assert!(out.contains("example.com"), "{out}");
+        assert_eq!(
+            desktop.events(),
+            vec![WindowEvent::LaunchUrl {
+                url: "https://example.com/".into()
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_without_window_times_out_with_attempts() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("launch-timeout", desktop);
+        let err = s.launch_app("xcalc", &[]).unwrap_err();
+        assert!(err.contains("did not appear"), "{err}");
+        assert!(err.contains("6 window-list reads"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_backend_failure_propagates() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().fail_launch = true;
+        let (mut s, dir) = desktop_session("launch-fail", desktop);
+        let err = s.launch_app("xcalc", &[]).unwrap_err();
+        assert_eq!(err, "fake launch failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_destructive_app_needs_separate_approval() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_launch(calc_window(), 777, Some(42));
+        let (mut s, dir) = desktop_session("launch-destructive", desktop);
+        let err = s.launch_app("disk-format-tool", &[]).unwrap_err();
+        assert!(err.contains("destructive action"), "{err}");
+        let mark = classify_window(&s, COMPUTER_LAUNCH, json!({"app": "disk-format-tool"}));
+        assert!(mark.destructive);
+        let out = s
+            .launch_app("disk-format-tool", &[])
+            .expect("approved launch");
+        assert!(out.contains("id=42"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_moves_and_verifies_the_focused_flag() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("focus-ok", desktop.clone());
+        let out = s.focus_window(22).expect("focus");
+        assert!(out.contains("id=22"), "{out}");
+        assert!(out.contains("focused"), "{out}");
+        assert_eq!(desktop.events(), vec![WindowEvent::Focus(22)]);
+        assert!(window_focused(&s.list_windows().unwrap(), 22));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_polls_until_the_flag_moves() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().focus_delay_calls = 3;
+        let (mut s, dir) = desktop_session("focus-delayed", desktop);
+        let out = s.focus_window(22).expect("delayed focus still verifies");
+        assert!(out.contains("id=22"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_that_never_lands_reports_failure() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().focus_delay_calls = 100;
+        let (mut s, dir) = desktop_session("focus-stuck", desktop);
+        let err = s.focus_window(22).unwrap_err();
+        assert!(err.contains("did not become focused"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_unknown_window_errors_before_backend() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("focus-unknown", desktop.clone());
+        let err = s.focus_window(99).unwrap_err();
+        assert!(err.contains("no window with id 99"), "{err}");
+        assert!(desktop.events().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_password_target_needs_separate_approval() {
+        let mut wins = canned_windows();
+        wins[1].title = "Sign in".into();
+        let desktop = FakeDesktop::new(wins);
+        let (mut s, dir) = desktop_session("focus-password", desktop);
+        let err = s.focus_window(22).unwrap_err();
+        assert!(err.contains("password field"), "{err}");
+        let mark = classify_window(&s, COMPUTER_FOCUS, json!({"window_id": 22}));
+        assert!(mark.password);
+        assert_eq!(mark.window_id, 22);
+        s.focus_window(22).expect("approved focus");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_clean_window_verifies_disappearance() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Clean);
+        let (mut s, dir) = desktop_session("close-clean", desktop.clone());
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Clean);
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(!mark.unsaved);
+        let out = s.close_window(22).expect("close");
+        assert!(out.contains("closed window id=22"), "{out}");
+        assert!(out.contains("unsaved state: clean"), "{out}");
+        assert!(window_gone(&s.list_windows().unwrap(), 22));
+        assert_eq!(desktop.events(), vec![WindowEvent::Close(22)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_unknown_unsaved_needs_separate_approval() {
+        // No seeded state: the backend reports Unknown (the
+        // X11 case), so close refuses until the gate approved
+        // the unsaved-changes risk specifically.
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("close-unknown", desktop.clone());
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("unsaved changes"), "{err}");
+        assert!(desktop.events().is_empty(), "refused before the backend");
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        let out = s.close_window(22).expect("approved close");
+        assert!(out.contains("unsaved state: unknown"), "{out}");
+        assert!(window_gone(&s.list_windows().unwrap(), 22));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_dirty_window_needs_separate_approval() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Dirty);
+        let (mut s, dir) = desktop_session("close-dirty", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Dirty);
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("unsaved changes"), "{err}");
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        s.close_window(22).expect("approved close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_stuck_window_reports_save_prompt() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Clean);
+        desktop.state.lock().unwrap().close_stuck = true;
+        let (mut s, dir) = desktop_session("close-stuck", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Clean);
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("still open"), "{err}");
+        assert!(err.contains("save prompt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_approval_for_another_window_does_not_transfer() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(11, UnsavedState::Clean);
+        desktop.set_unsaved(22, UnsavedState::Dirty);
+        let (mut s, dir) = desktop_session("close-transfer", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 11, UnsavedState::Clean);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Dirty);
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        // Window 11 is clean and plain, but the unsaved
+        // approval covered window 22 only.
+        let err = s.close_window(11).unwrap_err();
+        assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 22"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_window_call_covers_targets() {
+        let key = "classify-window-test";
+        seed_windows_for_test(key, canned_windows());
+        // Launch: plain app and URL classify clean.
+        let mark = classify_window_call(COMPUTER_LAUNCH, key, &json!({"app": "xcalc"}));
+        assert_eq!(
+            mark,
+            ComputerMark {
+                window_id: 0,
+                ..ComputerMark::default()
+            }
+        );
+        let mark = classify_window_call(
+            COMPUTER_LAUNCH,
+            key,
+            &json!({"url": "https://example.com/"}),
+        );
+        assert_eq!(
+            mark,
+            ComputerMark {
+                window_id: 0,
+                ..ComputerMark::default()
+            }
+        );
+        // Focus: found plain window.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": 22}));
+        assert_eq!(mark.window_id, 22);
+        assert!(!mark.password && !mark.destructive && !mark.unclassified && !mark.unsaved);
+        // Focus: missing window is unclassified.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": 99}));
+        assert_eq!(mark.window_id, 99);
+        assert!(mark.unclassified);
+        // Focus: no id at all is unclassified with id 0.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({}));
+        assert_eq!(mark.window_id, 0);
+        assert!(mark.unclassified);
+        // Close: unseeded unsaved state counts as may-hold.
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        seed_unsaved_state_for_test(key, 22, UnsavedState::Clean);
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(!mark.unsaved);
+    }
+
+    #[test]
+    fn classify_close_empty_title_is_unclassified() {
+        let key = "classify-empty-title-test";
+        let mut wins = canned_windows();
+        wins[1].title = String::new();
+        seed_windows_for_test(key, wins);
+        seed_unsaved_state_for_test(key, 22, UnsavedState::Clean);
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(mark.unclassified);
+        assert!(!mark.unsaved);
+    }
+
+    #[test]
+    fn window_audit_line_and_window_line_are_exact() {
+        assert_eq!(
+            window_audit_line(
+                COMPUTER_CLOSE,
+                "window_id=22 unsaved=unknown",
+                "\"Notes - draft\" (gedit)"
+            ),
+            "computer window: tool=computer_close window_id=22 unsaved=unknown window=\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(
+            window_line(&calc_window()),
+            "id=42 title=\"Calculator\" app=\"xcalc\" 300x400 at 100,100 focused"
+        );
+        let mut unfocused = calc_window();
+        unfocused.focused = false;
+        assert!(window_line(&unfocused).ends_with("at 100,100 "));
+    }
+
+    #[test]
+    fn audit_target_label_names_the_action_target() {
+        let key = "audit-target-test";
+        seed_windows_for_test(key, canned_windows());
+        assert_eq!(
+            audit_target_label(key, COMPUTER_LAUNCH, &json!({"app": "xcalc"})),
+            "app \"xcalc\""
+        );
+        let url_label = audit_target_label(
+            key,
+            COMPUTER_LAUNCH,
+            &json!({"url": "https://user@Example.com:8443/x?token=secret"}),
+        );
+        assert_eq!(url_label, "url host \"example.com\"");
+        assert!(!url_label.contains("secret"));
+        assert_eq!(
+            audit_target_label(key, COMPUTER_FOCUS, &json!({"window_id": 22})),
+            "\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(
+            audit_target_label(key, COMPUTER_CLOSE, &json!({"window_id": 99})),
+            "window 99"
+        );
+        assert_eq!(
+            audit_target_label(key, COMPUTER_FOCUS, &json!({})),
+            "unknown"
+        );
+        // Input tools keep the focused-window label.
+        assert_eq!(
+            audit_target_label(key, COMPUTER_TYPE, &json!({"text": "hi"})),
+            "\"Terminal\" (gnome-terminal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_tools_reject_bad_args_without_a_display() {
+        let dir = tmpdir("phase3-tool-args");
+        let ctx = ToolContext::new(dir.clone(), "phase3-tool-args");
+        let out = ComputerLaunchTool
+            .call(json!({"app": "x", "url": "https://example.com"}), &ctx)
+            .await;
+        assert!(
+            out.is_error && out.content.contains("exactly one"),
+            "{}",
+            out.content
+        );
+        let out = ComputerFocusTool.call(json!({"window_id": 0}), &ctx).await;
+        assert!(
+            out.is_error && out.content.contains("computer_windows"),
+            "{}",
+            out.content
+        );
+        let out = ComputerCloseTool.call(json!({}), &ctx).await;
+        assert!(
+            out.is_error && out.content.contains("must be an integer"),
+            "{}",
+            out.content
+        );
+        // A private-network URL is refused by the browser
+        // target check before any launch happens.
+        let out = ComputerLaunchTool
+            .call(json!({"url": "http://127.0.0.1:9/admin"}), &ctx)
+            .await;
+        assert!(
+            out.is_error && out.content.contains("non-public"),
+            "{}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_spawns_and_reports_missing_program() {
+        let pid = spawn_detached("true", &[]).expect("spawn true");
+        assert!(pid > 0);
+        let err = spawn_detached("zen-no-such-program-xyz", &[]).unwrap_err();
+        assert!(err.contains("zen-no-such-program-xyz"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_window_backend_headless_errors() {
+        // Headless Linux CI has no display server, so window
+        // management must error there instead of reporting
+        // success. Headed runs skip the strict assert.
+        if std::env::var_os("DISPLAY").is_none() {
+            let b = X11WindowBackend;
+            assert!(b.focus(1).is_err(), "headless focus must error");
+            assert!(b.close(1).is_err(), "headless close must error");
+            assert!(
+                b.window_for_pid(1).is_err(),
+                "headless pid lookup must error"
+            );
+            assert_eq!(b.unsaved_state(1), UnsavedState::Unknown);
+        }
+    }
+
     fn headed_display() -> String {
         std::env::var("DISPLAY")
             .ok()
@@ -4602,6 +8244,123 @@ mod tests {
                 "live test needs DISPLAY set to a headed X server \
                  (e.g. Xvfb :99 with xfwm4 running)",
             )
+    }
+
+    #[tokio::test]
+    // floor-guard: headed live test, needs a real X server + window manager via DISPLAY; CI covers the tools through the fake desktop
+    #[ignore = "headed: needs DISPLAY with a real window manager and xcalc"]
+    async fn live_phase3_launch_focus_type_close() {
+        // Phase 3 demo (plan Phase 3): launch calculator,
+        // focus it, compute 2+3 through the input tools,
+        // screenshot the result, close it, and confirm the
+        // window left the list. Everything goes through the
+        // Tool trait, with gate marks classified first the way
+        // the permission gate would (close needs the unsaved
+        // approval: X11 reports the state as unknown).
+        let display = headed_display();
+        let dir = tmpdir("live-phase3");
+        let mut ctx = ToolContext::new(dir.clone(), "live-phase3");
+        ctx.session_dir = Some(dir.clone());
+        let key = "live-phase3";
+
+        let parse_id = |content: &str| -> u32 {
+            content
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("id="))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("no window id in tool output: {content}"))
+        };
+
+        let out = ComputerLaunchTool.call(json!({"app": "xcalc"}), &ctx).await;
+        assert!(
+            !out.is_error,
+            "computer_launch xcalc on {display} failed: {}",
+            out.content
+        );
+        let win_id = parse_id(&out.content);
+        println!("live phase3: launched xcalc window id={win_id}");
+
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": win_id}));
+        println!("live phase3: focus mark {mark:?}");
+        let out = ComputerFocusTool
+            .call(json!({"window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_focus failed: {}", out.content);
+        assert!(out.content.contains("focused"), "{}", out.content);
+
+        let out = ComputerWindowsTool.call(json!({}), &ctx).await;
+        assert!(!out.is_error, "computer_windows failed: {}", out.content);
+        let line = out
+            .content
+            .lines()
+            .find(|l| l.contains(&format!("id={win_id} ")))
+            .unwrap_or_else(|| panic!("window {win_id} missing from list: {}", out.content));
+        assert!(
+            line.contains("focused"),
+            "launched app must be focused: {line}"
+        );
+
+        classify_computer_call(COMPUTER_TYPE, key, None);
+        let out = ComputerTypeTool
+            .call(json!({"text": "2+3", "window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_type failed: {}", out.content);
+        classify_computer_call(COMPUTER_KEY, key, parse_key_chord("enter").ok().as_ref());
+        let out = ComputerKeyTool.call(json!({"key": "enter"}), &ctx).await;
+        assert!(!out.is_error, "computer_key enter failed: {}", out.content);
+
+        let out = ComputerScreenshotTool.call(json!({}), &ctx).await;
+        assert!(!out.is_error, "computer_screenshot failed: {}", out.content);
+        let shot_path = out
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("screenshot saved to "))
+            .unwrap_or_else(|| panic!("no screenshot path in output: {}", out.content))
+            .to_string();
+        let img = image::open(&shot_path).expect("demo screenshot decodes");
+        println!(
+            "live phase3: screenshot {} ({}x{})",
+            shot_path,
+            img.dimensions().0,
+            img.dimensions().1
+        );
+        // Keep the demo frame as repo evidence (the test is
+        // ignored in CI, so this only runs on headed manual
+        // demo runs).
+        let demo_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/demo/computer-use-phase3");
+        std::fs::create_dir_all(&demo_dir).expect("create demo dir");
+        let demo_png = demo_dir.join("phase3-calculator-2plus3.png");
+        std::fs::copy(&shot_path, &demo_png).expect("copy demo screenshot");
+        println!(
+            "live phase3: demo screenshot copied to {}",
+            demo_png.display()
+        );
+
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": win_id}));
+        assert!(
+            mark.unsaved,
+            "X11 close must need the unsaved approval: {mark:?}"
+        );
+        let out = ComputerCloseTool
+            .call(json!({"window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_close failed: {}", out.content);
+        assert!(out.content.contains("closed window"), "{}", out.content);
+
+        let out = ComputerWindowsTool.call(json!({}), &ctx).await;
+        assert!(
+            !out.is_error,
+            "computer_windows after close failed: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(&format!("id={win_id} ")),
+            "window {win_id} must be gone after close: {}",
+            out.content
+        );
+        println!("live phase3: closed window id={win_id}, list confirms it is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

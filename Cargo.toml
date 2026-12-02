@@ -48,6 +48,11 @@ xcap = "0.9"
 # Computer-use stage 2 (Phase 2): enigo 0.6.1 injects mouse and
 # keyboard input (decision note DECISION-computer-use-phase0.md).
 enigo = "0.6"
+# Computer-use stage 2 (Phase 3): EWMH window management on Linux X11
+# (_NET_ACTIVE_WINDOW focus, _NET_CLOSE_WINDOW close, _NET_WM_PID launch
+# matching). Already in the tree as enigo 0.6.1's Linux backend crate;
+# Phase 3 names it directly instead of adding a new crate family.
+x11rb = "0.13"
 
 [profile.release]
 strip = true

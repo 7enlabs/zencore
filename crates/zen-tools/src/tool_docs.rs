@@ -26,6 +26,9 @@ pub fn tool_long_docs(name: &str) -> Option<&'static str> {
         "computer_scroll" => include_str!("../../../docs/tools/computer-scroll.md"),
         "computer_type" => include_str!("../../../docs/tools/computer-type.md"),
         "computer_key" => include_str!("../../../docs/tools/computer-key.md"),
+        "computer_launch" => include_str!("../../../docs/tools/computer-launch.md"),
+        "computer_focus" => include_str!("../../../docs/tools/computer-focus.md"),
+        "computer_close" => include_str!("../../../docs/tools/computer-close.md"),
         _ => return None,
     })
 }
@@ -71,6 +74,9 @@ mod tests {
             "computer_scroll",
             "computer_type",
             "computer_key",
+            "computer_launch",
+            "computer_focus",
+            "computer_close",
         ] {
             let docs = tool_long_docs(name).unwrap_or_else(|| panic!("missing docs for {name}"));
             assert!(docs.contains(&format!("# {name}")) || docs.contains(name));
