@@ -266,6 +266,184 @@ pub static EVAL_TASKS: std::sync::LazyLock<Vec<EvalTask>> = std::sync::LazyLock:
     ]
 });
 
+/// Version of the built-in eval task set. One monotonic
+/// integer axis: any change to EVAL_TASKS content (tasks,
+/// setups, checks, mock solutions) bumps this by one and
+/// updates EVAL_SET_HASH and eval-baseline.json in the same
+/// commit. The version never decreases and never reuses a
+/// number (Leader chốt, tin 28814, 2026-12-02).
+pub const EVAL_SET_VERSION: u32 = 1;
+
+/// SHA-256 of the canonical serialization of EVAL_TASKS at
+/// EVAL_SET_VERSION. The freeze-gate test recomputes it; a
+/// mismatch means the task set changed without a version
+/// bump, and CI goes red until the bump lands.
+pub const EVAL_SET_HASH: &str = "eb46d7c73ac55be4789201bcdbe8d29849ccc412639012a19c8d6498fdf54bb5";
+
+fn write_hash_field(buf: &mut Vec<u8>, bytes: &[u8]) {
+    buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
+fn write_hash_str(buf: &mut Vec<u8>, value: &str) {
+    write_hash_field(buf, value.as_bytes());
+}
+
+fn write_hash_check(buf: &mut Vec<u8>, check: &Check) {
+    match check {
+        Check::FileContains { path, needle } => {
+            buf.push(0);
+            write_hash_str(buf, path);
+            write_hash_str(buf, needle);
+        }
+        Check::FileEquals { path, content } => {
+            buf.push(1);
+            write_hash_str(buf, path);
+            write_hash_str(buf, content);
+        }
+        Check::FileNotExists { path } => {
+            buf.push(2);
+            write_hash_str(buf, path);
+        }
+        Check::CommandOutputContains { cmd, args, needle } => {
+            buf.push(3);
+            write_hash_str(buf, cmd);
+            buf.extend_from_slice(&(args.len() as u64).to_le_bytes());
+            for arg in *args {
+                write_hash_str(buf, arg);
+            }
+            write_hash_str(buf, needle);
+        }
+        Check::All(checks) => {
+            buf.push(4);
+            buf.extend_from_slice(&(checks.len() as u64).to_le_bytes());
+            for inner in checks {
+                write_hash_check(buf, inner);
+            }
+        }
+        Check::Not(inner) => {
+            buf.push(5);
+            write_hash_check(buf, inner);
+        }
+    }
+}
+
+/// SHA-256 over the canonical serialization of a task set:
+/// task count, then per task the id, description, prompt,
+/// setup pairs, check tree and mock solution, every field
+/// length-prefixed so field boundaries cannot blur. Task
+/// order is part of the serialization.
+pub fn eval_set_hash(tasks: &[EvalTask]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&(tasks.len() as u64).to_le_bytes());
+    for task in tasks {
+        write_hash_str(&mut buf, task.id);
+        write_hash_str(&mut buf, task.description);
+        write_hash_str(&mut buf, task.prompt);
+        buf.extend_from_slice(&(task.setup.len() as u64).to_le_bytes());
+        for (path, content) in task.setup {
+            write_hash_str(&mut buf, path);
+            write_hash_str(&mut buf, content);
+        }
+        write_hash_check(&mut buf, &task.check);
+        match mock_solution(task.id) {
+            Some(solution) => {
+                buf.push(1);
+                write_hash_str(&mut buf, solution);
+            }
+            None => buf.push(0),
+        }
+    }
+    Sha256::digest(&buf)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Frozen live-eval baseline for one eval set version. The
+/// record lives in eval-baseline.json beside this file; the
+/// freeze-gate test keeps its version and hash equal to the
+/// locked constants, so a version bump must re-freeze the
+/// baseline in the same commit.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct EvalBaseline {
+    pub eval_set_version: u32,
+    pub eval_set_hash: String,
+    pub live_passed: usize,
+    pub live_total: usize,
+    pub model: String,
+    pub frozen_date: String,
+    /// Why the live numbers are what they are: the freezing
+    /// run, or the blocker that kept live_total at 0. A zero
+    /// live_total is an unfrozen baseline and the live gate
+    /// fails closed until a real run replaces it.
+    #[serde(default)]
+    pub live_note: String,
+}
+
+pub fn eval_baseline() -> EvalBaseline {
+    serde_json::from_str(include_str!("../eval-baseline.json"))
+        .expect("eval-baseline.json is a valid EvalBaseline record")
+}
+
+/// Verdict of the live held-out gate (Leader chốt, tin
+/// 28814): pass at 80% or better with a drop of at most 10
+/// percentage points against the frozen baseline; one rerun
+/// is allowed only for an infrastructure error (runner loss,
+/// provider 5xx or sustained 429 that leaves the run
+/// incomplete), never for a failed check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveGateVerdict {
+    Pass,
+    Fail,
+    RerunOnce,
+}
+
+pub fn live_gate_verdict(
+    passed: usize,
+    total: usize,
+    baseline: &EvalBaseline,
+    infra_error: bool,
+    already_rerun: bool,
+) -> LiveGateVerdict {
+    if infra_error && !already_rerun {
+        return LiveGateVerdict::RerunOnce;
+    }
+    if total == 0 || baseline.live_total == 0 {
+        return LiveGateVerdict::Fail;
+    }
+    // At least 80%: passed / total >= 4 / 5.
+    if passed * 5 < total * 4 {
+        return LiveGateVerdict::Fail;
+    }
+    // Drop of at most 10 percentage points:
+    // baseline_passed / baseline_total - passed / total <= 1 / 10
+    //   <=> 10 * (baseline_passed * total - passed * baseline_total)
+    //       <= baseline_total * total
+    let lhs = 10i128
+        * (baseline.live_passed as i128 * total as i128
+            - passed as i128 * baseline.live_total as i128);
+    let rhs = baseline.live_total as i128 * total as i128;
+    if lhs <= rhs {
+        LiveGateVerdict::Pass
+    } else {
+        LiveGateVerdict::Fail
+    }
+}
+
+/// Mock gate: both the development set and the held-out set
+/// must pass at 100% (Leader chốt, tin 28814). An empty set
+/// is no evidence and fails.
+pub fn mock_gate_passes(
+    dev_passed: usize,
+    dev_total: usize,
+    heldout_passed: usize,
+    heldout_total: usize,
+) -> bool {
+    dev_total > 0 && heldout_total > 0 && dev_passed == dev_total && heldout_passed == heldout_total
+}
+
 const EDIT_TOOLS: &[&str] = &["Edit", "Write", "MultiEdit"];
 
 #[derive(Debug, Default)]
@@ -355,6 +533,10 @@ pub struct TaskMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalReport {
     pub model: String,
+    #[serde(default)]
+    pub eval_set_version: u32,
+    #[serde(default)]
+    pub eval_set_hash: String,
     pub task_count: usize,
     pub passed_count: usize,
     pub tasks: Vec<TaskMetrics>,
@@ -370,6 +552,10 @@ impl EvalReport {
         out.push_str(&format!(
             "# zencore eval - {}\n\n[CONFIRMED] {}/{} tasks passed\n\n",
             self.model, self.passed_count, self.task_count
+        ));
+        out.push_str(&format!(
+            "Eval set: v{} (sha256 {})\n\n",
+            self.eval_set_version, self.eval_set_hash
         ));
         out.push_str(
             "| Task | Pass | Requests | Tokens in | Tokens out | 429s | Edit fails | ms |\n",
@@ -497,6 +683,7 @@ async fn run_one_task(
     backend: Arc<dyn LlmBackend>,
     sink: Arc<MetricSink>,
     max_turns: usize,
+    model: &str,
 ) -> TaskMetrics {
     let started = Instant::now();
 
@@ -536,7 +723,7 @@ async fn run_one_task(
     registry.register(Arc::new(BashTool));
 
     let cfg = AgentConfig {
-        model: String::new(),
+        model: model.to_string(),
         system_prompt: EVAL_SYSTEM_PROMPT.into(),
         max_turns,
         permission_mode: PermissionMode::BypassPermissions,
@@ -562,7 +749,12 @@ async fn run_one_task(
     let (passed, error, input_tokens, output_tokens) = match turn {
         Ok(r) => {
             let ok = !r.is_error && task.check.run(&workdir);
-            (ok, None, r.usage.input_tokens, r.usage.output_tokens)
+            let error = if r.is_error {
+                Some(r.result.clone())
+            } else {
+                None
+            };
+            (ok, error, r.usage.input_tokens, r.usage.output_tokens)
         }
         Err(e) => (false, Some(format!("{e:#}")), 0, 0),
     };
@@ -621,7 +813,7 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReport> {
                 client_sink,
             ))
         };
-        results.push(run_one_task(task, backend, sink, opts.max_turns).await);
+        results.push(run_one_task(task, backend, sink, opts.max_turns, &opts.model).await);
     }
 
     let passed_count = results.iter().filter(|m| m.passed).count();
@@ -631,6 +823,8 @@ pub async fn run_eval(opts: &EvalOptions) -> Result<EvalReport> {
         } else {
             opts.model.clone()
         },
+        eval_set_version: EVAL_SET_VERSION,
+        eval_set_hash: eval_set_hash(&EVAL_TASKS),
         task_count: results.len(),
         passed_count,
         tasks: results,
@@ -868,6 +1062,8 @@ mod tests {
     fn report_renders_markdown_table_and_json() {
         let report = EvalReport {
             model: "test-model:free".into(),
+            eval_set_version: EVAL_SET_VERSION,
+            eval_set_hash: eval_set_hash(&EVAL_TASKS),
             task_count: 2,
             passed_count: 1,
             tasks: vec![
@@ -920,7 +1116,7 @@ mod tests {
         let task = &EVAL_TASKS[0];
         assert_eq!(task.id, "create-file");
         let sink = Arc::new(MetricSink::default());
-        let m = run_one_task(task, backend, sink, 10).await;
+        let m = run_one_task(task, backend, sink, 10, "scripted:free").await;
         assert!(m.error.is_none(), "unexpected error: {:?}", m.error);
         assert!(m.passed, "create-file should pass with scripted Write");
         assert_eq!(m.requests, 2);
@@ -948,7 +1144,14 @@ mod tests {
                 path: "never-created.txt",
             },
         };
-        let m = run_one_task(task, backend, Arc::new(MetricSink::default()), 10).await;
+        let m = run_one_task(
+            task,
+            backend,
+            Arc::new(MetricSink::default()),
+            10,
+            "scripted:free",
+        )
+        .await;
 
         assert_eq!(m.edit_failures, 1);
         assert!(m.passed, "check FileNotExists should hold");
@@ -1006,7 +1209,202 @@ mod tests {
             solution: None,
             calls: AtomicUsize::new(0),
         });
-        let m = run_one_task(&task, backend, Arc::new(MetricSink::default()), 10).await;
+        let m = run_one_task(&task, backend, Arc::new(MetricSink::default()), 10, "mock").await;
         assert!(!m.passed, "a task with no solution must fail under mock");
+    }
+
+    #[test]
+    fn eval_set_hash_matches_locked_version() {
+        let computed = eval_set_hash(&EVAL_TASKS);
+        assert_eq!(
+            computed, EVAL_SET_HASH,
+            "eval task set changed without a version bump: computed {computed}; \
+             bump EVAL_SET_VERSION and update EVAL_SET_HASH and eval-baseline.json \
+             in the same commit"
+        );
+    }
+
+    #[test]
+    fn eval_set_hash_changes_with_task_content() {
+        let base = eval_set_hash(&EVAL_TASKS);
+        let mut by_prompt: Vec<EvalTask> = EVAL_TASKS.clone();
+        by_prompt[0].prompt = "A different prompt.";
+        assert_ne!(
+            eval_set_hash(&by_prompt),
+            base,
+            "prompt change must move the hash"
+        );
+        let mut by_setup: Vec<EvalTask> = EVAL_TASKS.clone();
+        by_setup[0].setup = &[("seed.txt", "seed")];
+        assert_ne!(
+            eval_set_hash(&by_setup),
+            base,
+            "setup change must move the hash"
+        );
+        let mut by_check: Vec<EvalTask> = EVAL_TASKS.clone();
+        by_check[0].check = Check::FileNotExists { path: "hello.txt" };
+        assert_ne!(
+            eval_set_hash(&by_check),
+            base,
+            "check change must move the hash"
+        );
+        let mut by_order: Vec<EvalTask> = EVAL_TASKS.clone();
+        by_order.swap(0, 1);
+        assert_ne!(
+            eval_set_hash(&by_order),
+            base,
+            "task order is part of the hash"
+        );
+        let mut by_id: Vec<EvalTask> = EVAL_TASKS.clone();
+        by_id[0].id = "renamed-task";
+        assert_ne!(
+            eval_set_hash(&by_id),
+            base,
+            "id and mock-solution change must move the hash"
+        );
+    }
+
+    #[test]
+    fn eval_set_hash_is_deterministic() {
+        assert_eq!(eval_set_hash(&EVAL_TASKS), eval_set_hash(&EVAL_TASKS));
+        assert_ne!(eval_set_hash(&[]), eval_set_hash(&EVAL_TASKS[..1]));
+    }
+
+    #[test]
+    fn eval_baseline_matches_locked_set() {
+        let baseline = eval_baseline();
+        assert_eq!(baseline.eval_set_version, EVAL_SET_VERSION);
+        assert_eq!(baseline.eval_set_hash, EVAL_SET_HASH);
+        assert!(
+            baseline.live_total == 0 || baseline.live_total == EVAL_TASKS.len(),
+            "a frozen live baseline covers the whole set: {} of {}",
+            baseline.live_total,
+            EVAL_TASKS.len()
+        );
+        assert!(baseline.live_passed <= baseline.live_total);
+    }
+
+    #[test]
+    fn live_gate_verdict_boundaries() {
+        let baseline = EvalBaseline {
+            eval_set_version: EVAL_SET_VERSION,
+            eval_set_hash: EVAL_SET_HASH.to_string(),
+            live_passed: 10,
+            live_total: 10,
+            model: "test:free".to_string(),
+            frozen_date: "2026-12-02".to_string(),
+            live_note: String::new(),
+        };
+        // Exactly 80% with a drop of exactly 10 points against a
+        // 9/10 baseline passes; both boundaries are inclusive.
+        let baseline_9 = EvalBaseline {
+            live_passed: 9,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            live_gate_verdict(8, 10, &baseline_9, false, false),
+            LiveGateVerdict::Pass
+        );
+        // 90% against a 10/10 baseline drops exactly 10 points: pass.
+        assert_eq!(
+            live_gate_verdict(9, 10, &baseline, false, false),
+            LiveGateVerdict::Pass
+        );
+        // 80% against a 10/10 baseline drops 20 points: fail.
+        assert_eq!(
+            live_gate_verdict(8, 10, &baseline, false, false),
+            LiveGateVerdict::Fail
+        );
+        // Below the 80% floor fails.
+        assert_eq!(
+            live_gate_verdict(7, 10, &baseline_9, false, false),
+            LiveGateVerdict::Fail
+        );
+        // Below the 80% floor fails even with zero drop: the
+        // floor is absolute, not relative to the baseline.
+        let baseline_7 = EvalBaseline {
+            live_passed: 7,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            live_gate_verdict(7, 10, &baseline_7, false, false),
+            LiveGateVerdict::Fail
+        );
+        // Above baseline passes.
+        assert_eq!(
+            live_gate_verdict(10, 10, &baseline_9, false, false),
+            LiveGateVerdict::Pass
+        );
+        // One rerun only for an infrastructure error.
+        assert_eq!(
+            live_gate_verdict(0, 10, &baseline, true, false),
+            LiveGateVerdict::RerunOnce
+        );
+        assert_eq!(
+            live_gate_verdict(10, 10, &baseline, true, false),
+            LiveGateVerdict::RerunOnce
+        );
+        assert_eq!(
+            live_gate_verdict(10, 10, &baseline, true, true),
+            LiveGateVerdict::Pass
+        );
+        assert_eq!(
+            live_gate_verdict(0, 10, &baseline, true, true),
+            LiveGateVerdict::Fail
+        );
+        // No evidence fails: empty run, unfrozen baseline.
+        assert_eq!(
+            live_gate_verdict(0, 0, &baseline, false, false),
+            LiveGateVerdict::Fail
+        );
+        let unfrozen = EvalBaseline {
+            live_passed: 0,
+            live_total: 0,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            live_gate_verdict(10, 10, &unfrozen, false, false),
+            LiveGateVerdict::Fail
+        );
+    }
+
+    #[tokio::test]
+    async fn run_one_task_sends_the_eval_model() {
+        // Regression: run_one_task used to build AgentConfig
+        // with an empty model, so live eval sent model "" and
+        // every task failed with zero requests. The eval model
+        // must reach the chat request.
+        struct ModelRecordingBackend {
+            seen: Arc<StdMutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmBackend for ModelRecordingBackend {
+            async fn chat(&self, req: ChatRequest) -> anyhow::Result<ChatResponse> {
+                self.seen.lock().unwrap().push(req.model.clone());
+                Ok(text_resp("Done."))
+            }
+        }
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let backend: Arc<dyn LlmBackend> = Arc::new(ModelRecordingBackend { seen: seen.clone() });
+        let task = &EVAL_TASKS[0];
+        let m = run_one_task(
+            task,
+            backend,
+            Arc::new(MetricSink::default()),
+            10,
+            "probe-model:free",
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap().as_slice(), ["probe-model:free"]);
+        assert!(m.error.is_none(), "unexpected error: {:?}", m.error);
+    }
+
+    #[test]
+    fn mock_gate_requires_both_sets_at_100_percent() {
+        assert!(mock_gate_passes(10, 10, 5, 5));
+        assert!(!mock_gate_passes(9, 10, 5, 5));
+        assert!(!mock_gate_passes(10, 10, 4, 5));
+        assert!(!mock_gate_passes(0, 0, 5, 5));
+        assert!(!mock_gate_passes(10, 10, 0, 0));
     }
 }
