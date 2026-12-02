@@ -2276,6 +2276,9 @@ pub fn builtin_tools() -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(crate::computer::ComputerScrollTool),
         std::sync::Arc::new(crate::computer::ComputerTypeTool),
         std::sync::Arc::new(crate::computer::ComputerKeyTool),
+        std::sync::Arc::new(crate::computer::ComputerLaunchTool),
+        std::sync::Arc::new(crate::computer::ComputerFocusTool),
+        std::sync::Arc::new(crate::computer::ComputerCloseTool),
         std::sync::Arc::new(TodoWriteTool),
     ]
 }

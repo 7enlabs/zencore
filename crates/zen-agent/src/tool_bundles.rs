@@ -68,6 +68,9 @@ pub fn tool_phase(name: &str) -> Option<ToolPhase> {
         "computer_screenshot" | "computer_windows" => Some(ToolPhase::Read),
         "computer_move" | "computer_click" | "computer_scroll" | "computer_type"
         | "computer_key" => Some(ToolPhase::Exec),
+        // Computer-use Phase 3: launching, focusing and closing
+        // windows mutate the desktop like the input tools.
+        "computer_launch" | "computer_focus" | "computer_close" => Some(ToolPhase::Exec),
         // LSP navigation tools are genuinely read-only.
         "goto_definition" | "hover" | "find_references" | "diagnostics" => Some(ToolPhase::Read),
         // MCP tools have no per-tool read-only flag visible here:

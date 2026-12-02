@@ -288,6 +288,11 @@ pub fn is_edit_tool(name: &str) -> bool {
             | crate::computer::COMPUTER_SCROLL
             | crate::computer::COMPUTER_TYPE
             | crate::computer::COMPUTER_KEY
+            // Computer-use (stage 2 Phase 3): the three window/app
+            // tools, same ACP mapping.
+            | crate::computer::COMPUTER_LAUNCH
+            | crate::computer::COMPUTER_FOCUS
+            | crate::computer::COMPUTER_CLOSE
     )
 }
 
@@ -765,7 +770,9 @@ impl RulePermissions {
             } else {
                 ctx.session_id.clone()
             };
-            let window = crate::computer::focused_window_label(&session_key);
+            // Phase 3: the audit names the target window/app of
+            // the call, not just the focused window.
+            let window = crate::computer::audit_target_label(&session_key, tool_name, input);
             eprintln!(
                 "{}",
                 computer_permission_audit_line(
@@ -935,19 +942,26 @@ impl RulePermissions {
                 } else {
                     ctx.session_id.clone()
                 };
-                let chord = if tool_name == crate::computer::COMPUTER_KEY {
-                    input
-                        .get("key")
-                        .and_then(|v| v.as_str())
-                        .and_then(|k| crate::computer::parse_key_chord(k).ok())
+                // Phase 3 window tools classify their target
+                // window/app; Phase 2 input tools classify the
+                // focused window (plus the chord, for key).
+                let mark = if crate::computer::is_computer_window_tool(tool_name) {
+                    crate::computer::classify_window_call(tool_name, &session_key, input)
                 } else {
-                    None
+                    let chord = if tool_name == crate::computer::COMPUTER_KEY {
+                        input
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .and_then(|k| crate::computer::parse_key_chord(k).ok())
+                    } else {
+                        None
+                    };
+                    crate::computer::classify_computer_call(
+                        tool_name,
+                        &session_key,
+                        chord.as_ref(),
+                    )
                 };
-                let mark = crate::computer::classify_computer_call(
-                    tool_name,
-                    &session_key,
-                    chord.as_ref(),
-                );
                 if mark.password {
                     return (
                         PermissionDecision::Ask,
@@ -966,6 +980,15 @@ impl RulePermissions {
                         },
                     );
                 }
+                if mark.unsaved {
+                    return (
+                        PermissionDecision::Ask,
+                        GateInfo {
+                            bucket: GateBucket::Classifier,
+                            reason_code: "computer.unsaved".into(),
+                        },
+                    );
+                }
                 if mark.unclassified {
                     return (
                         PermissionDecision::Ask,
@@ -975,7 +998,14 @@ impl RulePermissions {
                         },
                     );
                 }
-                if mode == PermissionMode::BypassPermissions {
+                // Phase 3 window tools ask in every mode and no
+                // allow rule auto-allows them (launching an app
+                // is strictly more powerful than a click, whose
+                // plain case an allow rule may pass in Default);
+                // Phase 2 input tools keep the Bypass carve-out.
+                if crate::computer::is_computer_window_tool(tool_name)
+                    || mode == PermissionMode::BypassPermissions
+                {
                     return (
                         PermissionDecision::Ask,
                         GateInfo {
@@ -1355,6 +1385,9 @@ pub fn suggested_rule(tool_name: &str, input: &Value) -> Option<String> {
         "computer_scroll" => Some("ComputerScroll".to_string()),
         "computer_type" => Some("ComputerType".to_string()),
         "computer_key" => Some("ComputerKey".to_string()),
+        "computer_launch" => Some("ComputerLaunch".to_string()),
+        "computer_focus" => Some("ComputerFocus".to_string()),
+        "computer_close" => Some("ComputerClose".to_string()),
         other => Some(other.to_string()),
     }
 }

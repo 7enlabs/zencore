@@ -1799,6 +1799,11 @@ pub struct ComputerMark {
     /// moves before the input lands, the runtime re-check refuses
     /// instead of letting approved text land in another window.
     pub window_id: u32,
+    /// Phase 3: the close target may hold unsaved changes, so
+    /// closing it needs its own approval on top of the tool
+    /// approval (plan Phase 3). Set whenever the backend cannot
+    /// prove the window clean.
+    pub unsaved: bool,
 }
 
 /// What the live target turned out to be at runtime.
@@ -1807,6 +1812,8 @@ pub struct ComputerRuntimeFlags {
     pub password: bool,
     pub destructive: bool,
     pub unclassified: bool,
+    /// Phase 3 close target may hold unsaved changes.
+    pub unsaved: bool,
 }
 
 static GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
@@ -1824,6 +1831,18 @@ static RUNTIME_FLAGS: std::sync::LazyLock<
 
 static LAST_FOCUSED: std::sync::LazyLock<StdMutex<HashMap<String, WindowInfo>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Phase 3: the last full window list per session, so the gate
+/// can classify a focus/close target by id without a display
+/// round-trip of its own. Updated by every session window read.
+static LAST_WINDOWS: std::sync::LazyLock<StdMutex<HashMap<String, Vec<WindowInfo>>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Phase 3 test seam state: seeded unsaved states per
+/// (session, window id) for gate tests without a display.
+static SEEDED_UNSAVED: std::sync::LazyLock<
+    StdMutex<HashMap<(String, u32), UnsavedState>>,
+> = std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 fn mark_signature(tool: &str, focused_id: u32) -> String {
     format!("{tool}:{focused_id}")
@@ -1866,6 +1885,9 @@ pub fn flags_for_window(w: &WindowInfo) -> ComputerRuntimeFlags {
         // destructive heuristics above, so the window counts as
         // unclassified and needs its own approval (M2).
         unclassified: w.title.trim().is_empty(),
+        // Unsaved state comes from the window backend, not the
+        // title heuristics; the close path sets it separately.
+        unsaved: false,
     }
 }
 
@@ -1907,6 +1929,109 @@ pub(crate) fn seed_focused_window_for_test(session_key: &str, w: WindowInfo) {
 fn record_last_focused(session_key: &str, w: &WindowInfo) {
     let mut cache = LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
     cache.insert(session_key.to_string(), w.clone());
+}
+
+fn record_last_windows(session_key: &str, windows: &[WindowInfo]) {
+    let mut cache = LAST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(session_key.to_string(), windows.to_vec());
+    if let Some(w) = windows.iter().find(|w| w.focused) {
+        record_last_focused(session_key, w);
+    }
+}
+
+/// Test seam: seed the window-list cache so gate tests can
+/// classify focus/close targets without a display.
+#[cfg(test)]
+pub(crate) fn seed_windows_for_test(session_key: &str, windows: Vec<WindowInfo>) {
+    record_last_windows(session_key, &windows);
+}
+
+/// Test seam: seed one window's unsaved state for gate tests.
+#[cfg(test)]
+pub(crate) fn seed_unsaved_state_for_test(
+    session_key: &str,
+    window_id: u32,
+    state: UnsavedState,
+) {
+    let mut seeded = SEEDED_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    seeded.insert((session_key.to_string(), window_id), state);
+}
+
+/// The session's current window list for gate classification:
+/// live through the session when it exists and is not locked,
+/// otherwise the last list any computer call saw.
+pub fn windows_for(session_key: &str) -> Option<Vec<WindowInfo>> {
+    let session = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session_key).cloned()
+    };
+    if let Some(session) = session
+        && let Ok(s) = session.try_lock()
+        && let Ok(windows) = s.list_windows()
+    {
+        return Some(windows);
+    }
+    let cache = LAST_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(session_key).cloned()
+}
+
+/// One window by id for gate classification and audit.
+pub fn window_for(session_key: &str, window_id: u32) -> Option<WindowInfo> {
+    windows_for(session_key)?
+        .into_iter()
+        .find(|w| w.id == window_id)
+}
+
+/// Unsaved state of one window for gate classification: live
+/// through the session's window backend when available,
+/// otherwise the seeded test state, otherwise `Unknown`
+/// (fail-closed: close asks for its own approval).
+pub fn unsaved_state_for(session_key: &str, window_id: u32) -> UnsavedState {
+    let session = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session_key).cloned()
+    };
+    if let Some(session) = session
+        && let Ok(s) = session.try_lock()
+    {
+        return s.unsaved_state(window_id);
+    }
+    let seeded = SEEDED_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    seeded
+        .get(&(session_key.to_string(), window_id))
+        .copied()
+        .unwrap_or(UnsavedState::Unknown)
+}
+
+/// Audit target label for one computer call (plan section 6):
+/// the window/app the call acts on. Input tools name the
+/// focused window; focus/close name their target window;
+/// launch names the app (or the URL host, never the full URL).
+pub fn audit_target_label(session_key: &str, tool_name: &str, input: &Value) -> String {
+    if tool_name == COMPUTER_LAUNCH {
+        if let Some(app) = input.get("app").and_then(Value::as_str) {
+            let app = app.replace(['\n', '\r'], " ");
+            return format!("app \"{app}\"");
+        }
+        if let Some(url) = input.get("url").and_then(Value::as_str) {
+            return format!("url host \"{}\"", url_host(url));
+        }
+        return "unknown".to_string();
+    }
+    if tool_name == COMPUTER_FOCUS || tool_name == COMPUTER_CLOSE {
+        if let Some(id) = input
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+        {
+            return match window_for(session_key, id) {
+                Some(w) => window_label(&w),
+                None => format!("window {id}"),
+            };
+        }
+        return "unknown".to_string();
+    }
+    focused_window_label(session_key)
 }
 
 /// The focused window for a session, for gate classification and
@@ -1952,6 +2077,30 @@ fn audit_line(tool: &str, detail: &str, focused: Option<&WindowInfo>, shot: &Sho
 fn window_label(w: &WindowInfo) -> String {
     let title = w.title.replace(['\n', '\r'], " ");
     format!("\"{title}\" ({})", w.app)
+}
+
+/// The audit line for one performed Phase 3 window call (plan
+/// section 6): tool, action detail, target window/app. Never
+/// includes typed text, clipboard content, or pixels.
+fn window_audit_line(tool: &str, detail: &str, target_label: &str) -> String {
+    format!("computer window: tool={tool} {detail} window={target_label}")
+}
+
+/// One window in the `computer_windows` line format, shared by
+/// the Phase 3 tool results so ids parse the same way.
+fn window_line(w: &WindowInfo) -> String {
+    let title = w.title.replace(['\n', '\r'], " ");
+    format!(
+        "id={} title=\"{}\" app=\"{}\" {}x{} at {},{} {}",
+        w.id,
+        title,
+        w.app,
+        w.width,
+        w.height,
+        w.x,
+        w.y,
+        if w.focused { "focused" } else { "" }
+    )
 }
 
 fn record_gate_mark(session_key: &str, signature: &str, mark: ComputerMark) {
@@ -2022,6 +2171,7 @@ pub(crate) fn classify_computer_call(
         mark.password |= f.password;
         mark.destructive |= f.destructive;
         mark.unclassified |= f.unclassified;
+        mark.unsaved |= f.unsaved;
     }
     if let Some(c) = chord
         && chord_is_destructive(c)
@@ -2104,6 +2254,119 @@ pub(crate) fn check_computer_gate_mark(
     ))
 }
 
+/// Gate-time classification of one Phase 3 window call (plan
+/// section 6 + Phase 3). Focus/close classify their target
+/// window (title/app heuristics plus, for close, the unsaved
+/// state); launch classifies the app target (a destructive
+/// hint in the app name needs its own approval; a URL launch
+/// is controlled by the browser target check instead). A
+/// target that cannot be found or read is unclassified, so it
+/// asks for its own approval instead of passing (fail-closed,
+/// the Phase 2 M1 rule). Writes the mark for the runtime
+/// re-check and returns it.
+pub(crate) fn classify_window_call(
+    tool_name: &str,
+    session_key: &str,
+    input: &Value,
+) -> ComputerMark {
+    let mut mark = ComputerMark::default();
+    if tool_name == COMPUTER_LAUNCH {
+        mark.window_id = 0;
+        if let Some(app) = input.get("app").and_then(Value::as_str) {
+            mark.destructive = crate::browser::text_hints_destructive(app);
+        }
+    } else {
+        let target_id = input
+            .get("window_id")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id != 0);
+        match target_id {
+            Some(id) => {
+                mark.window_id = id;
+                match window_for(session_key, id) {
+                    Some(w) => {
+                        let f = flags_for_window(&w);
+                        mark.password = f.password;
+                        mark.destructive = f.destructive;
+                        mark.unclassified = f.unclassified;
+                    }
+                    None => mark.unclassified = true,
+                }
+                if tool_name == COMPUTER_CLOSE {
+                    mark.unsaved =
+                        unsaved_state_for(session_key, id).may_hold_unsaved();
+                }
+            }
+            None => mark.unclassified = true,
+        }
+    }
+    let sig = mark_signature(tool_name, mark.window_id);
+    if let Some(f) = runtime_flags_for(session_key, &sig) {
+        mark.password |= f.password;
+        mark.destructive |= f.destructive;
+        mark.unclassified |= f.unclassified;
+        mark.unsaved |= f.unsaved;
+    }
+    record_gate_mark(session_key, &sig, mark);
+    record_last_gate_mark(session_key, tool_name, mark);
+    mark
+}
+
+/// Runtime re-check for Phase 3 window calls: the live target
+/// says what the action really acts on. A separate approval
+/// (password, destructive, or unsaved-changes) covers the
+/// window the gate classified; acting on a different window,
+/// or on a target whose live flags exceed the gate mark, is
+/// refused and the real flags are recorded so the next gate
+/// evaluation asks for that specific action.
+pub(crate) fn check_window_gate_mark(
+    session_key: &str,
+    tool_name: &str,
+    target_id: u32,
+    runtime: ComputerRuntimeFlags,
+) -> Result<(), String> {
+    let sig = mark_signature(tool_name, target_id);
+    if let Some(gm) = last_gate_mark(session_key, tool_name)
+        && (gm.password || gm.destructive || gm.unsaved)
+        && gm.window_id != target_id
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        return Err(format!(
+            "refused: the target window changed since approval (approved window {}, now window {target_id}). The approval covered a password, destructive, or unsaved-changes target in the earlier window; ask the user to approve again for the current window, then retry the same call.",
+            gm.window_id
+        ));
+    }
+    if !runtime.password && !runtime.destructive && !runtime.unclassified && !runtime.unsaved {
+        return Ok(());
+    }
+    let mark = gate_mark_for(session_key, &sig);
+    let mut missing: Vec<&str> = Vec::new();
+    if runtime.password && !mark.password {
+        missing.push("a separate approval for a password field");
+    }
+    if runtime.destructive && !mark.destructive {
+        missing.push("a separate approval for a destructive action");
+    }
+    if runtime.unsaved && !mark.unsaved {
+        missing.push(
+            "a separate approval to close a window that may hold unsaved changes",
+        );
+    }
+    if runtime.unclassified && !mark.unclassified {
+        missing
+            .push("a separate approval for an unclassified window (its title could not be read)");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    record_runtime_flags(session_key, &sig, runtime);
+    Err(format!(
+        "refused: this action needs {} first. The permission gate did not approve this specific action (its mark is missing or stale). Ask the user to approve it, then retry the same call.",
+        missing.join(", ")
+    ))
+}
+
 /// Downscale `img` so its long edge is at most `max_edge` (Lanczos3).
 /// Images already at or below the cap, and `max_edge == 0`, are
 /// returned untouched; never upscales.
@@ -2169,11 +2432,33 @@ pub struct ShotInfo {
 /// agent run, lazy start (the backends need no process — xcap and
 /// enigo are libraries), artifacts written under the session work
 /// dir.
+/// Bounded polling for Phase 3 window effects: re-read the
+/// window list until the effect is visible or the attempts run
+/// out (the #622 lesson: wait on the observed condition with a
+/// reported deadline, never on a fixed sleep as
+/// synchronisation). The interval only paces the re-reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PollConfig {
+    pub attempts: usize,
+    pub interval: std::time::Duration,
+}
+
+impl Default for PollConfig {
+    fn default() -> Self {
+        Self {
+            attempts: 100,
+            interval: std::time::Duration::from_millis(100),
+        }
+    }
+}
+
 pub struct ComputerSession {
     work_dir: PathBuf,
     shot_count: u32,
     backend: Arc<dyn ScreenBackend>,
     input: Arc<dyn InputBackend>,
+    window_backend: Arc<dyn WindowBackend>,
+    poll: PollConfig,
     session_key: String,
     last_shot: Option<ShotInfo>,
 }
@@ -2185,11 +2470,31 @@ impl ComputerSession {
         backend: Arc<dyn ScreenBackend>,
         input: Arc<dyn InputBackend>,
     ) -> Self {
+        Self::new_full(
+            session_key,
+            work_dir,
+            backend,
+            input,
+            default_window_backend(),
+            PollConfig::default(),
+        )
+    }
+
+    pub fn new_full(
+        session_key: String,
+        work_dir: PathBuf,
+        backend: Arc<dyn ScreenBackend>,
+        input: Arc<dyn InputBackend>,
+        window_backend: Arc<dyn WindowBackend>,
+        poll: PollConfig,
+    ) -> Self {
         Self {
             work_dir,
             shot_count: 0,
             backend,
             input,
+            window_backend,
+            poll,
             session_key,
             last_shot: None,
         }
@@ -2251,21 +2556,24 @@ impl ComputerSession {
     }
 
     pub fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
-        self.backend.windows()
+        let windows = self.backend.windows()?;
+        record_last_windows(&self.session_key, &windows);
+        Ok(windows)
+    }
+
+    /// Unsaved state of one window through the window backend.
+    pub fn unsaved_state(&self, window_id: u32) -> UnsavedState {
+        self.window_backend.unsaved_state(window_id)
     }
 
     /// The focused window right now, or `None` when the backend
     /// cannot list windows or none is focused. Updates the audit
     /// cache the permission gate reads.
     pub fn focused_window(&self) -> Option<WindowInfo> {
-        let w = self
-            .backend
-            .windows()
+        self.list_windows()
             .ok()?
             .into_iter()
-            .find(|w| w.focused)?;
-        record_last_focused(&self.session_key, &w);
-        Some(w)
+            .find(|w| w.focused)
     }
 
     /// The screenshot input coordinates refer to: the last one the
@@ -2625,6 +2933,233 @@ impl ComputerSession {
                 Self::shot_reference(&shot)
             ),
         ))
+    }
+
+    /// Audit line for one performed window call (plan section
+    /// 6): tool, action detail, target window/app. Split from
+    /// the `eprintln!` in `audit_window` so the exact format
+    /// is unit-testable (see `window_audit_line`).
+    fn audit_window(&self, tool: &str, detail: &str, target_label: &str) -> String {
+        let line = window_audit_line(tool, detail, target_label);
+        eprintln!("{line}");
+        line
+    }
+
+    fn audit_window_error(&self, tool: &str, detail: &str, target_label: &str) -> String {
+        self.audit_window(tool, &format!("{detail} outcome=error"), target_label)
+    }
+
+    /// Re-read the window list until `pred` holds or the poll
+    /// budget runs out. Returns the satisfying list; on timeout
+    /// the error reports attempts and elapsed time (#622).
+    fn wait_for_windows<F: Fn(&[WindowInfo]) -> bool>(
+        &self,
+        what: &str,
+        pred: F,
+    ) -> Result<Vec<WindowInfo>, String> {
+        let start = std::time::Instant::now();
+        let mut last_err: Option<String> = None;
+        for attempt in 0..self.poll.attempts {
+            match self.list_windows() {
+                Ok(windows) => {
+                    if pred(&windows) {
+                        return Ok(windows);
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if attempt + 1 < self.poll.attempts {
+                std::thread::sleep(self.poll.interval);
+            }
+        }
+        Err(format!(
+            "{what} was not observed after {} window-list reads in {}ms{}",
+            self.poll.attempts,
+            start.elapsed().as_millis(),
+            match last_err {
+                Some(e) => format!(" (last list error: {e})"),
+                None => String::new(),
+            }
+        ))
+    }
+
+    fn find_window(&self, window_id: u32) -> Result<WindowInfo, String> {
+        self.list_windows()?
+            .into_iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| {
+                format!(
+                    "no window with id {window_id} (list windows with computer_windows)"
+                )
+            })
+    }
+
+    /// Launch an app and wait for its window (plan Phase 3):
+    /// snapshot the open windows, re-check the gate mark,
+    /// spawn through the backend, then poll the window list
+    /// for the pid-matched (or first new) window. Returns the
+    /// launched window's id in the result text.
+    pub fn launch_app(&mut self, app: &str, args: &[String]) -> Result<String, String> {
+        let runtime = ComputerRuntimeFlags {
+            destructive: crate::browser::text_hints_destructive(app),
+            ..ComputerRuntimeFlags::default()
+        };
+        check_window_gate_mark(&self.session_key, COMPUTER_LAUNCH, 0, runtime)?;
+        let before: Vec<u32> = self.list_windows()?.iter().map(|w| w.id).collect();
+        let label = format!("app \"{}\"", app.replace(['\n', '\r'], " "));
+        let pid = match self.window_backend.launch(app, args) {
+            Ok(pid) => pid,
+            Err(e) => {
+                self.audit_window_error(COMPUTER_LAUNCH, "launch=app", &label);
+                return Err(e);
+            }
+        };
+        self.finish_launch(&before, pid, &label, &format!("app={app} pid={pid}"))
+    }
+
+    /// Open a URL in the default browser and wait for its
+    /// window. The caller runs the browser target check first
+    /// (plan risk 6); matching is by new-window diff because
+    /// the OS opener does not expose the browser pid.
+    pub fn launch_url(&mut self, url: &str) -> Result<String, String> {
+        check_window_gate_mark(
+            &self.session_key,
+            COMPUTER_LAUNCH,
+            0,
+            ComputerRuntimeFlags::default(),
+        )?;
+        let before: Vec<u32> = self.list_windows()?.iter().map(|w| w.id).collect();
+        let host = url_host(url);
+        let label = format!("url host \"{host}\"");
+        if let Err(e) = self.window_backend.launch_url(url) {
+            self.audit_window_error(COMPUTER_LAUNCH, "launch=url", &label);
+            return Err(e);
+        }
+        self.finish_launch(&before, 0, &label, &format!("url_host={host}"))
+    }
+
+    fn finish_launch(
+        &self,
+        before: &[u32],
+        pid: u32,
+        label: &str,
+        detail: &str,
+    ) -> Result<String, String> {
+        let backend = self.window_backend.clone();
+        let before_owned = before.to_vec();
+        let windows = match self.wait_for_windows("the launched window", |windows| {
+            let pid_window = if pid == 0 {
+                None
+            } else {
+                backend.window_for_pid(pid).ok().flatten()
+            };
+            pick_launched_window(&before_owned, windows, pid_window).is_some()
+        }) {
+            Ok(windows) => windows,
+            Err(e) => {
+                self.audit_window_error(COMPUTER_LAUNCH, detail, label);
+                return Err(format!(
+                    "launched, but its window did not appear: {e}; the app may have exited or opened no window"
+                ));
+            }
+        };
+        let pid_window = if pid == 0 {
+            None
+        } else {
+            self.window_backend.window_for_pid(pid).ok().flatten()
+        };
+        let window = pick_launched_window(before, &windows, pid_window)
+            .ok_or_else(|| "launched window vanished before it could be reported".to_string())?;
+        self.audit_window(
+            COMPUTER_LAUNCH,
+            &format!("{detail} window_id={}", window.id),
+            &window_label(&window),
+        );
+        Ok(format!(
+            "launched {}; window {}",
+            label,
+            window_line(&window)
+        ))
+    }
+
+    /// Focus one window and verify the focused flag moved to
+    /// it (plan Phase 3 acceptance: screenshot shows the
+    /// launched app focused).
+    pub fn focus_window(&mut self, window_id: u32) -> Result<String, String> {
+        let target = self.find_window(window_id)?;
+        let label = window_label(&target);
+        let runtime = flags_for_window(&target);
+        check_window_gate_mark(&self.session_key, COMPUTER_FOCUS, window_id, runtime)?;
+        if let Err(e) = self.window_backend.focus(window_id) {
+            self.audit_window_error(
+                COMPUTER_FOCUS,
+                &format!("window_id={window_id}"),
+                &label,
+            );
+            return Err(e);
+        }
+        let windows = match self.wait_for_windows("the focus change", |windows| {
+            window_focused(windows, window_id)
+        }) {
+            Ok(windows) => windows,
+            Err(e) => {
+                self.audit_window_error(
+                    COMPUTER_FOCUS,
+                    &format!("window_id={window_id}"),
+                    &label,
+                );
+                return Err(format!(
+                    "focus request sent, but window {window_id} did not become focused: {e}"
+                ));
+            }
+        };
+        let focused = windows
+            .iter()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| format!("window {window_id} vanished after focus"))?;
+        self.audit_window(
+            COMPUTER_FOCUS,
+            &format!("window_id={window_id}"),
+            &window_label(focused),
+        );
+        Ok(format!("focused window {}", window_line(focused)))
+    }
+
+    /// Close one window and verify it left the window list.
+    /// The gate asks separately whenever the window may hold
+    /// unsaved changes; the runtime re-check enforces that
+    /// approval here. A window that stays open (its app is
+    /// showing a save prompt) is reported, never force-killed.
+    pub fn close_window(&mut self, window_id: u32) -> Result<String, String> {
+        let target = self.find_window(window_id)?;
+        let label = window_label(&target);
+        let unsaved = self.window_backend.unsaved_state(window_id);
+        let mut runtime = flags_for_window(&target);
+        runtime.unsaved = unsaved.may_hold_unsaved();
+        check_window_gate_mark(&self.session_key, COMPUTER_CLOSE, window_id, runtime)?;
+        let detail = format!("window_id={window_id} unsaved={}", unsaved.as_str());
+        if let Err(e) = self.window_backend.close(window_id) {
+            self.audit_window_error(COMPUTER_CLOSE, &detail, &label);
+            return Err(e);
+        }
+        match self.wait_for_windows("the window to close", |windows| {
+            window_gone(windows, window_id)
+        }) {
+            Ok(_) => {
+                self.audit_window(COMPUTER_CLOSE, &detail, &label);
+                Ok(format!(
+                    "closed window id={window_id} {} (unsaved state: {})",
+                    label,
+                    unsaved.as_str()
+                ))
+            }
+            Err(e) => {
+                self.audit_window_error(COMPUTER_CLOSE, &detail, &label);
+                Err(format!(
+                    "close request sent, but window {window_id} is still open: {e}; the app may be showing a save prompt - screenshot the desktop, answer the prompt, then retry"
+                ))
+            }
+        }
     }
 
     fn primary_monitor_index(&self) -> Result<usize, String> {
@@ -3006,6 +3541,111 @@ fn parse_key_args(args: &Value) -> Result<KeyArgs, String> {
     })
 }
 
+/// What `computer_launch` opens: an app (name or path, with
+/// structured argv) or an http(s) URL in the default browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LaunchTarget {
+    App { app: String, args: Vec<String> },
+    Url { url: String },
+}
+
+/// Longest app name/path one launch call accepts.
+pub const MAX_APP_CHARS: usize = 512;
+/// Most argv entries one launch call accepts.
+pub const MAX_LAUNCH_ARGS: usize = 32;
+/// Longest single argv entry one launch call accepts.
+pub const MAX_LAUNCH_ARG_CHARS: usize = 1024;
+
+fn parse_launch_args(args: &Value) -> Result<LaunchTarget, String> {
+    let app = args.get("app");
+    let url = args.get("url");
+    match (app, url) {
+        (Some(_), Some(_)) => {
+            return Err("pass exactly one of app and url".to_string());
+        }
+        (None, None) => {
+            return Err("pass exactly one of app and url".to_string());
+        }
+        _ => {}
+    }
+    if let Some(url) = url {
+        if args.get("args").is_some() {
+            return Err("args only applies to app launches".to_string());
+        }
+        let url = url
+            .as_str()
+            .ok_or_else(|| "url must be a string".to_string())?;
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("http://") && !lower.starts_with("https://") {
+            return Err(
+                "url must start with http:// or https:// (other schemes are not opened)"
+                    .to_string(),
+            );
+        }
+        if url.contains('\0') {
+            return Err("url must not contain NUL bytes".to_string());
+        }
+        return Ok(LaunchTarget::Url {
+            url: url.to_string(),
+        });
+    }
+    let app = app
+        .and_then(Value::as_str)
+        .ok_or_else(|| "app must be a string".to_string())?;
+    if app.trim().is_empty() {
+        return Err("app must not be empty".to_string());
+    }
+    if app.contains('\0') {
+        return Err("app must not contain NUL bytes".to_string());
+    }
+    if app.chars().count() > MAX_APP_CHARS {
+        return Err(format!(
+            "app must be at most {MAX_APP_CHARS} characters"
+        ));
+    }
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(raw) = args.get("args") {
+        let items = raw
+            .as_array()
+            .ok_or_else(|| "args must be an array of strings".to_string())?;
+        if items.len() > MAX_LAUNCH_ARGS {
+            return Err(format!(
+                "args must have at most {MAX_LAUNCH_ARGS} entries"
+            ));
+        }
+        for item in items {
+            let item = item
+                .as_str()
+                .ok_or_else(|| "args must be an array of strings".to_string())?;
+            if item.contains('\0') {
+                return Err("args must not contain NUL bytes".to_string());
+            }
+            if item.chars().count() > MAX_LAUNCH_ARG_CHARS {
+                return Err(format!(
+                    "each args entry must be at most {MAX_LAUNCH_ARG_CHARS} characters"
+                ));
+            }
+            argv.push(item.to_string());
+        }
+    }
+    Ok(LaunchTarget::App {
+        app: app.to_string(),
+        args: argv,
+    })
+}
+
+fn parse_window_id_args(args: &Value) -> Result<u32, String> {
+    let id = args
+        .get("window_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "window_id must be an integer".to_string())?;
+    let id = u32::try_from(id).map_err(|_| format!("window_id {id} does not fit in u32"))?;
+    if id == 0 {
+        return Err("window_id must be a window id from computer_windows".to_string());
+    }
+    Ok(id)
+}
+
 // ---------------------------------------------------------------------------
 // The five input tools (Phase 2). All mutating: the permission gate
 // asks on every call in every mode (permissions.rs 2c), and each
@@ -3216,6 +3856,153 @@ impl Tool for ComputerKeyTool {
         match s.press_key(&a.chord) {
             Ok(text) => ToolOutput::ok(text),
             Err(e) => tool_err(COMPUTER_KEY, e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The three window/app tools (Phase 3). All mutating: the
+// permission gate asks on every call in every mode and no allow
+// rule auto-allows them (permissions.rs 2c), and each call
+// re-checks its gate mark against the live target window.
+// ---------------------------------------------------------------------------
+
+pub struct ComputerLaunchTool;
+
+#[async_trait]
+impl Tool for ComputerLaunchTool {
+    fn name(&self) -> &str {
+        COMPUTER_LAUNCH
+    }
+    fn description(&self) -> &str {
+        "Launch a desktop app by name or path (or open an http(s) URL in the default browser) and return its window id. Mutating: always asks for approval; no allow rule auto-allows it."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "description": "App name (resolved by the OS) or executable path; pass exactly one of app and url"},
+                "url": {"type": "string", "description": "http(s) URL to open in the default browser; checked against the browser network rules"},
+                "args": {"type": "array", "items": {"type": "string"}, "description": "Structured argv for app launches (never a shell string)"}
+            },
+            "required": [],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let target = match parse_launch_args(&args) {
+            Ok(t) => t,
+            Err(e) => return tool_err(COMPUTER_LAUNCH, e),
+        };
+        // Plan risk 6: a URL opened through the desktop goes
+        // through the same target check as browser_navigate,
+        // so the desktop cannot bypass the browser network
+        // rules (private-network targets stay refused unless
+        // the session allows them).
+        if let LaunchTarget::Url { url } = &target {
+            let pinned = crate::builtin::PinnedResolver::default();
+            if let Err(e) =
+                crate::builtin::check_fetch_target(url, ctx.allow_private_network, &pinned)
+                    .await
+            {
+                return tool_err(COMPUTER_LAUNCH, e);
+            }
+        }
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_LAUNCH, e),
+        };
+        let mut s = session.lock().await;
+        let result = match &target {
+            LaunchTarget::App { app, args } => s.launch_app(app, args),
+            LaunchTarget::Url { url } => s.launch_url(url),
+        };
+        match result {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_LAUNCH, e),
+        }
+    }
+}
+
+pub struct ComputerFocusTool;
+
+#[async_trait]
+impl Tool for ComputerFocusTool {
+    fn name(&self) -> &str {
+        COMPUTER_FOCUS
+    }
+    fn description(&self) -> &str {
+        "Bring one desktop window (by id from computer_windows) to the foreground and verify it became focused. Mutating: always asks for approval; no allow rule auto-allows it."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer", "description": "Window id from computer_windows"}
+            },
+            "required": ["window_id"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let window_id = match parse_window_id_args(&args) {
+            Ok(id) => id,
+            Err(e) => return tool_err(COMPUTER_FOCUS, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_FOCUS, e),
+        };
+        let mut s = session.lock().await;
+        match s.focus_window(window_id) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_FOCUS, e),
+        }
+    }
+}
+
+pub struct ComputerCloseTool;
+
+#[async_trait]
+impl Tool for ComputerCloseTool {
+    fn name(&self) -> &str {
+        COMPUTER_CLOSE
+    }
+    fn description(&self) -> &str {
+        "Close one desktop window (by id from computer_windows) and verify it closed. Mutating: always asks for approval, with a separate approval whenever the window may hold unsaved changes; no allow rule auto-allows it."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "window_id": {"type": "integer", "description": "Window id from computer_windows"}
+            },
+            "required": ["window_id"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let window_id = match parse_window_id_args(&args) {
+            Ok(id) => id,
+            Err(e) => return tool_err(COMPUTER_CLOSE, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_CLOSE, e),
+        };
+        let mut s = session.lock().await;
+        match s.close_window(window_id) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_CLOSE, e),
         }
     }
 }
