@@ -256,10 +256,22 @@ fn join_reader_until(
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    run_git_with_env(cwd, args, &[])
+}
+
+/// `run_git` with extra environment pairs set on the git child
+/// only. Test code uses this to define a git alias through
+/// `GIT_CONFIG_*` without mutating the process environment:
+/// mutating it raced every parallel test spawning git, which
+/// could observe `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_0` before
+/// `GIT_CONFIG_VALUE_0` and fail with "missing config value
+/// GIT_CONFIG_VALUE_0" (the issue_456 baseline flake on PR #679).
+fn run_git_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
     let mut child = Command::new("git")
         .arg("-C")
         .arg(cwd)
         .args(args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1030,7 +1042,12 @@ mod tests {
     }
 
     fn git_env(cmd: &mut Command) {
-        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        // GIT_CONFIG_COUNT gates every GIT_CONFIG_KEY_*/VALUE_*
+        // pair git reads from the environment; removing it keeps
+        // repo setup hermetic against env config inherited from
+        // the test harness.
+        cmd.env_remove("GIT_CONFIG_COUNT")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "t")
             .env("GIT_AUTHOR_EMAIL", "t@t")
             .env("GIT_COMMITTER_NAME", "t")
@@ -1084,46 +1101,21 @@ mod tests {
         assert!(out.status.success(), "git {args:?} failed");
     }
 
-    /// Panic-safe guard defining the hold-pipe git alias through the
-    /// environment (B-650): the hatch-git wrapper on this box moves
-    /// .git/config aside and drops every key git itself did not
-    /// write, so an alias stored there never survives to the next
-    /// git invocation. `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` /
+    /// Env pairs defining the hold-pipe git alias (B-650): the
+    /// hatch-git wrapper on this box moves .git/config aside and
+    /// drops every key git itself did not write, so an alias
+    /// stored there never survives to the next git invocation.
+    /// `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_0` /
     /// `GIT_CONFIG_VALUE_0` are caller-chosen config, which the
-    /// wrapper leaves alone. Restores the previous values on drop.
-    struct GitAliasEnvGuard {
-        old: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    impl GitAliasEnvGuard {
-        fn hold_pipe() -> Self {
-            let keys = ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"];
-            let old = keys.iter().map(|k| (*k, std::env::var_os(k))).collect();
-            // SAFETY: the guard holds the previous values and
-            // restores them on drop; no other test in this module
-            // invokes `git hold-pipe`, so the alias is inert for them.
-            unsafe {
-                std::env::set_var("GIT_CONFIG_COUNT", "1");
-                std::env::set_var("GIT_CONFIG_KEY_0", "alias.hold-pipe");
-                std::env::set_var("GIT_CONFIG_VALUE_0", "!sh -c 'echo held; sleep 18 &'");
-            }
-            Self { old }
-        }
-    }
-
-    impl Drop for GitAliasEnvGuard {
-        fn drop(&mut self) {
-            // SAFETY: same as `set` above.
-            unsafe {
-                for (key, value) in self.old.drain(..) {
-                    match value {
-                        Some(v) => std::env::set_var(key, v),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-    }
+    /// wrapper leaves alone. The pairs go on the git child via
+    /// `run_git_with_env`, never into the process environment:
+    /// process-wide `set_var` raced parallel tests spawning git
+    /// (issue_456 baseline flake, PR #679 mutants shard 10).
+    const HOLD_PIPE_ALIAS_ENV: &[(&str, &str)] = &[
+        ("GIT_CONFIG_COUNT", "1"),
+        ("GIT_CONFIG_KEY_0", "alias.hold-pipe"),
+        ("GIT_CONFIG_VALUE_0", "!sh -c 'echo held; sleep 18 &'"),
+    ];
 
     #[test]
     fn severity_parse_all_forms() {
@@ -1358,9 +1350,8 @@ mod tests {
         // aside and drops aliases, so the config form failed fast
         // with "not a git command" instead of holding the pipe.
         let dir = git_repo();
-        let _alias = GitAliasEnvGuard::hold_pipe();
         let start = Instant::now();
-        let result = run_git(&dir, &["hold-pipe"]);
+        let result = run_git_with_env(&dir, &["hold-pipe"], HOLD_PIPE_ALIAS_ENV);
         let elapsed = start.elapsed();
         let err = result.expect_err("expected a timeout error, not success");
         assert!(
@@ -1378,6 +1369,33 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(17),
             "call must return within the deadline, took {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_git_with_env_does_not_leak_into_process_env() {
+        // Regression for the PR #679 baseline flake: defining an
+        // alias through process-wide env raced parallel tests
+        // (issue_456 saw GIT_CONFIG_COUNT/KEY_0 without VALUE_0
+        // and git failed). The alias must exist only on the git
+        // child: it answers there, the process env stays
+        // untouched, and a later plain run_git sees no alias.
+        let dir = git_repo();
+        let envs: &[(&str, &str)] = &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "alias.echo-ok"),
+            ("GIT_CONFIG_VALUE_0", "!echo env-ok"),
+        ];
+        let before = std::env::var_os("GIT_CONFIG_COUNT");
+        let out =
+            run_git_with_env(&dir, &["echo-ok"], envs).expect("alias must answer on the git child");
+        assert_eq!(out.trim(), "env-ok");
+        assert_eq!(std::env::var_os("GIT_CONFIG_COUNT"), before);
+        let err = run_git(&dir, &["echo-ok"]).expect_err("alias must not leak");
+        assert!(
+            err.to_string().contains("failed"),
+            "expected a fast git failure without the alias, got {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
