@@ -1500,6 +1500,54 @@ pub fn next_round(round: usize, max_rounds: usize, verdict: LiveGateVerdict) -> 
     }
 }
 
+/// Whether a plain (non-loop) run meets the operator's
+/// pass-rate floor. The epsilon keeps an exact boundary
+/// (1 of 2 against 0.5) on the passing side.
+pub fn pass_rate_met(passed: usize, total: usize, min_pass_rate: f64) -> bool {
+    passed as f64 + 1e-9 >= min_pass_rate * total as f64
+}
+
+/// Per-round summary lines for a loop run: printed only
+/// when the loop ran more than one round and output is
+/// not suppressed.
+pub fn loop_round_lines(reports: &[EvalReport], quiet: bool) -> Vec<String> {
+    if quiet || reports.len() <= 1 {
+        return Vec::new();
+    }
+    reports
+        .iter()
+        .enumerate()
+        .map(|(idx, r)| {
+            format!(
+                "round {}: {}/{} passed, verdict {}",
+                idx + 1,
+                r.passed_count,
+                r.task_count,
+                r.gate_verdict
+            )
+        })
+        .collect()
+}
+
+/// Trend text for the CLI, or None when output is
+/// suppressed.
+pub fn trend_output(
+    records: &[LoopRunRecord],
+    current_head: &str,
+    current_eval_hash: &str,
+    quiet: bool,
+) -> Option<String> {
+    if quiet {
+        None
+    } else {
+        Some(ledger_trend_markdown(
+            records,
+            current_head,
+            current_eval_hash,
+        ))
+    }
+}
+
 /// Loop driver (LoopForge Chặng 0): repeat the eval with
 /// the same configuration, recording each round in the
 /// ledger when one is configured. Stops at the first pass
@@ -2623,6 +2671,38 @@ mod tests {
         assert_eq!(next_round(1, 3, LiveGateVerdict::Pass), None);
         assert_eq!(next_round(1, 3, LiveGateVerdict::Fail), None);
         assert_eq!(next_round(1, 1, LiveGateVerdict::RerunOnce), None);
+    }
+
+    #[test]
+    fn pass_rate_met_boundaries() {
+        assert!(pass_rate_met(1, 2, 0.5), "exact boundary passes");
+        assert!(pass_rate_met(2, 3, 0.5));
+        assert!(pass_rate_met(10, 10, 1.0));
+        assert!(!pass_rate_met(1, 3, 0.5));
+        assert!(!pass_rate_met(0, 1, 0.5));
+        assert!(!pass_rate_met(9, 10, 1.0));
+        assert!(pass_rate_met(0, 10, 0.0));
+    }
+
+    #[test]
+    fn loop_round_lines_only_for_multi_round_non_quiet_runs() {
+        let one = vec![scripted_report("pass")];
+        assert!(loop_round_lines(&one, false).is_empty());
+        let two = vec![scripted_report("rerun-once"), scripted_report("pass")];
+        assert!(loop_round_lines(&two, true).is_empty(), "quiet suppresses");
+        let lines = loop_round_lines(&two, false);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], "round 1: 0/0 passed, verdict rerun-once");
+        assert_eq!(lines[1], "round 2: 0/0 passed, verdict pass");
+        assert!(loop_round_lines(&[], false).is_empty());
+    }
+
+    #[test]
+    fn trend_output_suppressed_when_quiet() {
+        let records = vec![sample_record("head-a", EVAL_SET_HASH)];
+        assert!(trend_output(&records, "head-a", EVAL_SET_HASH, true).is_none());
+        let text = trend_output(&records, "head-a", EVAL_SET_HASH, false).unwrap();
+        assert!(text.contains("eval ledger trend"));
     }
 
     #[test]

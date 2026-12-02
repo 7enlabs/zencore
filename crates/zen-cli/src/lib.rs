@@ -333,6 +333,29 @@ fn default_export_format(
     }
 }
 
+/// Rendered eval report for the CLI, or None when output
+/// is suppressed.
+fn eval_report_output(
+    report: &eval::EvalReport,
+    format: &OutputFormat,
+    raw: bool,
+    quiet: bool,
+) -> Result<Option<String>> {
+    if quiet {
+        return Ok(None);
+    }
+    Ok(Some(match format {
+        OutputFormat::Json | OutputFormat::StreamJson => {
+            if raw {
+                serde_json::to_string(report)?
+            } else {
+                report.to_json()?
+            }
+        }
+        OutputFormat::Text => report.to_markdown(),
+    }))
+}
+
 async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Commands) -> Result<i32> {
     match sub {
         Commands::Doctor => {
@@ -637,15 +660,13 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                     std::path::PathBuf::from("crates/zen-cli/eval-ledger.jsonl")
                 });
                 let records = eval::read_ledger(&path)?;
-                if !cli.quiet {
-                    println!(
-                        "{}",
-                        eval::ledger_trend_markdown(
-                            &records,
-                            &eval::current_git_head(),
-                            &eval::eval_sets_hash(&eval::EVAL_TASKS, &eval::HELD_OUT_TASKS),
-                        )
-                    );
+                if let Some(text) = eval::trend_output(
+                    &records,
+                    &eval::current_git_head(),
+                    &eval::eval_sets_hash(&eval::EVAL_TASKS, &eval::HELD_OUT_TASKS),
+                    cli.quiet,
+                ) {
+                    println!("{text}");
                 }
                 return Ok(0);
             }
@@ -672,43 +693,28 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                     .last()
                     .cloned()
                     .expect("loop driver always runs at least one round");
-                if !cli.quiet && reports.len() > 1 {
-                    for (idx, r) in reports.iter().enumerate() {
-                        println!(
-                            "round {}: {}/{} passed, verdict {}",
-                            idx + 1,
-                            r.passed_count,
-                            r.task_count,
-                            r.gate_verdict
-                        );
-                    }
+                for line in eval::loop_round_lines(&reports, cli.quiet) {
+                    println!("{line}");
                 }
                 last
             } else {
                 eval::run_eval(&opts).await?
             };
-            if !cli.quiet {
-                match cli.effective_output_format() {
-                    OutputFormat::Json | OutputFormat::StreamJson => {
-                        if cli.raw {
-                            println!("{}", serde_json::to_string(&report)?);
-                        } else {
-                            println!("{}", report.to_json()?);
-                        }
-                    }
-                    OutputFormat::Text => {
-                        println!("{}", report.to_markdown());
-                    }
-                }
+            if let Some(text) =
+                eval_report_output(&report, &cli.effective_output_format(), cli.raw, cli.quiet)?
+            {
+                println!("{text}");
             }
 
             // In loop mode the gate verdict decides the exit
             // code; a plain run keeps the --min-pass-rate rule.
             Ok(if args.loop_driver {
                 if report.gate_verdict == "pass" { 0 } else { 1 }
-            } else if report.passed_count as f64 + 1e-9
-                >= args.min_pass_rate * report.task_count as f64
-            {
+            } else if eval::pass_rate_met(
+                report.passed_count,
+                report.task_count,
+                args.min_pass_rate,
+            ) {
                 0
             } else {
                 1
@@ -1209,6 +1215,136 @@ fn read_available<R: std::io::Read + Send + 'static>(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    fn eval_cli(args: &[&str]) -> Cli {
+        let mut argv = vec!["zen", "eval"];
+        argv.extend_from_slice(args);
+        Cli::try_parse_from(argv).expect("eval args parse")
+    }
+
+    fn temp_home() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("zencore-lib-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_mock_held_out_exits_zero() {
+        let home = temp_home();
+        let cli = eval_cli(&["--mock", "--held-out", "--task", "held-config-port"]);
+        let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
+        assert_eq!(code, 0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_loop_mock_exits_zero() {
+        let home = temp_home();
+        let cli = eval_cli(&[
+            "--mock",
+            "--loop",
+            "--max-rounds",
+            "3",
+            "--task",
+            "create-file",
+        ]);
+        let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
+        assert_eq!(code, 0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_loop_rejects_zero_max_rounds_only_in_loop_mode() {
+        let home = temp_home();
+        let cli = eval_cli(&["--mock", "--loop", "--max-rounds", "0"]);
+        assert!(run_with_home(cli, &home, Some(&home)).await.is_err());
+        let cli = eval_cli(&["--mock", "--max-rounds", "0", "--task", "create-file"]);
+        let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
+        assert_eq!(code, 0, "max-rounds is ignored outside loop mode");
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_ledger_path_alone_writes_the_ledger() {
+        let home = temp_home();
+        let ledger = home.join("ledger.jsonl");
+        let cli = eval_cli(&[
+            "--mock",
+            "--task",
+            "create-file",
+            "--ledger-path",
+            ledger.to_str().unwrap(),
+        ]);
+        let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
+        assert_eq!(code, 0);
+        let records = eval::read_ledger(&ledger).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].dev_passed, 1);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_trend_missing_ledger_errors_and_present_ledger_exits_zero() {
+        let home = temp_home();
+        let ledger = home.join("ledger.jsonl");
+        let cli = eval_cli(&["--trend", "--ledger-path", ledger.to_str().unwrap()]);
+        assert!(run_with_home(cli, &home, Some(&home)).await.is_err());
+        let cli = eval_cli(&[
+            "--mock",
+            "--task",
+            "create-file",
+            "--ledger-path",
+            ledger.to_str().unwrap(),
+        ]);
+        run_with_home(cli, &home, Some(&home)).await.unwrap();
+        let cli = eval_cli(&["--trend", "--ledger-path", ledger.to_str().unwrap()]);
+        let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
+        assert_eq!(code, 0);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn eval_subcommand_unknown_task_filter_errors() {
+        let home = temp_home();
+        let cli = eval_cli(&["--mock", "--task", "no-such-task-xyz"]);
+        assert!(run_with_home(cli, &home, Some(&home)).await.is_err());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn eval_report_output_formats_and_quiet() {
+        let report = eval::EvalReport {
+            model: "mock".into(),
+            eval_set_version: eval::EVAL_SET_VERSION,
+            eval_set_hash: eval::EVAL_SET_HASH.into(),
+            task_count: 0,
+            passed_count: 0,
+            dev_passed: 0,
+            dev_total: 0,
+            heldout_passed: 0,
+            heldout_total: 0,
+            gate_verdict: "pass".into(),
+            route: "keep-change".into(),
+            tasks: Vec::new(),
+        };
+        assert!(
+            eval_report_output(&report, &OutputFormat::Text, false, true)
+                .unwrap()
+                .is_none()
+        );
+        let text = eval_report_output(&report, &OutputFormat::Text, false, false)
+            .unwrap()
+            .unwrap();
+        assert!(text.contains("zencore eval"));
+        let pretty = eval_report_output(&report, &OutputFormat::Json, false, false)
+            .unwrap()
+            .unwrap();
+        assert!(pretty.contains("\n"));
+        let raw = eval_report_output(&report, &OutputFormat::Json, true, false)
+            .unwrap()
+            .unwrap();
+        assert!(!raw.contains("\n"));
+    }
 
     #[test]
     fn piped_stdin_available_data_is_returned() {
