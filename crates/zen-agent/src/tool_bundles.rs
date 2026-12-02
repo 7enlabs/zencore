@@ -354,6 +354,9 @@ mod tests {
             "computer_scroll",
             "computer_type",
             "computer_key",
+            "computer_launch",
+            "computer_focus",
+            "computer_close",
         ] {
             assert_eq!(tool_phase(tool), Some(ToolPhase::Exec), "{tool}");
         }

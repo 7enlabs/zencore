@@ -1060,10 +1060,7 @@ pub fn url_host(url: &str) -> String {
         Some((_, rest)) => rest,
         None => return String::new(),
     };
-    let authority = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = match authority.rsplit_once('@') {
         Some((_, host_port)) => host_port,
         None => authority,
@@ -1208,10 +1205,7 @@ fn x11_connect() -> Result<(x11rb::rust_connection::RustConnection, u32), String
 }
 
 #[cfg(target_os = "linux")]
-fn x11_atom(
-    conn: &x11rb::rust_connection::RustConnection,
-    name: &str,
-) -> Result<u32, String> {
+fn x11_atom(conn: &x11rb::rust_connection::RustConnection, name: &str) -> Result<u32, String> {
     use x11rb::protocol::xproto::ConnectionExt as _;
     conn.intern_atom(false, name.as_bytes())
         .map_err(|e| format!("intern atom {name}: {e}"))?
@@ -1295,12 +1289,8 @@ impl WindowBackend for X11WindowBackend {
         // _NET_CLIENT_LIST is the EWMH list; some window
         // managers publish only the stacking variant, so fall
         // back to it when the plain list is empty.
-        let mut clients = x11_cardinal_property(
-            &conn,
-            root,
-            x11_atom(&conn, "_NET_CLIENT_LIST")?,
-            cardinal,
-        )?;
+        let mut clients =
+            x11_cardinal_property(&conn, root, x11_atom(&conn, "_NET_CLIENT_LIST")?, cardinal)?;
         if clients.is_empty() {
             clients = x11_cardinal_property(
                 &conn,
@@ -1552,7 +1542,9 @@ impl WindowBackend for WindowsWindowBackend {
         if shell_execute_ok(result) {
             Ok(())
         } else {
-            Err(format!("open URL in default browser: ShellExecuteW returned {result}"))
+            Err(format!(
+                "open URL in default browser: ShellExecuteW returned {result}"
+            ))
         }
     }
 
@@ -1596,7 +1588,11 @@ impl WindowBackend for WindowsWindowBackend {
         let mut ctx = win32::EnumCtx { pid, found: 0 };
         // SAFETY: ctx outlives the synchronous enumeration.
         unsafe { win32::EnumWindows(win32::enum_proc, &mut ctx as *mut _ as isize) };
-        Ok(if ctx.found == 0 { None } else { Some(ctx.found) })
+        Ok(if ctx.found == 0 {
+            None
+        } else {
+            Some(ctx.found)
+        })
     }
 }
 
@@ -1675,11 +1671,7 @@ impl WindowBackend for MacWindowBackend {
                 "cannot close window {window_id}: its title could not be read, so the Accessibility window cannot be identified safely"
             ));
         }
-        run_osascript(
-            "close window",
-            MAC_CLOSE_SCRIPT,
-            &[pid.to_string(), title],
-        )
+        run_osascript("close window", MAC_CLOSE_SCRIPT, &[pid.to_string(), title])
     }
 
     fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
@@ -1840,9 +1832,8 @@ static LAST_WINDOWS: std::sync::LazyLock<StdMutex<HashMap<String, Vec<WindowInfo
 
 /// Phase 3 test seam state: seeded unsaved states per
 /// (session, window id) for gate tests without a display.
-static SEEDED_UNSAVED: std::sync::LazyLock<
-    StdMutex<HashMap<(String, u32), UnsavedState>>,
-> = std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+static SEEDED_UNSAVED: std::sync::LazyLock<StdMutex<HashMap<(String, u32), UnsavedState>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
 fn mark_signature(tool: &str, focused_id: u32) -> String {
     format!("{tool}:{focused_id}")
@@ -1948,11 +1939,7 @@ pub(crate) fn seed_windows_for_test(session_key: &str, windows: Vec<WindowInfo>)
 
 /// Test seam: seed one window's unsaved state for gate tests.
 #[cfg(test)]
-pub(crate) fn seed_unsaved_state_for_test(
-    session_key: &str,
-    window_id: u32,
-    state: UnsavedState,
-) {
+pub(crate) fn seed_unsaved_state_for_test(session_key: &str, window_id: u32, state: UnsavedState) {
     let mut seeded = SEEDED_UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
     seeded.insert((session_key.to_string(), window_id), state);
 }
@@ -2294,8 +2281,7 @@ pub(crate) fn classify_window_call(
                     None => mark.unclassified = true,
                 }
                 if tool_name == COMPUTER_CLOSE {
-                    mark.unsaved =
-                        unsaved_state_for(session_key, id).may_hold_unsaved();
+                    mark.unsaved = unsaved_state_for(session_key, id).may_hold_unsaved();
                 }
             }
             None => mark.unclassified = true,
@@ -2349,9 +2335,7 @@ pub(crate) fn check_window_gate_mark(
         missing.push("a separate approval for a destructive action");
     }
     if runtime.unsaved && !mark.unsaved {
-        missing.push(
-            "a separate approval to close a window that may hold unsaved changes",
-        );
+        missing.push("a separate approval to close a window that may hold unsaved changes");
     }
     if runtime.unclassified && !mark.unclassified {
         missing
@@ -2570,10 +2554,7 @@ impl ComputerSession {
     /// cannot list windows or none is focused. Updates the audit
     /// cache the permission gate reads.
     pub fn focused_window(&self) -> Option<WindowInfo> {
-        self.list_windows()
-            .ok()?
-            .into_iter()
-            .find(|w| w.focused)
+        self.list_windows().ok()?.into_iter().find(|w| w.focused)
     }
 
     /// The screenshot input coordinates refer to: the last one the
@@ -2988,9 +2969,7 @@ impl ComputerSession {
             .into_iter()
             .find(|w| w.id == window_id)
             .ok_or_else(|| {
-                format!(
-                    "no window with id {window_id} (list windows with computer_windows)"
-                )
+                format!("no window with id {window_id} (list windows with computer_windows)")
             })
     }
 
@@ -3091,11 +3070,7 @@ impl ComputerSession {
         let runtime = flags_for_window(&target);
         check_window_gate_mark(&self.session_key, COMPUTER_FOCUS, window_id, runtime)?;
         if let Err(e) = self.window_backend.focus(window_id) {
-            self.audit_window_error(
-                COMPUTER_FOCUS,
-                &format!("window_id={window_id}"),
-                &label,
-            );
+            self.audit_window_error(COMPUTER_FOCUS, &format!("window_id={window_id}"), &label);
             return Err(e);
         }
         let windows = match self.wait_for_windows("the focus change", |windows| {
@@ -3103,11 +3078,7 @@ impl ComputerSession {
         }) {
             Ok(windows) => windows,
             Err(e) => {
-                self.audit_window_error(
-                    COMPUTER_FOCUS,
-                    &format!("window_id={window_id}"),
-                    &label,
-                );
+                self.audit_window_error(COMPUTER_FOCUS, &format!("window_id={window_id}"), &label);
                 return Err(format!(
                     "focus request sent, but window {window_id} did not become focused: {e}"
                 ));
@@ -3599,9 +3570,7 @@ fn parse_launch_args(args: &Value) -> Result<LaunchTarget, String> {
         return Err("app must not contain NUL bytes".to_string());
     }
     if app.chars().count() > MAX_APP_CHARS {
-        return Err(format!(
-            "app must be at most {MAX_APP_CHARS} characters"
-        ));
+        return Err(format!("app must be at most {MAX_APP_CHARS} characters"));
     }
     let mut argv: Vec<String> = Vec::new();
     if let Some(raw) = args.get("args") {
@@ -3609,9 +3578,7 @@ fn parse_launch_args(args: &Value) -> Result<LaunchTarget, String> {
             .as_array()
             .ok_or_else(|| "args must be an array of strings".to_string())?;
         if items.len() > MAX_LAUNCH_ARGS {
-            return Err(format!(
-                "args must have at most {MAX_LAUNCH_ARGS} entries"
-            ));
+            return Err(format!("args must have at most {MAX_LAUNCH_ARGS} entries"));
         }
         for item in items {
             let item = item
@@ -3905,8 +3872,7 @@ impl Tool for ComputerLaunchTool {
         if let LaunchTarget::Url { url } = &target {
             let pinned = crate::builtin::PinnedResolver::default();
             if let Err(e) =
-                crate::builtin::check_fetch_target(url, ctx.allow_private_network, &pinned)
-                    .await
+                crate::builtin::check_fetch_target(url, ctx.allow_private_network, &pinned).await
             {
                 return tool_err(COMPUTER_LAUNCH, e);
             }
@@ -6002,6 +5968,7 @@ mod tests {
                 password: true,
                 destructive: false,
                 unclassified: false,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_TYPE, key, None);
@@ -6049,6 +6016,7 @@ mod tests {
                 password: true,
                 destructive: false,
                 unclassified: false,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_CLICK, key, None);
@@ -6115,6 +6083,7 @@ mod tests {
                 password: false,
                 destructive: false,
                 unclassified: true,
+                unsaved: false,
             },
         );
         let mark = classify_computer_call(COMPUTER_TYPE, key, None);
@@ -6206,6 +6175,884 @@ mod tests {
             let b = EnigoInputBackend::new();
             assert!(b.move_to(1, 1).is_err(), "headless move must error");
             assert!(b.type_text("x").is_err(), "headless type must error");
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Phase 3: window/app tools behind the WindowBackend trait.
+    // -----------------------------------------------------------------
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum WindowEvent {
+        Launch { app: String, args: Vec<String> },
+        LaunchUrl { url: String },
+        Focus(u32),
+        Close(u32),
+    }
+
+    /// Fake desktop (plan section 7): one shared state behind
+    /// both the screen and window traits, so launch/focus/close
+    /// mutate the same window list the session verifies
+    /// against. Scriptable: delayed focus, a stuck close (the
+    /// app's save prompt), per-window unsaved states, and
+    /// backend failures.
+    #[derive(Clone, Default)]
+    struct FakeDesktop {
+        state: Arc<StdMutex<FakeDesktopState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeDesktopState {
+        windows: Vec<WindowInfo>,
+        events: Vec<WindowEvent>,
+        launch_window: Option<WindowInfo>,
+        launch_pid: u32,
+        pid_window: Option<u32>,
+        unsaved: HashMap<u32, UnsavedState>,
+        fail_launch: bool,
+        fail_focus: bool,
+        fail_close: bool,
+        focus_delay_calls: usize,
+        pending_focus: Option<(u32, usize)>,
+        close_stuck: bool,
+    }
+
+    impl FakeDesktop {
+        fn new(windows: Vec<WindowInfo>) -> Self {
+            let d = Self::default();
+            d.state.lock().unwrap().windows = windows;
+            d
+        }
+
+        fn events(&self) -> Vec<WindowEvent> {
+            self.state.lock().unwrap().events.clone()
+        }
+
+        fn set_launch(&self, window: WindowInfo, pid: u32, pid_window: Option<u32>) {
+            let mut st = self.state.lock().unwrap();
+            st.launch_window = Some(window);
+            st.launch_pid = pid;
+            st.pid_window = pid_window;
+        }
+
+        fn set_unsaved(&self, window_id: u32, state: UnsavedState) {
+            self.state.lock().unwrap().unsaved.insert(window_id, state);
+        }
+
+        fn apply_focus(st: &mut FakeDesktopState, window_id: u32) {
+            for w in &mut st.windows {
+                w.focused = w.id == window_id;
+            }
+        }
+    }
+
+    impl ScreenBackend for FakeDesktop {
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, String> {
+            Ok(canned_monitors())
+        }
+        fn capture_monitor(&self, _index: usize) -> Result<RgbaImage, String> {
+            Ok(RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])))
+        }
+        fn capture_region(
+            &self,
+            _x: i32,
+            _y: i32,
+            width: u32,
+            height: u32,
+        ) -> Result<RgbaImage, String> {
+            Ok(RgbaImage::from_pixel(
+                width,
+                height,
+                Rgba([10, 20, 30, 255]),
+            ))
+        }
+        fn capture_window(&self, window_id: u32) -> Result<RgbaImage, String> {
+            if self
+                .state
+                .lock()
+                .unwrap()
+                .windows
+                .iter()
+                .any(|w| w.id == window_id)
+            {
+                Ok(RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])))
+            } else {
+                Err(format!("no window with id {window_id}"))
+            }
+        }
+        fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            let mut st = self.state.lock().unwrap();
+            if let Some((id, remaining)) = st.pending_focus {
+                if remaining <= 1 {
+                    st.pending_focus = None;
+                    Self::apply_focus(&mut st, id);
+                } else {
+                    st.pending_focus = Some((id, remaining - 1));
+                }
+            }
+            Ok(st.windows.clone())
+        }
+    }
+
+    impl WindowBackend for FakeDesktop {
+        fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Launch {
+                app: app.to_string(),
+                args: args.to_vec(),
+            });
+            if st.fail_launch {
+                return Err("fake launch failure".to_string());
+            }
+            if let Some(w) = st.launch_window.take() {
+                let id = w.id;
+                st.windows.push(w);
+                Self::apply_focus(&mut st, id);
+            }
+            Ok(st.launch_pid)
+        }
+        fn launch_url(&self, url: &str) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::LaunchUrl {
+                url: url.to_string(),
+            });
+            if st.fail_launch {
+                return Err("fake launch failure".to_string());
+            }
+            if let Some(w) = st.launch_window.take() {
+                let id = w.id;
+                st.windows.push(w);
+                Self::apply_focus(&mut st, id);
+            }
+            Ok(())
+        }
+        fn focus(&self, window_id: u32) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Focus(window_id));
+            if st.fail_focus {
+                return Err("fake focus failure".to_string());
+            }
+            if !st.windows.iter().any(|w| w.id == window_id) {
+                return Err(format!("no window with id {window_id}"));
+            }
+            if st.focus_delay_calls == 0 {
+                Self::apply_focus(&mut st, window_id);
+            } else {
+                st.pending_focus = Some((window_id, st.focus_delay_calls));
+            }
+            Ok(())
+        }
+        fn close(&self, window_id: u32) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            st.events.push(WindowEvent::Close(window_id));
+            if st.fail_close {
+                return Err("fake close failure".to_string());
+            }
+            if !st.close_stuck {
+                st.windows.retain(|w| w.id != window_id);
+            }
+            Ok(())
+        }
+        fn unsaved_state(&self, window_id: u32) -> UnsavedState {
+            self.state
+                .lock()
+                .unwrap()
+                .unsaved
+                .get(&window_id)
+                .copied()
+                .unwrap_or(UnsavedState::Unknown)
+        }
+        fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+            let st = self.state.lock().unwrap();
+            Ok(if pid != 0 && pid == st.launch_pid {
+                st.pid_window
+            } else {
+                None
+            })
+        }
+    }
+
+    fn desktop_session(name: &str, desktop: FakeDesktop) -> (ComputerSession, PathBuf) {
+        let dir = tmpdir(name);
+        let s = ComputerSession::new_full(
+            format!("fake-{name}"),
+            dir.clone(),
+            Arc::new(desktop.clone()),
+            Arc::new(FakeInputBackend::default()),
+            Arc::new(desktop),
+            PollConfig {
+                attempts: 6,
+                interval: std::time::Duration::ZERO,
+            },
+        );
+        (s, dir)
+    }
+
+    fn classify_window(s: &ComputerSession, tool: &str, input: Value) -> ComputerMark {
+        // The gate reads the session window list; record it the
+        // way a live session would before classifying.
+        let _ = s.list_windows();
+        classify_window_call(tool, s.session_key(), &input)
+    }
+
+    fn calc_window() -> WindowInfo {
+        WindowInfo {
+            id: 42,
+            title: "Calculator".to_string(),
+            app: "xcalc".to_string(),
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 400,
+            focused: true,
+        }
+    }
+
+    #[test]
+    fn phase3_tools_are_mutating_window_tools() {
+        for tool in [COMPUTER_LAUNCH, COMPUTER_FOCUS, COMPUTER_CLOSE] {
+            assert!(is_computer_tool(tool), "{tool}");
+            assert!(is_computer_mutating(tool), "{tool}");
+            assert!(is_computer_window_tool(tool), "{tool}");
+        }
+        for tool in [
+            COMPUTER_SCREENSHOT,
+            COMPUTER_WINDOWS,
+            COMPUTER_CLICK,
+            COMPUTER_TYPE,
+        ] {
+            assert!(!is_computer_window_tool(tool), "{tool}");
+        }
+        assert!(!is_computer_window_tool("browser_click"));
+    }
+
+    #[test]
+    fn pick_launched_window_prefers_pid_match_then_smallest_new() {
+        let before = [11u32, 22];
+        let current = vec![
+            WindowInfo {
+                id: 11,
+                title: "Terminal".into(),
+                app: "term".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: false,
+            },
+            WindowInfo {
+                id: 30,
+                title: "B".into(),
+                app: "b".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: false,
+            },
+            WindowInfo {
+                id: 42,
+                title: "Calculator".into(),
+                app: "xcalc".into(),
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 10,
+                focused: true,
+            },
+        ];
+        // Pid match wins over the smaller new id.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(42)).map(|w| w.id),
+            Some(42)
+        );
+        // No pid match: smallest new id.
+        assert_eq!(
+            pick_launched_window(&before, &current, None).map(|w| w.id),
+            Some(30)
+        );
+        // Pid match absent from the list falls back to the diff.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(99)).map(|w| w.id),
+            Some(30)
+        );
+        // Pid match on a pre-existing window (single-instance
+        // app reusing its window) still returns that window.
+        assert_eq!(
+            pick_launched_window(&before, &current, Some(11)).map(|w| w.id),
+            Some(11)
+        );
+        // Nothing new: None.
+        let old_only = vec![current[0].clone()];
+        assert!(pick_launched_window(&before, &old_only, None).is_none());
+        assert!(pick_launched_window(&[], &[], None).is_none());
+    }
+
+    #[test]
+    fn window_focused_and_gone_are_exact() {
+        let wins = canned_windows();
+        assert!(window_focused(&wins, 11));
+        assert!(!window_focused(&wins, 22));
+        assert!(!window_focused(&wins, 99));
+        assert!(!window_gone(&wins, 11));
+        assert!(window_gone(&wins, 99));
+        assert!(window_gone(&[], 11));
+    }
+
+    #[test]
+    fn url_host_keeps_host_only() {
+        assert_eq!(
+            url_host("https://User@Example.COM:8443/p?q=secret"),
+            "example.com"
+        );
+        assert_eq!(url_host("http://127.0.0.1:8080/x"), "127.0.0.1");
+        assert_eq!(url_host("http://[::1]:9/x"), "::1");
+        assert_eq!(url_host("https://example.com"), "example.com");
+        assert_eq!(url_host("https://example.com#frag"), "example.com");
+        assert_eq!(url_host("example.com/no-scheme"), "");
+        assert_eq!(url_host(""), "");
+    }
+
+    #[test]
+    fn unsaved_state_names_and_risk() {
+        assert_eq!(UnsavedState::Clean.as_str(), "clean");
+        assert_eq!(UnsavedState::Dirty.as_str(), "dirty");
+        assert_eq!(UnsavedState::Unknown.as_str(), "unknown");
+        assert!(!UnsavedState::Clean.may_hold_unsaved());
+        assert!(UnsavedState::Dirty.may_hold_unsaved());
+        assert!(UnsavedState::Unknown.may_hold_unsaved());
+    }
+
+    #[test]
+    fn parse_cardinals_reads_32bit_words_only() {
+        assert_eq!(parse_cardinals(&[1, 0, 0, 0, 2, 0, 0, 0], 32), vec![1, 2]);
+        assert_eq!(
+            parse_cardinals(&[0xff, 0xff, 0xff, 0xff], 32),
+            vec![u32::MAX]
+        );
+        assert!(parse_cardinals(&[1, 2, 3], 32).is_empty());
+        assert!(parse_cardinals(&[1, 0, 0, 0], 8).is_empty());
+        assert!(parse_cardinals(&[], 32).is_empty());
+    }
+
+    #[test]
+    fn ewmh_message_data_is_exact() {
+        assert_eq!(ewmh_focus_data(), [1, 0, 0, 0, 0]);
+        assert_eq!(ewmh_close_data(), [0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn integrity_elevation_needs_both_levels() {
+        assert!(integrity_is_elevated(Some(12288), Some(8192)));
+        assert!(!integrity_is_elevated(Some(8192), Some(8192)));
+        assert!(!integrity_is_elevated(Some(4096), Some(8192)));
+        assert!(!integrity_is_elevated(None, Some(8192)));
+        assert!(!integrity_is_elevated(Some(12288), None));
+        assert!(!integrity_is_elevated(None, None));
+    }
+
+    #[test]
+    fn shell_execute_threshold_is_32() {
+        assert!(!shell_execute_ok(0));
+        assert!(!shell_execute_ok(32));
+        assert!(shell_execute_ok(33));
+    }
+
+    #[test]
+    fn osascript_error_names_tcc_path_on_denial() {
+        let denied = osascript_error(
+            "focus window",
+            "execution error: Not authorized to send Apple events (-1743)",
+        );
+        assert!(
+            denied.contains("Privacy & Security > Accessibility"),
+            "{denied}"
+        );
+        let plain = osascript_error(
+            "close window",
+            "execution error: window missing\nsecond line",
+        );
+        assert_eq!(
+            plain,
+            "close window failed: execution error: window missing"
+        );
+        let empty = osascript_error("close window", "");
+        assert_eq!(empty, "close window failed: osascript reported no detail");
+    }
+
+    #[test]
+    fn wayland_session_detection() {
+        assert!(wayland_session_type(Some("wayland")));
+        assert!(wayland_session_type(Some("Wayland")));
+        assert!(!wayland_session_type(Some("x11")));
+        assert!(!wayland_session_type(Some("tty")));
+        assert!(!wayland_session_type(None));
+    }
+
+    #[test]
+    fn parse_launch_args_accepts_app_and_url_forms() {
+        assert_eq!(
+            parse_launch_args(&json!({"app": "xcalc"})).unwrap(),
+            LaunchTarget::App {
+                app: "xcalc".into(),
+                args: vec![]
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&json!({"app": "/usr/bin/xterm", "args": ["-e", "bc"]})).unwrap(),
+            LaunchTarget::App {
+                app: "/usr/bin/xterm".into(),
+                args: vec!["-e".into(), "bc".into()]
+            }
+        );
+        assert_eq!(
+            parse_launch_args(&json!({"url": "HTTPS://example.com/x"})).unwrap(),
+            LaunchTarget::Url {
+                url: "HTTPS://example.com/x".into()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_launch_args_rejects_bad_forms() {
+        for (input, needle) in [
+            (json!({}), "exactly one"),
+            (
+                json!({"app": "x", "url": "https://example.com"}),
+                "exactly one",
+            ),
+            (
+                json!({"url": "https://example.com", "args": []}),
+                "args only applies",
+            ),
+            (json!({"url": "ftp://example.com"}), "http:// or https://"),
+            (json!({"url": "file:///etc/passwd"}), "http:// or https://"),
+            (json!({"url": 42}), "url must be a string"),
+            (json!({"app": "  "}), "app must not be empty"),
+            (json!({"app": 42}), "app must be a string"),
+            (json!({"app": "x", "args": "nope"}), "array of strings"),
+            (json!({"app": "x", "args": [42]}), "array of strings"),
+        ] {
+            let err = parse_launch_args(&input).unwrap_err();
+            assert!(err.contains(needle), "{input}: {err}");
+        }
+        let many: Vec<String> = (0..=MAX_LAUNCH_ARGS).map(|i| i.to_string()).collect();
+        let err = parse_launch_args(&json!({"app": "x", "args": many})).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+        let long_app = "a".repeat(MAX_APP_CHARS + 1);
+        let err = parse_launch_args(&json!({"app": long_app})).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
+    }
+
+    #[test]
+    fn parse_window_id_args_is_exact() {
+        assert_eq!(parse_window_id_args(&json!({"window_id": 42})).unwrap(), 42);
+        for (input, needle) in [
+            (json!({}), "must be an integer"),
+            (json!({"window_id": 0}), "from computer_windows"),
+            (json!({"window_id": "42"}), "must be an integer"),
+            (json!({"window_id": 4294967296u64}), "does not fit in u32"),
+        ] {
+            let err = parse_window_id_args(&input).unwrap_err();
+            assert!(err.contains(needle), "{input}: {err}");
+        }
+    }
+
+    #[test]
+    fn launch_returns_pid_matched_window_id() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_launch(calc_window(), 777, Some(42));
+        let (mut s, dir) = desktop_session("launch-pid", desktop.clone());
+        let out = s.launch_app("xcalc", &[]).expect("launch");
+        assert!(out.contains("id=42"), "{out}");
+        assert!(out.contains("xcalc"), "{out}");
+        assert_eq!(
+            desktop.events(),
+            vec![WindowEvent::Launch {
+                app: "xcalc".into(),
+                args: vec![]
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_falls_back_to_new_window_diff() {
+        let desktop = FakeDesktop::new(canned_windows());
+        // Pid known but the backend maps it to no window (the
+        // launcher forked): the new-window diff still matches.
+        desktop.set_launch(calc_window(), 777, None);
+        let (mut s, dir) = desktop_session("launch-diff", desktop);
+        let out = s
+            .launch_app("xcalc", &["-rpn".to_string()])
+            .expect("launch");
+        assert!(out.contains("id=42"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_url_matches_by_diff() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let mut browser = calc_window();
+        browser.title = "Example".into();
+        browser.app = "firefox".into();
+        desktop.set_launch(browser, 0, None);
+        let (mut s, dir) = desktop_session("launch-url", desktop.clone());
+        let out = s.launch_url("https://example.com/").expect("launch url");
+        assert!(out.contains("id=42"), "{out}");
+        assert!(out.contains("example.com"), "{out}");
+        assert_eq!(
+            desktop.events(),
+            vec![WindowEvent::LaunchUrl {
+                url: "https://example.com/".into()
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_without_window_times_out_with_attempts() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("launch-timeout", desktop);
+        let err = s.launch_app("xcalc", &[]).unwrap_err();
+        assert!(err.contains("did not appear"), "{err}");
+        assert!(err.contains("6 window-list reads"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_backend_failure_propagates() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().fail_launch = true;
+        let (mut s, dir) = desktop_session("launch-fail", desktop);
+        let err = s.launch_app("xcalc", &[]).unwrap_err();
+        assert_eq!(err, "fake launch failure");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_destructive_app_needs_separate_approval() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_launch(calc_window(), 777, Some(42));
+        let (mut s, dir) = desktop_session("launch-destructive", desktop);
+        let err = s.launch_app("disk-format-tool", &[]).unwrap_err();
+        assert!(err.contains("destructive action"), "{err}");
+        let mark = classify_window(&s, COMPUTER_LAUNCH, json!({"app": "disk-format-tool"}));
+        assert!(mark.destructive);
+        let out = s
+            .launch_app("disk-format-tool", &[])
+            .expect("approved launch");
+        assert!(out.contains("id=42"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_moves_and_verifies_the_focused_flag() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("focus-ok", desktop.clone());
+        let out = s.focus_window(22).expect("focus");
+        assert!(out.contains("id=22"), "{out}");
+        assert!(out.contains("focused"), "{out}");
+        assert_eq!(desktop.events(), vec![WindowEvent::Focus(22)]);
+        assert!(window_focused(&s.list_windows().unwrap(), 22));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_polls_until_the_flag_moves() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().focus_delay_calls = 3;
+        let (mut s, dir) = desktop_session("focus-delayed", desktop);
+        let out = s.focus_window(22).expect("delayed focus still verifies");
+        assert!(out.contains("id=22"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_that_never_lands_reports_failure() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.state.lock().unwrap().focus_delay_calls = 100;
+        let (mut s, dir) = desktop_session("focus-stuck", desktop);
+        let err = s.focus_window(22).unwrap_err();
+        assert!(err.contains("did not become focused"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_unknown_window_errors_before_backend() {
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("focus-unknown", desktop.clone());
+        let err = s.focus_window(99).unwrap_err();
+        assert!(err.contains("no window with id 99"), "{err}");
+        assert!(desktop.events().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_password_target_needs_separate_approval() {
+        let mut wins = canned_windows();
+        wins[1].title = "Sign in".into();
+        let desktop = FakeDesktop::new(wins);
+        let (mut s, dir) = desktop_session("focus-password", desktop);
+        let err = s.focus_window(22).unwrap_err();
+        assert!(err.contains("password field"), "{err}");
+        let mark = classify_window(&s, COMPUTER_FOCUS, json!({"window_id": 22}));
+        assert!(mark.password);
+        assert_eq!(mark.window_id, 22);
+        s.focus_window(22).expect("approved focus");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_clean_window_verifies_disappearance() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Clean);
+        let (mut s, dir) = desktop_session("close-clean", desktop.clone());
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Clean);
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(!mark.unsaved);
+        let out = s.close_window(22).expect("close");
+        assert!(out.contains("closed window id=22"), "{out}");
+        assert!(out.contains("unsaved state: clean"), "{out}");
+        assert!(window_gone(&s.list_windows().unwrap(), 22));
+        assert_eq!(desktop.events(), vec![WindowEvent::Close(22)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_unknown_unsaved_needs_separate_approval() {
+        // No seeded state: the backend reports Unknown (the
+        // X11 case), so close refuses until the gate approved
+        // the unsaved-changes risk specifically.
+        let desktop = FakeDesktop::new(canned_windows());
+        let (mut s, dir) = desktop_session("close-unknown", desktop.clone());
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("unsaved changes"), "{err}");
+        assert!(desktop.events().is_empty(), "refused before the backend");
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        let out = s.close_window(22).expect("approved close");
+        assert!(out.contains("unsaved state: unknown"), "{out}");
+        assert!(window_gone(&s.list_windows().unwrap(), 22));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_dirty_window_needs_separate_approval() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Dirty);
+        let (mut s, dir) = desktop_session("close-dirty", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Dirty);
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("unsaved changes"), "{err}");
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        s.close_window(22).expect("approved close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_stuck_window_reports_save_prompt() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(22, UnsavedState::Clean);
+        desktop.state.lock().unwrap().close_stuck = true;
+        let (mut s, dir) = desktop_session("close-stuck", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Clean);
+        let err = s.close_window(22).unwrap_err();
+        assert!(err.contains("still open"), "{err}");
+        assert!(err.contains("save prompt"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_approval_for_another_window_does_not_transfer() {
+        let desktop = FakeDesktop::new(canned_windows());
+        desktop.set_unsaved(11, UnsavedState::Clean);
+        desktop.set_unsaved(22, UnsavedState::Dirty);
+        let (mut s, dir) = desktop_session("close-transfer", desktop);
+        seed_unsaved_state_for_test(s.session_key(), 11, UnsavedState::Clean);
+        seed_unsaved_state_for_test(s.session_key(), 22, UnsavedState::Dirty);
+        let mark = classify_window(&s, COMPUTER_CLOSE, json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        // Window 11 is clean and plain, but the unsaved
+        // approval covered window 22 only.
+        let err = s.close_window(11).unwrap_err();
+        assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 22"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_window_call_covers_targets() {
+        let key = "classify-window-test";
+        seed_windows_for_test(key, canned_windows());
+        // Launch: plain app and URL classify clean.
+        let mark = classify_window_call(COMPUTER_LAUNCH, key, &json!({"app": "xcalc"}));
+        assert_eq!(
+            mark,
+            ComputerMark {
+                window_id: 0,
+                ..ComputerMark::default()
+            }
+        );
+        let mark = classify_window_call(
+            COMPUTER_LAUNCH,
+            key,
+            &json!({"url": "https://example.com/"}),
+        );
+        assert_eq!(
+            mark,
+            ComputerMark {
+                window_id: 0,
+                ..ComputerMark::default()
+            }
+        );
+        // Focus: found plain window.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": 22}));
+        assert_eq!(mark.window_id, 22);
+        assert!(!mark.password && !mark.destructive && !mark.unclassified && !mark.unsaved);
+        // Focus: missing window is unclassified.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": 99}));
+        assert_eq!(mark.window_id, 99);
+        assert!(mark.unclassified);
+        // Focus: no id at all is unclassified with id 0.
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({}));
+        assert_eq!(mark.window_id, 0);
+        assert!(mark.unclassified);
+        // Close: unseeded unsaved state counts as may-hold.
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(mark.unsaved);
+        seed_unsaved_state_for_test(key, 22, UnsavedState::Clean);
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(!mark.unsaved);
+    }
+
+    #[test]
+    fn classify_close_empty_title_is_unclassified() {
+        let key = "classify-empty-title-test";
+        let mut wins = canned_windows();
+        wins[1].title = String::new();
+        seed_windows_for_test(key, wins);
+        seed_unsaved_state_for_test(key, 22, UnsavedState::Clean);
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": 22}));
+        assert!(mark.unclassified);
+        assert!(!mark.unsaved);
+    }
+
+    #[test]
+    fn window_audit_line_and_window_line_are_exact() {
+        assert_eq!(
+            window_audit_line(
+                COMPUTER_CLOSE,
+                "window_id=22 unsaved=unknown",
+                "\"Notes - draft\" (gedit)"
+            ),
+            "computer window: tool=computer_close window_id=22 unsaved=unknown window=\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(
+            window_line(&calc_window()),
+            "id=42 title=\"Calculator\" app=\"xcalc\" 300x400 at 100,100 focused"
+        );
+        let mut unfocused = calc_window();
+        unfocused.focused = false;
+        assert!(window_line(&unfocused).ends_with("at 100,100 "));
+    }
+
+    #[test]
+    fn audit_target_label_names_the_action_target() {
+        let key = "audit-target-test";
+        seed_windows_for_test(key, canned_windows());
+        assert_eq!(
+            audit_target_label(key, COMPUTER_LAUNCH, &json!({"app": "xcalc"})),
+            "app \"xcalc\""
+        );
+        let url_label = audit_target_label(
+            key,
+            COMPUTER_LAUNCH,
+            &json!({"url": "https://user@Example.com:8443/x?token=secret"}),
+        );
+        assert_eq!(url_label, "url host \"example.com\"");
+        assert!(!url_label.contains("secret"));
+        assert_eq!(
+            audit_target_label(key, COMPUTER_FOCUS, &json!({"window_id": 22})),
+            "\"Notes - draft\" (gedit)"
+        );
+        assert_eq!(
+            audit_target_label(key, COMPUTER_CLOSE, &json!({"window_id": 99})),
+            "window 99"
+        );
+        assert_eq!(
+            audit_target_label(key, COMPUTER_FOCUS, &json!({})),
+            "unknown"
+        );
+        // Input tools keep the focused-window label.
+        assert_eq!(
+            audit_target_label(key, COMPUTER_TYPE, &json!({"text": "hi"})),
+            "\"Terminal\" (gnome-terminal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_tools_reject_bad_args_without_a_display() {
+        let dir = tmpdir("phase3-tool-args");
+        let ctx = ToolContext::new(dir.clone(), "phase3-tool-args");
+        let out = ComputerLaunchTool
+            .call(json!({"app": "x", "url": "https://example.com"}), &ctx)
+            .await;
+        assert!(
+            out.is_error && out.content.contains("exactly one"),
+            "{}",
+            out.content
+        );
+        let out = ComputerFocusTool.call(json!({"window_id": 0}), &ctx).await;
+        assert!(
+            out.is_error && out.content.contains("computer_windows"),
+            "{}",
+            out.content
+        );
+        let out = ComputerCloseTool.call(json!({}), &ctx).await;
+        assert!(
+            out.is_error && out.content.contains("must be an integer"),
+            "{}",
+            out.content
+        );
+        // A private-network URL is refused by the browser
+        // target check before any launch happens.
+        let out = ComputerLaunchTool
+            .call(json!({"url": "http://127.0.0.1:9/admin"}), &ctx)
+            .await;
+        assert!(
+            out.is_error && out.content.contains("non-public"),
+            "{}",
+            out.content
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_detached_spawns_and_reports_missing_program() {
+        let pid = spawn_detached("true", &[]).expect("spawn true");
+        assert!(pid > 0);
+        let err = spawn_detached("zen-no-such-program-xyz", &[]).unwrap_err();
+        assert!(err.contains("zen-no-such-program-xyz"), "{err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn x11_window_backend_headless_errors() {
+        // Headless Linux CI has no display server, so window
+        // management must error there instead of reporting
+        // success. Headed runs skip the strict assert.
+        if std::env::var_os("DISPLAY").is_none() {
+            let b = X11WindowBackend;
+            assert!(b.focus(1).is_err(), "headless focus must error");
+            assert!(b.close(1).is_err(), "headless close must error");
+            assert!(
+                b.window_for_pid(1).is_err(),
+                "headless pid lookup must error"
+            );
+            assert_eq!(b.unsaved_state(1), UnsavedState::Unknown);
         }
     }
 

@@ -2800,6 +2800,9 @@ mod tests {
                 "computer_scroll",
                 "computer_type",
                 "computer_key",
+                "computer_launch",
+                "computer_focus",
+                "computer_close",
                 "TodoWrite"
             ]
         );
@@ -2835,6 +2838,9 @@ mod tests {
                 && !readonly("computer_scroll")
                 && !readonly("computer_type")
                 && !readonly("computer_key")
+                && !readonly("computer_launch")
+                && !readonly("computer_focus")
+                && !readonly("computer_close")
         );
     }
 
