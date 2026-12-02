@@ -1,9 +1,11 @@
 {
-  "eval_set_version": 1,
-  "eval_set_hash": "eb46d7c73ac55be4789201bcdbe8d29849ccc412639012a19c8d6498fdf54bb5",
+  "eval_set_version": 2,
+  "eval_set_hash": "5debdf435df88f0fa4cef44716e62723a132d1bc15fece9e5eb7df7cd44bc529",
   "live_passed": 0,
   "live_total": 0,
   "model": "pending-live-freeze",
   "frozen_date": "2026-12-02",
-  "live_note": "Mock baseline frozen at 10/10 (CI mock gate). Live baseline pending: the box has no OpenRouter credential, live eval returns HTTP 401 Missing Authentication header on every task (verified 2026-12-02). Freeze the live numbers from the first real free-model run and replace model, live_passed, live_total and frozen_date in the same commit."
+  "live_note": "Mock baseline frozen at 10/10 on the dev set and 10/10 on the held-out set (CI mock gate, zen eval --mock --held-out). Live baselines pending for both sets: the box has no OpenRouter credential, live eval returns HTTP 401 Missing Authentication header on every task (verified 2026-12-02). Freeze the live numbers from the first real free-model run and replace model, live_passed, live_total, heldout_live_passed, heldout_live_total and frozen_date in the same commit.",
+  "heldout_live_passed": 0,
+  "heldout_live_total": 0
 }

@@ -625,6 +625,36 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                 }
                 None => cfg.model.clone(),
             };
+            let ledger_path = if args.ledger || args.ledger_path.is_some() {
+                Some(args.ledger_path.clone().unwrap_or_else(|| {
+                    std::path::PathBuf::from("crates/zen-cli/eval-ledger.jsonl")
+                }))
+            } else {
+                None
+            };
+            if args.trend {
+                let path = ledger_path.unwrap_or_else(|| {
+                    std::path::PathBuf::from("crates/zen-cli/eval-ledger.jsonl")
+                });
+                let records = eval::read_ledger(&path)?;
+                if !cli.quiet {
+                    println!(
+                        "{}",
+                        eval::ledger_trend_markdown(
+                            &records,
+                            &eval::current_git_head(),
+                            &eval::eval_sets_hash(&eval::EVAL_TASKS, &eval::HELD_OUT_TASKS),
+                        )
+                    );
+                }
+                return Ok(0);
+            }
+            if args.loop_driver && args.max_rounds == 0 {
+                return Err(coded_error(
+                    exit_code::VALIDATION,
+                    "--max-rounds must be at least 1",
+                ));
+            }
             let opts = eval::EvalOptions {
                 model,
                 task_filter: args.task.clone(),
@@ -632,8 +662,31 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                 base_url: cfg.base_url.clone(),
                 api_key: cfg.api_key().map(|s| s.to_string()),
                 mock: args.mock,
+                held_out: args.held_out,
+                ledger: ledger_path,
+                round: 1,
             };
-            let report = eval::run_eval(&opts).await?;
+            let report = if args.loop_driver {
+                let reports = eval::run_eval_loop(&opts, args.max_rounds).await?;
+                let last = reports
+                    .last()
+                    .cloned()
+                    .expect("loop driver always runs at least one round");
+                if !cli.quiet && reports.len() > 1 {
+                    for (idx, r) in reports.iter().enumerate() {
+                        println!(
+                            "round {}: {}/{} passed, verdict {}",
+                            idx + 1,
+                            r.passed_count,
+                            r.task_count,
+                            r.gate_verdict
+                        );
+                    }
+                }
+                last
+            } else {
+                eval::run_eval(&opts).await?
+            };
             if !cli.quiet {
                 match cli.effective_output_format() {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -649,15 +702,17 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
                 }
             }
 
-            Ok(
-                if report.passed_count as f64 + 1e-9
-                    >= args.min_pass_rate * report.task_count as f64
-                {
-                    0
-                } else {
-                    1
-                },
-            )
+            // In loop mode the gate verdict decides the exit
+            // code; a plain run keeps the --min-pass-rate rule.
+            Ok(if args.loop_driver {
+                if report.gate_verdict == "pass" { 0 } else { 1 }
+            } else if report.passed_count as f64 + 1e-9
+                >= args.min_pass_rate * report.task_count as f64
+            {
+                0
+            } else {
+                1
+            })
         }
         Commands::PrComments { pr } => {
             let fetched = github::fetch_pr_comments(cwd, pr.as_deref())?;
