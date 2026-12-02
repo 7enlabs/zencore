@@ -97,7 +97,10 @@ mod tests {
     // Raised 3,120 -> 3,730 on 2026-12-01 (computer-use stage 2,
     // Phase 2): five input tools (computer_move/click/scroll/type/
     // key) added; measured total 3,717, plus a small buffer.
-    const CURRENT_BUDGET_TOKENS: u64 = 3_730;
+    // Raised 3,730 -> 4,090 on 2026-12-02 (computer-use stage 2,
+    // Phase 3): three window/app tools (computer_launch/focus/
+    // close) added; measured total 4,076, plus a small buffer.
+    const CURRENT_BUDGET_TOKENS: u64 = 4_090;
 
     #[test]
     fn g4_prompt_budget_no_growth() {
@@ -105,7 +108,7 @@ mod tests {
         println!("{}", b.report());
         assert!(
             b.total() <= CURRENT_BUDGET_TOKENS,
-            "prompt budget grew: {} > {CURRENT_BUDGET_TOKENS} tokens (was 3,730 on 2026-12-01)\n{}",
+            "prompt budget grew: {} > {CURRENT_BUDGET_TOKENS} tokens (was 4,090 on 2026-12-02)\n{}",
             b.total(),
             b.report()
         );

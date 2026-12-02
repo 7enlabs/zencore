@@ -1112,8 +1112,10 @@ fn parse_cardinals(value: &[u8], format: u8) -> Vec<u32> {
         return Vec::new();
     }
     value
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
         .collect()
 }
 
@@ -3842,7 +3844,7 @@ impl Tool for ComputerLaunchTool {
         COMPUTER_LAUNCH
     }
     fn description(&self) -> &str {
-        "Launch a desktop app by name or path (or open an http(s) URL in the default browser) and return its window id. Mutating: always asks for approval; no allow rule auto-allows it."
+        "Launch a desktop app by name or path (or open an http(s) URL) and return its window id. Always asks; no allow rule auto-allows it."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -3901,7 +3903,7 @@ impl Tool for ComputerFocusTool {
         COMPUTER_FOCUS
     }
     fn description(&self) -> &str {
-        "Bring one desktop window (by id from computer_windows) to the foreground and verify it became focused. Mutating: always asks for approval; no allow rule auto-allows it."
+        "Bring one desktop window (by id from computer_windows) to the foreground and verify it focused. Always asks; no allow rule auto-allows it."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -3941,7 +3943,7 @@ impl Tool for ComputerCloseTool {
         COMPUTER_CLOSE
     }
     fn description(&self) -> &str {
-        "Close one desktop window (by id from computer_windows) and verify it closed. Mutating: always asks for approval, with a separate approval whenever the window may hold unsaved changes; no allow rule auto-allows it."
+        "Close one desktop window (by id) and verify it closed. Always asks, separately if it may hold unsaved changes; no allow rule auto-allows."
     }
     fn parameters_schema(&self) -> Value {
         json!({
@@ -6581,6 +6583,19 @@ mod tests {
     }
 
     #[test]
+    fn mac_scripts_pass_inputs_as_argv_never_interpolated() {
+        // The scripts are fixed text; pid/title arrive as argv
+        // items, so agent data never enters AppleScript code.
+        assert!(MAC_FOCUS_SCRIPT.starts_with("on run argv"));
+        assert!(MAC_FOCUS_SCRIPT.contains("item 1 of argv"));
+        assert!(MAC_CLOSE_SCRIPT.starts_with("on run argv"));
+        assert!(MAC_CLOSE_SCRIPT.contains("item 2 of argv"));
+        assert!(MAC_CLOSE_SCRIPT.contains("AXClose"));
+        assert!(!MAC_FOCUS_SCRIPT.contains("{pid}"));
+        assert!(!MAC_CLOSE_SCRIPT.contains("{title}"));
+    }
+
+    #[test]
     fn wayland_session_detection() {
         assert!(wayland_session_type(Some("wayland")));
         assert!(wayland_session_type(Some("Wayland")));
@@ -7064,6 +7079,123 @@ mod tests {
                 "live test needs DISPLAY set to a headed X server \
                  (e.g. Xvfb :99 with xfwm4 running)",
             )
+    }
+
+    #[tokio::test]
+    // floor-guard: headed live test, needs a real X server + window manager via DISPLAY; CI covers the tools through the fake desktop
+    #[ignore = "headed: needs DISPLAY with a real window manager and xcalc"]
+    async fn live_phase3_launch_focus_type_close() {
+        // Phase 3 demo (plan Phase 3): launch calculator,
+        // focus it, compute 2+3 through the input tools,
+        // screenshot the result, close it, and confirm the
+        // window left the list. Everything goes through the
+        // Tool trait, with gate marks classified first the way
+        // the permission gate would (close needs the unsaved
+        // approval: X11 reports the state as unknown).
+        let display = headed_display();
+        let dir = tmpdir("live-phase3");
+        let mut ctx = ToolContext::new(dir.clone(), "live-phase3");
+        ctx.session_dir = Some(dir.clone());
+        let key = "live-phase3";
+
+        let parse_id = |content: &str| -> u32 {
+            content
+                .split_whitespace()
+                .find_map(|t| t.strip_prefix("id="))
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("no window id in tool output: {content}"))
+        };
+
+        let out = ComputerLaunchTool.call(json!({"app": "xcalc"}), &ctx).await;
+        assert!(
+            !out.is_error,
+            "computer_launch xcalc on {display} failed: {}",
+            out.content
+        );
+        let win_id = parse_id(&out.content);
+        println!("live phase3: launched xcalc window id={win_id}");
+
+        let mark = classify_window_call(COMPUTER_FOCUS, key, &json!({"window_id": win_id}));
+        println!("live phase3: focus mark {mark:?}");
+        let out = ComputerFocusTool
+            .call(json!({"window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_focus failed: {}", out.content);
+        assert!(out.content.contains("focused"), "{}", out.content);
+
+        let out = ComputerWindowsTool.call(json!({}), &ctx).await;
+        assert!(!out.is_error, "computer_windows failed: {}", out.content);
+        let line = out
+            .content
+            .lines()
+            .find(|l| l.contains(&format!("id={win_id} ")))
+            .unwrap_or_else(|| panic!("window {win_id} missing from list: {}", out.content));
+        assert!(
+            line.contains("focused"),
+            "launched app must be focused: {line}"
+        );
+
+        classify_computer_call(COMPUTER_TYPE, key, None);
+        let out = ComputerTypeTool
+            .call(json!({"text": "2+3", "window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_type failed: {}", out.content);
+        classify_computer_call(COMPUTER_KEY, key, parse_key_chord("enter").ok().as_ref());
+        let out = ComputerKeyTool.call(json!({"key": "enter"}), &ctx).await;
+        assert!(!out.is_error, "computer_key enter failed: {}", out.content);
+
+        let out = ComputerScreenshotTool.call(json!({}), &ctx).await;
+        assert!(!out.is_error, "computer_screenshot failed: {}", out.content);
+        let shot_path = out
+            .content
+            .lines()
+            .find_map(|l| l.strip_prefix("screenshot saved to "))
+            .unwrap_or_else(|| panic!("no screenshot path in output: {}", out.content))
+            .to_string();
+        let img = image::open(&shot_path).expect("demo screenshot decodes");
+        println!(
+            "live phase3: screenshot {} ({}x{})",
+            shot_path,
+            img.dimensions().0,
+            img.dimensions().1
+        );
+        // Keep the demo frame as repo evidence (the test is
+        // ignored in CI, so this only runs on headed manual
+        // demo runs).
+        let demo_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/demo/computer-use-phase3");
+        std::fs::create_dir_all(&demo_dir).expect("create demo dir");
+        let demo_png = demo_dir.join("phase3-calculator-2plus3.png");
+        std::fs::copy(&shot_path, &demo_png).expect("copy demo screenshot");
+        println!(
+            "live phase3: demo screenshot copied to {}",
+            demo_png.display()
+        );
+
+        let mark = classify_window_call(COMPUTER_CLOSE, key, &json!({"window_id": win_id}));
+        assert!(
+            mark.unsaved,
+            "X11 close must need the unsaved approval: {mark:?}"
+        );
+        let out = ComputerCloseTool
+            .call(json!({"window_id": win_id}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_close failed: {}", out.content);
+        assert!(out.content.contains("closed window"), "{}", out.content);
+
+        let out = ComputerWindowsTool.call(json!({}), &ctx).await;
+        assert!(
+            !out.is_error,
+            "computer_windows after close failed: {}",
+            out.content
+        );
+        assert!(
+            !out.content.contains(&format!("id={win_id} ")),
+            "window {win_id} must be gone after close: {}",
+            out.content
+        );
+        println!("live phase3: closed window id={win_id}, list confirms it is gone");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

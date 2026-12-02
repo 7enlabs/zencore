@@ -171,11 +171,16 @@ impl FromStr for ToolBundle {
 // in Core/Read/Write); measured totals Core 1,358 / Read
 // 2,296 / Write 1,654 / Exec 2,174, each
 // plus a small buffer.
+// Raised 2026-12-02 (computer-use stage 2, Phase 3): three
+// window/app tools joined the Exec phase (full schemas there,
+// deferred stubs in Core/Read/Write); measured totals Core
+// 1,509 / Read 2,447 / Write 1,805 / Exec 2,533, each plus a
+// small buffer.
 pub const SCHEMA_TOKEN_BUDGETS: &[(ToolBundle, u64)] = &[
-    (ToolBundle::Core, 1_370),
-    (ToolBundle::Read, 2_310),
-    (ToolBundle::Write, 1_670),
-    (ToolBundle::Exec, 2_190),
+    (ToolBundle::Core, 1_530),
+    (ToolBundle::Read, 2_470),
+    (ToolBundle::Write, 1_830),
+    (ToolBundle::Exec, 2_550),
 ];
 
 pub fn deferred_stub(name: &str) -> ToolDefinition {

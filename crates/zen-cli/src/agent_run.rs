@@ -2823,7 +2823,7 @@ mod lsp_provider_tests {
             assembled, documented,
             "assembled vs documented tools must match"
         );
-        assert_eq!(assembled.len(), 32, "assembled tools: {assembled:?}");
+        assert_eq!(assembled.len(), 35, "assembled tools: {assembled:?}");
         for name in &assembled {
             let help = crate::commands::tool_help(name);
             assert!(
