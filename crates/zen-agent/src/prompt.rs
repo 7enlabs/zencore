@@ -51,7 +51,7 @@ pub fn without_terse_style(prompt: &str) -> String {
 }
 
 pub fn has_terse_style(prompt: &str) -> bool {
-    prompt.ends_with(&TERSE_STYLE_BLOCK)
+    prompt.ends_with(TERSE_STYLE_BLOCK)
 }
 
 pub const DONE_GUIDANCE: &str = "\
