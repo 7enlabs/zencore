@@ -1,0 +1,9 @@
+{
+  "eval_set_version": 1,
+  "eval_set_hash": "eb46d7c73ac55be4789201bcdbe8d29849ccc412639012a19c8d6498fdf54bb5",
+  "live_passed": 0,
+  "live_total": 0,
+  "model": "pending-live-freeze",
+  "frozen_date": "2026-12-02",
+  "live_note": "Mock baseline frozen at 10/10 (CI mock gate). Live baseline pending: the box has no OpenRouter credential, live eval returns HTTP 401 Missing Authentication header on every task (verified 2026-12-02). Freeze the live numbers from the first real free-model run and replace model, live_passed, live_total and frozen_date in the same commit."
+}
