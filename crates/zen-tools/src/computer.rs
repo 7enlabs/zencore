@@ -1,34 +1,50 @@
-//! Computer-use, Chặng 2 Phase 1 — observe-only desktop tools
-//! (plan `docs/plans/PLAN-computer-use-ch2.md` § Phase 1, decision note
+//! Computer-use, Chặng 2 — desktop tools (plan
+//! `docs/plans/PLAN-computer-use-ch2.md`, decision note
 //! `docs/plans/DECISION-computer-use-phase0.md`).
 //!
-//! Two read-only tools backed by xcap 0.9.11 (screen/window capture)
-//! behind one `ScreenBackend` trait, so the backend can be swapped per
-//! OS without touching the tools. Tests use a fake backend that returns
-//! canned screens/windows; live tests are `#[ignore]`-gated and run on a
-//! headed machine (Xvfb + a real window manager on the dev box).
+//! Phase 1 (observe): `computer_screenshot` and `computer_windows`,
+//! backed by xcap 0.9.11 behind one `ScreenBackend` trait.
+//! Phase 2 (input): `computer_move`, `computer_click`,
+//! `computer_scroll`, `computer_type` and `computer_key`, backed
+//! by enigo 0.6.1 behind one `InputBackend` trait. Tests use fake
+//! backends; live tests are `#[ignore]`-gated and run on a headed
+//! machine (Xvfb + a real window manager on the dev box).
 //!
 //! Decisions recorded here (Leader, PR #647 body):
-//! - Linux-first. The real backend is compiled out on musl builds
-//!   (`target_env = "musl"`): xcap's system libraries (X11/Wayland dev
-//!   libs) have no musl builds, so the CI musl jobs would fail to link.
-//!   On those builds every call fails with a clear "not available"
-//!   message instead of breaking the build.
+//! - Linux-first. The xcap backend is compiled out on musl builds
+//!   (`target_env = "musl"`): xcap's system libraries (X11/Wayland
+//!   dev libs) have no musl builds, so the CI musl jobs would fail
+//!   to link. On those builds capture calls fail with a clear
+//!   "not available" message instead of breaking the build. The
+//!   enigo backend needs no such gate (x11rb is pure Rust); without
+//!   a display its constructor fails cleanly at call time.
 //! - Downscale default (Q8): the long edge of a captured image is
-//!   capped at 1280 px (Lanczos3). Region capture is the zoom mechanism
-//!   for small text; a full 1920x1080 frame costs ~56% fewer pixels at
-//!   1280x720 while staying readable.
-//! - Sandbox (Q6): the desktop session runs in the agent process,
-//!   outside the child-process sandbox. The sandbox (Landlock/seccomp,
-//!   `sandbox.rs`) is applied only to children spawned through
-//!   `apply_to_command` (Bash tool, background jobs); in-process tools
-//!   are never sandboxed — the same accepted gap as the in-process file
-//!   tools. Measured: a sandboxed child cannot open the X11 display at
-//!   all (see `live_sandbox_blocks_x11_socket`), so a future
-//!   out-of-process helper would need an explicit `/tmp/.X11-unix`
-//!   exception. Until then the permission layer is the only control:
-//!   Plan blocks both tools, AskAll asks, and (from Phase 2) every
-//!   mutating call always asks.
+//!   capped at 1280 px (Lanczos3). Region capture is the zoom
+//!   mechanism for small text; a full 1920x1080 frame costs ~56%
+//!   fewer pixels at 1280x720 while staying readable.
+//! - Input permissions (Q4/Q5): every input tool is mutating and
+//!   always asks, in every mode, with no exception for windows the
+//!   agent opened itself. A target that hints at a password field
+//!   or a destructive action needs its own approval on top of the
+//!   tool approval (the browser stage-1 rule, copied). The backend
+//!   exposes no element under the cursor, so the hint comes from
+//!   the focused window's title/app; every call still asks, and
+//!   the limitation is recorded in the Phase 2 handover.
+//! - Screenshot binding (Phase 2): coordinates are absolute screen
+//!   pixels, and every input call names the screenshot they refer
+//!   to — the session's last shot, or a fresh one when there is
+//!   none — so a stale screenshot cannot silently mis-click.
+//! - Sandbox (Q6, measured in Phase 1): the desktop session runs
+//!   in the agent process, outside the child-process sandbox.
+//!   Measured: the sandbox does NOT block X11 — a sandboxed child
+//!   still reaches the X server (abstract socket
+//!   `@/tmp/.X11-unix/X98`, which Landlock does not govern, plus
+//!   the WorkspaceWrite grant covering `/tmp`; see
+//!   `live_sandbox_does_not_block_x11_socket`). A sandboxed shell
+//!   command can therefore observe and drive the desktop around
+//!   the computer tools' permission gate. The gate is the control
+//!   for the tools themselves; it is not a desktop isolation
+//!   boundary, and Phase 2 does not assume otherwise.
 //!
 //! Window listing on X11, measured 2026-12-01 on the dev box:
 //! - Bare Xvfb: `Window::all()` errors (`_NET_CLIENT_LIST_STACKING
@@ -54,9 +70,32 @@ use zen_core::{Tool, ToolContext, ToolOutput};
 /// Tool names (plan section 5). Snake-case, as the plan writes them.
 pub const COMPUTER_SCREENSHOT: &str = "computer_screenshot";
 pub const COMPUTER_WINDOWS: &str = "computer_windows";
+pub const COMPUTER_MOVE: &str = "computer_move";
+pub const COMPUTER_CLICK: &str = "computer_click";
+pub const COMPUTER_SCROLL: &str = "computer_scroll";
+pub const COMPUTER_TYPE: &str = "computer_type";
+pub const COMPUTER_KEY: &str = "computer_key";
 
 pub fn is_computer_tool(name: &str) -> bool {
-    matches!(name, COMPUTER_SCREENSHOT | COMPUTER_WINDOWS)
+    matches!(
+        name,
+        COMPUTER_SCREENSHOT
+            | COMPUTER_WINDOWS
+            | COMPUTER_MOVE
+            | COMPUTER_CLICK
+            | COMPUTER_SCROLL
+            | COMPUTER_TYPE
+            | COMPUTER_KEY
+    )
+}
+
+/// The mutating computer tools (plan section 5): desktop input.
+/// The permission gate never auto-allows them in any mode.
+pub fn is_computer_mutating(name: &str) -> bool {
+    matches!(
+        name,
+        COMPUTER_MOVE | COMPUTER_CLICK | COMPUTER_SCROLL | COMPUTER_TYPE | COMPUTER_KEY
+    )
 }
 
 /// Default downscale cap (Q8, Leader PR #647): the long edge of a
@@ -326,6 +365,917 @@ pub fn default_backend() -> Arc<dyn ScreenBackend> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input (Phase 2): mouse + keyboard injection behind one trait.
+// ---------------------------------------------------------------------------
+
+/// Which mouse button a click presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+impl MouseButton {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MouseButton::Left => "left",
+            MouseButton::Middle => "middle",
+            MouseButton::Right => "right",
+        }
+    }
+}
+
+pub fn parse_mouse_button(s: &str) -> Result<MouseButton, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok(MouseButton::Left),
+        "middle" => Ok(MouseButton::Middle),
+        "right" => Ok(MouseButton::Right),
+        other => Err(format!(
+            "button must be \"left\", \"middle\" or \"right\", got {other:?}"
+        )),
+    }
+}
+
+/// One modifier key held during a chord.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Modifier {
+    Control,
+    Alt,
+    Shift,
+    Meta,
+}
+
+impl Modifier {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Modifier::Control => "ctrl",
+            Modifier::Alt => "alt",
+            Modifier::Shift => "shift",
+            Modifier::Meta => "meta",
+        }
+    }
+}
+
+/// The key a chord presses, named the way the plan writes chords
+/// (`ctrl+c`, `alt+tab`, `enter`). `Char` covers letters, digits and
+/// punctuation pressed as themselves; chords are case-insensitive
+/// (typing uppercase text is `computer_type`'s job).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedKey {
+    Char(char),
+    Modifier(Modifier),
+    Return,
+    Tab,
+    Escape,
+    Space,
+    Backspace,
+    Delete,
+    Insert,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Up,
+    Down,
+    Left,
+    Right,
+    F(u8),
+    CapsLock,
+    NumLock,
+    ScrollLock,
+    Pause,
+    PrintScreen,
+    Menu,
+}
+
+impl NamedKey {
+    pub fn as_str(self) -> String {
+        match self {
+            NamedKey::Char(c) => c.to_string(),
+            NamedKey::Modifier(m) => m.as_str().to_string(),
+            NamedKey::Return => "enter".to_string(),
+            NamedKey::Tab => "tab".to_string(),
+            NamedKey::Escape => "esc".to_string(),
+            NamedKey::Space => "space".to_string(),
+            NamedKey::Backspace => "backspace".to_string(),
+            NamedKey::Delete => "delete".to_string(),
+            NamedKey::Insert => "insert".to_string(),
+            NamedKey::Home => "home".to_string(),
+            NamedKey::End => "end".to_string(),
+            NamedKey::PageUp => "pageup".to_string(),
+            NamedKey::PageDown => "pagedown".to_string(),
+            NamedKey::Up => "up".to_string(),
+            NamedKey::Down => "down".to_string(),
+            NamedKey::Left => "left".to_string(),
+            NamedKey::Right => "right".to_string(),
+            NamedKey::F(n) => format!("f{n}"),
+            NamedKey::CapsLock => "capslock".to_string(),
+            NamedKey::NumLock => "numlock".to_string(),
+            NamedKey::ScrollLock => "scrolllock".to_string(),
+            NamedKey::Pause => "pause".to_string(),
+            NamedKey::PrintScreen => "printscreen".to_string(),
+            NamedKey::Menu => "menu".to_string(),
+        }
+    }
+}
+
+/// A parsed chord: modifiers pressed in order, the key clicked, then
+/// modifiers released in reverse order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyChord {
+    pub modifiers: Vec<Modifier>,
+    pub key: NamedKey,
+}
+
+impl KeyChord {
+    pub fn describe(&self) -> String {
+        let mut parts: Vec<String> = self
+            .modifiers
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        parts.push(self.key.as_str());
+        parts.join("+")
+    }
+}
+
+fn parse_modifier(token: &str) -> Option<Modifier> {
+    match token {
+        "ctrl" | "control" => Some(Modifier::Control),
+        "alt" => Some(Modifier::Alt),
+        "shift" => Some(Modifier::Shift),
+        "meta" | "super" | "cmd" | "command" | "win" | "windows" => Some(Modifier::Meta),
+        _ => None,
+    }
+}
+
+fn parse_named_key(token: &str) -> Result<NamedKey, String> {
+    let key = match token {
+        "enter" | "return" => NamedKey::Return,
+        "tab" => NamedKey::Tab,
+        "esc" | "escape" => NamedKey::Escape,
+        "space" => NamedKey::Space,
+        "backspace" => NamedKey::Backspace,
+        "delete" | "del" => NamedKey::Delete,
+        "insert" | "ins" => NamedKey::Insert,
+        "home" => NamedKey::Home,
+        "end" => NamedKey::End,
+        "pageup" | "pgup" => NamedKey::PageUp,
+        "pagedown" | "pgdn" => NamedKey::PageDown,
+        "up" => NamedKey::Up,
+        "down" => NamedKey::Down,
+        "left" => NamedKey::Left,
+        "right" => NamedKey::Right,
+        "capslock" => NamedKey::CapsLock,
+        "numlock" => NamedKey::NumLock,
+        "scrolllock" => NamedKey::ScrollLock,
+        "pause" => NamedKey::Pause,
+        "printscreen" | "printscr" | "prtsc" => NamedKey::PrintScreen,
+        "menu" => NamedKey::Menu,
+        _ => {
+            if let Some(n) = token.strip_prefix('f').and_then(|r| r.parse::<u8>().ok()) {
+                if (1..=32).contains(&n) {
+                    return Ok(NamedKey::F(n));
+                }
+                return Err(format!("function key {token:?} is out of range (f1-f32)"));
+            }
+            let mut chars = token.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_control() => NamedKey::Char(c),
+                _ => {
+                    return Err(format!(
+                        "unknown key {token:?}; use a named key (enter, tab, esc, space, \
+                         backspace, delete, insert, home, end, pageup, pagedown, up, down, \
+                         left, right, f1-f32, capslock, numlock, scrolllock, pause, \
+                         printscreen, menu) or a single character"
+                    ));
+                }
+            }
+        }
+    };
+    Ok(key)
+}
+
+/// Parse a chord such as `ctrl+c`, `ctrl+shift+left`, `alt+tab` or
+/// `enter`. Parts are `+`-separated and case-insensitive; every part
+/// but the last must be a modifier (ctrl, alt, shift, meta).
+pub fn parse_key_chord(s: &str) -> Result<KeyChord, String> {
+    let raw = s.trim();
+    if raw.is_empty() {
+        return Err("key must not be empty".to_string());
+    }
+    let tokens: Vec<String> = raw
+        .split('+')
+        .map(|t| t.trim().to_ascii_lowercase())
+        .collect();
+    if tokens.iter().any(|t| t.is_empty()) {
+        return Err(format!("malformed key chord {s:?}: empty part around '+'"));
+    }
+    let (key_token, mod_tokens) = tokens
+        .split_last()
+        .ok_or_else(|| format!("malformed key chord {s:?}: no key part"))?;
+    let mut modifiers: Vec<Modifier> = Vec::new();
+    for t in mod_tokens {
+        let m = parse_modifier(t).ok_or_else(|| {
+            format!("unknown modifier {t:?} in chord {s:?}; modifiers are ctrl, alt, shift, meta")
+        })?;
+        if modifiers.contains(&m) {
+            return Err(format!("duplicate modifier {t:?} in chord {s:?}"));
+        }
+        modifiers.push(m);
+    }
+    if parse_modifier(key_token).is_some() {
+        return Err(format!(
+            "chord {s:?} ends with a modifier; add the key to press, e.g. \"ctrl+c\""
+        ));
+    }
+    let key = parse_named_key(key_token)?;
+    Ok(KeyChord { modifiers, key })
+}
+
+/// One input primitive, recorded by the fake backend so tests assert
+/// exact sequences (plan section 7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    Move { x: i32, y: i32 },
+    Press(MouseButton),
+    Release(MouseButton),
+    Scroll { delta_x: i32, delta_y: i32 },
+    Type(String),
+    KeyDown(NamedKey),
+    KeyUp(NamedKey),
+}
+
+/// The one trait every input call goes through (plan section 7).
+/// Production code uses enigo 0.6.1 (decision note Phase 0); tests
+/// use a fake that records events. All calls are synchronous: they
+/// return after the backend has acknowledged the event, never after
+/// a fixed sleep (the #622 lesson).
+pub trait InputBackend: Send + Sync {
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String>;
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), String>;
+    /// Scroll by wheel clicks (15-degree rotations). Positive
+    /// `delta_y` scrolls down, positive `delta_x` scrolls right —
+    /// enigo's convention, kept as the tool contract.
+    fn scroll(&self, delta_x: i32, delta_y: i32) -> Result<(), String>;
+    fn type_text(&self, text: &str) -> Result<(), String>;
+    fn key(&self, key: NamedKey, pressed: bool) -> Result<(), String>;
+    fn pointer_location(&self) -> Result<(i32, i32), String>;
+}
+
+// Used only on platforms where enigo lacks the key variant
+// (macOS / Windows arms of enigo_key); also compiled in tests so
+// the exact message is pinned on every platform.
+#[cfg(any(test, not(all(unix, not(target_os = "macos")))))]
+fn key_unavailable(key: NamedKey) -> String {
+    format!("key {} is not available on this platform", key.as_str())
+}
+
+/// Map a named key to enigo's key. Letters and digits go through
+/// `Key::Unicode` (enigo's letter variants are Windows-only; the
+/// Unicode keysym is what makes `ctrl+c` work on X11). A few keys
+/// exist only on some platforms in enigo (F21-F32, Insert,
+/// PrintScreen, NumLock, ScrollLock, Pause, Menu — the macOS
+/// backend has the smallest set); those return an error instead
+/// of pressing the wrong key.
+fn enigo_key(key: NamedKey) -> Result<enigo::Key, String> {
+    use enigo::Key;
+    let mapped = match key {
+        NamedKey::Char(c) => Key::Unicode(c),
+        NamedKey::Modifier(Modifier::Control) => Key::Control,
+        NamedKey::Modifier(Modifier::Alt) => Key::Alt,
+        NamedKey::Modifier(Modifier::Shift) => Key::Shift,
+        NamedKey::Modifier(Modifier::Meta) => Key::Meta,
+        NamedKey::Return => Key::Return,
+        NamedKey::Tab => Key::Tab,
+        NamedKey::Escape => Key::Escape,
+        NamedKey::Space => Key::Space,
+        NamedKey::Backspace => Key::Backspace,
+        NamedKey::Delete => Key::Delete,
+        NamedKey::Insert => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::Insert
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+        NamedKey::Home => Key::Home,
+        NamedKey::End => Key::End,
+        NamedKey::PageUp => Key::PageUp,
+        NamedKey::PageDown => Key::PageDown,
+        NamedKey::Up => Key::UpArrow,
+        NamedKey::Down => Key::DownArrow,
+        NamedKey::Left => Key::LeftArrow,
+        NamedKey::Right => Key::RightArrow,
+        NamedKey::F(n) => match n {
+            1 => Key::F1,
+            2 => Key::F2,
+            3 => Key::F3,
+            4 => Key::F4,
+            5 => Key::F5,
+            6 => Key::F6,
+            7 => Key::F7,
+            8 => Key::F8,
+            9 => Key::F9,
+            10 => Key::F10,
+            11 => Key::F11,
+            12 => Key::F12,
+            13 => Key::F13,
+            14 => Key::F14,
+            15 => Key::F15,
+            16 => Key::F16,
+            17 => Key::F17,
+            18 => Key::F18,
+            19 => Key::F19,
+            20 => Key::F20,
+            #[cfg(not(target_os = "macos"))]
+            21 => Key::F21,
+            #[cfg(not(target_os = "macos"))]
+            22 => Key::F22,
+            #[cfg(not(target_os = "macos"))]
+            23 => Key::F23,
+            #[cfg(not(target_os = "macos"))]
+            24 => Key::F24,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            25 => Key::F25,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            26 => Key::F26,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            27 => Key::F27,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            28 => Key::F28,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            29 => Key::F29,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            30 => Key::F30,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            31 => Key::F31,
+            #[cfg(all(unix, not(target_os = "macos")))]
+            _ => Key::F32,
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            _ => return Err(key_unavailable(key)),
+        },
+        NamedKey::CapsLock => Key::CapsLock,
+        NamedKey::NumLock => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::Numlock
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+        NamedKey::ScrollLock => {
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                Key::ScrollLock
+            }
+            #[cfg(not(all(unix, not(target_os = "macos"))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+        NamedKey::Pause => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::Pause
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+        NamedKey::PrintScreen => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::PrintScr
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+        NamedKey::Menu => {
+            #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"))))]
+            {
+                Key::LMenu
+            }
+            #[cfg(not(any(target_os = "windows", all(unix, not(target_os = "macos")))))]
+            {
+                return Err(key_unavailable(key));
+            }
+        }
+    };
+    Ok(mapped)
+}
+
+fn input_unavailable(e: &enigo::NewConError) -> String {
+    match e {
+        enigo::NewConError::NoPermission => "computer input is not permitted by the OS: \
+            on macOS grant Accessibility in System Settings > Privacy & Security > \
+            Accessibility, then restart the agent"
+            .to_string(),
+        other => format!("computer input unavailable: {other}"),
+    }
+}
+
+/// enigo-backed input. One `Enigo` (one X connection on Linux) is
+/// held for the backend's lifetime: pointer position does not
+/// persist across X connections on the dev box's Xvfb (Phase 0), so
+/// move-then-click must share a connection. The connection opens
+/// lazily on first use; without a display the constructor fails
+/// cleanly and every call reports that error instead of pretending
+/// to have acted.
+pub struct EnigoInputBackend {
+    enigo: StdMutex<Option<enigo::Enigo>>,
+    settings: enigo::Settings,
+}
+
+impl Default for EnigoInputBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EnigoInputBackend {
+    pub fn new() -> Self {
+        Self::with_settings(enigo::Settings::default())
+    }
+
+    pub fn with_settings(settings: enigo::Settings) -> Self {
+        Self {
+            enigo: StdMutex::new(None),
+            settings,
+        }
+    }
+
+    fn with_enigo<T>(
+        &self,
+        f: impl FnOnce(&mut enigo::Enigo) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.enigo.lock().unwrap_or_else(|e| e.into_inner());
+        let enigo = lazy_init(&mut guard, || {
+            enigo::Enigo::new(&self.settings).map_err(|e| input_unavailable(&e))
+        })?;
+        f(enigo)
+    }
+}
+
+impl InputBackend for EnigoInputBackend {
+    fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+        use enigo::Mouse;
+        self.with_enigo(|e| {
+            e.move_mouse(x, y, enigo::Coordinate::Abs)
+                .map_err(|e| format!("move failed: {e}"))
+        })
+    }
+
+    fn button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
+        use enigo::Mouse;
+        let b = enigo_button(button);
+        let d = enigo_direction(pressed);
+        self.with_enigo(|e| e.button(b, d).map_err(|e| format!("button failed: {e}")))
+    }
+
+    fn scroll(&self, delta_x: i32, delta_y: i32) -> Result<(), String> {
+        use enigo::Mouse;
+        self.with_enigo(|e| {
+            for (delta, axis) in scroll_plan(delta_x, delta_y) {
+                e.scroll(delta, axis)
+                    .map_err(|e| format!("scroll failed: {e}"))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), String> {
+        use enigo::Keyboard;
+        self.with_enigo(|e| e.text(text).map_err(|e| format!("type failed: {e}")))
+    }
+
+    fn key(&self, key: NamedKey, pressed: bool) -> Result<(), String> {
+        use enigo::Keyboard;
+        let d = enigo_direction(pressed);
+        let k = enigo_key(key)?;
+        self.with_enigo(|e| e.key(k, d).map_err(|e| format!("key failed: {e}")))
+    }
+
+    fn pointer_location(&self) -> Result<(i32, i32), String> {
+        use enigo::Mouse;
+        self.with_enigo(|e| e.location().map_err(|e| format!("location failed: {e}")))
+    }
+}
+
+/// Construct-once lazy slot: `make` runs only while the slot is
+/// empty, and a failed construction leaves the slot empty so the
+/// next call retries (a display may appear later). Split out so
+/// the construct-once behaviour is unit-testable without a display.
+fn lazy_init<T>(
+    slot: &mut Option<T>,
+    make: impl FnOnce() -> Result<T, String>,
+) -> Result<&mut T, String> {
+    if slot.is_none() {
+        *slot = Some(make()?);
+    }
+    slot.as_mut()
+        .ok_or_else(|| "lazy initialization did not fill the slot".to_string())
+}
+
+fn enigo_button(button: MouseButton) -> enigo::Button {
+    match button {
+        MouseButton::Left => enigo::Button::Left,
+        MouseButton::Middle => enigo::Button::Middle,
+        MouseButton::Right => enigo::Button::Right,
+    }
+}
+
+fn enigo_direction(pressed: bool) -> enigo::Direction {
+    if pressed {
+        enigo::Direction::Press
+    } else {
+        enigo::Direction::Release
+    }
+}
+
+/// The enigo scroll calls for one (delta_x, delta_y): vertical
+/// first, then horizontal, skipping zero axes.
+fn scroll_plan(delta_x: i32, delta_y: i32) -> Vec<(i32, enigo::Axis)> {
+    let mut plan = Vec::new();
+    if delta_y != 0 {
+        plan.push((delta_y, enigo::Axis::Vertical));
+    }
+    if delta_x != 0 {
+        plan.push((delta_x, enigo::Axis::Horizontal));
+    }
+    plan
+}
+
+/// The input backend the tools use. enigo's Linux backend is x11rb
+/// (pure Rust), so unlike xcap it needs no musl stub: headless
+/// builds compile and fail cleanly at call time.
+pub fn default_input_backend() -> Arc<dyn InputBackend> {
+    Arc::new(EnigoInputBackend::new())
+}
+
+/// Union of all monitor rectangles: (min_x, min_y, max_x, max_y)
+/// with max exclusive. `None` when there are no monitors.
+pub fn desktop_bounds(monitors: &[MonitorInfo]) -> Option<(i32, i32, i32, i32)> {
+    let first = monitors.first()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x.saturating_add(first.width as i32);
+    let mut max_y = first.y.saturating_add(first.height as i32);
+    for m in &monitors[1..] {
+        min_x = min_x.min(m.x);
+        min_y = min_y.min(m.y);
+        max_x = max_x.max(m.x.saturating_add(m.width as i32));
+        max_y = max_y.max(m.y.saturating_add(m.height as i32));
+    }
+    Some((min_x, min_y, max_x, max_y))
+}
+
+pub fn point_in_bounds(bounds: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    let (min_x, min_y, max_x, max_y) = bounds;
+    x >= min_x && x < max_x && y >= min_y && y < max_y
+}
+
+// ---------------------------------------------------------------------------
+// Gate classification for input calls (plan section 6): the desktop
+// copy of the browser gate-mark flow. The gate classifies a call
+// from the focused window's title/app; the tool re-checks at
+// runtime and refuses when the live target needs an approval the
+// gate did not give. The backend exposes no element under the
+// cursor, so title/app is the only signal — every mutating call
+// still asks, and this heuristic only decides which specific
+// approval the ask carries.
+// ---------------------------------------------------------------------------
+
+/// What the gate approved for one (session, signature) pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComputerMark {
+    pub password: bool,
+    pub destructive: bool,
+    /// The focused window could not be classified: none was
+    /// focused, or its title could not be read. Such a target
+    /// needs its own approval like a password target; an allow
+    /// rule never auto-allows it (security review M1/M2).
+    pub unclassified: bool,
+    /// The focused window the gate classified. A password or
+    /// destructive approval covers that window only: if focus
+    /// moves before the input lands, the runtime re-check refuses
+    /// instead of letting approved text land in another window.
+    pub window_id: u32,
+}
+
+/// What the live target turned out to be at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ComputerRuntimeFlags {
+    pub password: bool,
+    pub destructive: bool,
+    pub unclassified: bool,
+}
+
+static GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// The newest gate mark per (session, tool), for the focus-change
+/// re-check: the signature-keyed map above cannot answer "what
+/// did the gate just approve" once focus has moved.
+static LAST_GATE_MARKS: std::sync::LazyLock<StdMutex<HashMap<(String, String), ComputerMark>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+static RUNTIME_FLAGS: std::sync::LazyLock<
+    StdMutex<HashMap<(String, String), ComputerRuntimeFlags>>,
+> = std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+static LAST_FOCUSED: std::sync::LazyLock<StdMutex<HashMap<String, WindowInfo>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn mark_signature(tool: &str, focused_id: u32) -> String {
+    format!("{tool}:{focused_id}")
+}
+
+/// Password-field hints in a window title or app name. Matched
+/// against the focused window only; typed text is never inspected.
+pub fn password_hint(text: &str) -> bool {
+    let l = text.to_lowercase();
+    [
+        "password",
+        "passcode",
+        "sign in",
+        "sign-in",
+        "signin",
+        "log in",
+        "log-in",
+        "login",
+        "credential",
+        "unlock",
+        "authentication",
+        "one-time code",
+        "verification code",
+        // Vietnamese login wording (security review L4).
+        "đăng nhập",
+        "mật khẩu",
+        "dang nhap",
+        "mat khau",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
+}
+
+pub fn flags_for_window(w: &WindowInfo) -> ComputerRuntimeFlags {
+    let text = format!("{} {}", w.title, w.app);
+    ComputerRuntimeFlags {
+        password: password_hint(&text),
+        destructive: crate::browser::text_hints_destructive(&text),
+        // An unreadable (empty) title blinds the password and
+        // destructive heuristics above, so the window counts as
+        // unclassified and needs its own approval (M2).
+        unclassified: w.title.trim().is_empty(),
+    }
+}
+
+/// Chords that close, quit or lock by themselves, whatever window
+/// they land in. They always need the destructive-action approval,
+/// even in a plain window (security review M4). Modifier matching
+/// is by subset: ctrl+shift+q still quits, so extra modifiers do
+/// not wash the classification off.
+pub fn chord_is_destructive(chord: &KeyChord) -> bool {
+    chord_is_destructive_on(chord, cfg!(target_os = "macos"))
+}
+
+/// Platform-parameterized core of [`chord_is_destructive`]: `macos`
+/// is a parameter instead of a direct `cfg!` so the macOS-only
+/// chords stay unit-testable on every CI platform.
+fn chord_is_destructive_on(chord: &KeyChord, macos: bool) -> bool {
+    let has = |m: Modifier| chord.modifiers.contains(&m);
+    match chord.key {
+        NamedKey::F(4) => has(Modifier::Alt),
+        NamedKey::Char(c) => match c.to_ascii_lowercase() {
+            // quit / close tab or window; on macOS the same
+            // actions are Cmd+Q / Cmd+W (Meta), not Ctrl+Q / Ctrl+W
+            'q' | 'w' => has(Modifier::Control) || (macos && has(Modifier::Meta)),
+            // lock screen (super+l)
+            'l' => has(Modifier::Meta),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Test seam: seed the audit cache with a focused window so gate
+/// tests can classify without a display.
+#[cfg(test)]
+pub(crate) fn seed_focused_window_for_test(session_key: &str, w: WindowInfo) {
+    record_last_focused(session_key, &w);
+}
+
+fn record_last_focused(session_key: &str, w: &WindowInfo) {
+    let mut cache = LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.insert(session_key.to_string(), w.clone());
+}
+
+/// The focused window for a session, for gate classification and
+/// audit. Reads live through the session when it exists and is not
+/// locked (the gate runs before the tool call, so it is free);
+/// otherwise falls back to the last window any computer call saw.
+pub fn focused_window_for(session_key: &str) -> Option<WindowInfo> {
+    let session = {
+        let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        sessions.get(session_key).cloned()
+    };
+    if let Some(session) = session
+        && let Ok(s) = session.try_lock()
+        && let Some(w) = s.focused_window()
+    {
+        return Some(w);
+    }
+    let cache = LAST_FOCUSED.lock().unwrap_or_else(|e| e.into_inner());
+    cache.get(session_key).cloned()
+}
+
+/// Short label of the focused window for audit lines. Never
+/// includes typed text.
+pub fn focused_window_label(session_key: &str) -> String {
+    match focused_window_for(session_key) {
+        Some(w) => window_label(&w),
+        None => "unknown".to_string(),
+    }
+}
+
+/// The audit line for one performed input call (plan section 6).
+/// Split from the `eprintln!` so the exact format is unit-testable.
+fn audit_line(tool: &str, detail: &str, focused: Option<&WindowInfo>, shot: &ShotInfo) -> String {
+    format!(
+        "computer input: tool={tool} {detail} window={} shot={}",
+        focused
+            .map(window_label)
+            .unwrap_or_else(|| "unknown".to_string()),
+        shot.path.display()
+    )
+}
+
+fn window_label(w: &WindowInfo) -> String {
+    let title = w.title.replace(['\n', '\r'], " ");
+    format!("\"{title}\" ({})", w.app)
+}
+
+fn record_gate_mark(session_key: &str, signature: &str, mark: ComputerMark) {
+    let mut marks = GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks.insert((session_key.to_string(), signature.to_string()), mark);
+}
+
+fn record_last_gate_mark(session_key: &str, tool_name: &str, mark: ComputerMark) {
+    let mut marks = LAST_GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks.insert((session_key.to_string(), tool_name.to_string()), mark);
+}
+
+fn last_gate_mark(session_key: &str, tool_name: &str) -> Option<ComputerMark> {
+    let marks = LAST_GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks
+        .get(&(session_key.to_string(), tool_name.to_string()))
+        .copied()
+}
+
+fn gate_mark_for(session_key: &str, signature: &str) -> ComputerMark {
+    let marks = GATE_MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    marks
+        .get(&(session_key.to_string(), signature.to_string()))
+        .copied()
+        .unwrap_or_default()
+}
+
+fn record_runtime_flags(session_key: &str, signature: &str, flags: ComputerRuntimeFlags) {
+    let mut all = RUNTIME_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    all.insert((session_key.to_string(), signature.to_string()), flags);
+}
+
+fn runtime_flags_for(session_key: &str, signature: &str) -> Option<ComputerRuntimeFlags> {
+    let all = RUNTIME_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(&(session_key.to_string(), signature.to_string()))
+        .copied()
+}
+
+/// Gate-time classification of one input call (plan section 6).
+/// Uses the focused window's title/app plus any runtime flags an
+/// earlier refusal recorded for the same target signature. Writes
+/// the mark for the runtime re-check and returns it.
+pub(crate) fn classify_computer_call(
+    tool_name: &str,
+    session_key: &str,
+    chord: Option<&KeyChord>,
+) -> ComputerMark {
+    let focused = focused_window_for(session_key);
+    let fid = focused.as_ref().map(|w| w.id).unwrap_or(0);
+    let sig = mark_signature(tool_name, fid);
+    let mut mark = ComputerMark {
+        window_id: fid,
+        ..ComputerMark::default()
+    };
+    match &focused {
+        Some(w) => {
+            let f = flags_for_window(w);
+            mark.password = f.password;
+            mark.destructive = f.destructive;
+            mark.unclassified = f.unclassified;
+        }
+        // No focused window known: the target cannot be
+        // classified, so it needs its own approval instead of
+        // passing on an allow rule (M1, fail-closed).
+        None => mark.unclassified = true,
+    }
+    if let Some(f) = runtime_flags_for(session_key, &sig) {
+        mark.password |= f.password;
+        mark.destructive |= f.destructive;
+        mark.unclassified |= f.unclassified;
+    }
+    if let Some(c) = chord
+        && chord_is_destructive(c)
+    {
+        mark.destructive = true;
+    }
+    record_gate_mark(session_key, &sig, mark);
+    record_last_gate_mark(session_key, tool_name, mark);
+    mark
+}
+
+/// Runtime re-check (plan section 6): the live focused window says
+/// what the action really targets. When it hints at a password
+/// field or a destructive action and the gate did not mark this
+/// target as such, refuse and record the real flags, so the next
+/// gate evaluation classifies it correctly and asks the user for
+/// that specific action.
+pub(crate) fn check_computer_gate_mark(
+    session_key: &str,
+    tool_name: &str,
+    focused: Option<&WindowInfo>,
+) -> Result<(), String> {
+    let fid = focused.map(|w| w.id).unwrap_or(0);
+    let sig = mark_signature(tool_name, fid);
+    let runtime = focused.map(flags_for_window).unwrap_or_default();
+    // Focus-change guard: a password or destructive approval
+    // covers the window the gate classified. If focus moved (or
+    // vanished) before the input lands, refuse — approved text
+    // must not land in a different window than the one approved.
+    if let Some(gm) = last_gate_mark(session_key, tool_name)
+        && (gm.password || gm.destructive)
+        && gm.window_id != fid
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        let now = if fid == 0 {
+            "no window".to_string()
+        } else {
+            format!("window {fid}")
+        };
+        return Err(format!(
+            "refused: the focused window changed since approval (approved window {}, now {now}). The approval covered a password or destructive target in the earlier window; ask the user to approve again for the current window, then retry the same call.",
+            gm.window_id
+        ));
+    }
+    // Vanish guard: the gate classified a real window, but no
+    // window is focused now. Input would land on an unknown
+    // target, so refuse instead of failing open (M1).
+    if fid == 0
+        && let Some(gm) = last_gate_mark(session_key, tool_name)
+        && gm.window_id != 0
+    {
+        record_runtime_flags(session_key, &sig, runtime);
+        return Err(format!(
+            "refused: no window is focused now, but the gate classified window {}. Input on an unknown target is refused; focus the target window, ask the user to approve again, then retry the same call.",
+            gm.window_id
+        ));
+    }
+    if !runtime.password && !runtime.destructive && !runtime.unclassified {
+        return Ok(());
+    }
+    let mark = gate_mark_for(session_key, &sig);
+    let mut missing: Vec<&str> = Vec::new();
+    if runtime.password && !mark.password {
+        missing.push("a separate approval for a password field");
+    }
+    if runtime.destructive && !mark.destructive {
+        missing.push("a separate approval for a destructive action");
+    }
+    if runtime.unclassified && !mark.unclassified {
+        missing
+            .push("a separate approval for an unclassified window (its title could not be read)");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    record_runtime_flags(session_key, &sig, runtime);
+    Err(format!(
+        "refused: this action needs {} first. The permission gate did not approve this specific action (its mark is missing or stale). Ask the user to approve it, then retry the same call.",
+        missing.join(", ")
+    ))
+}
+
 /// Downscale `img` so its long edge is at most `max_edge` (Lanczos3).
 /// Images already at or below the cap, and `max_edge == 0`, are
 /// returned untouched; never upscales.
@@ -365,25 +1315,53 @@ pub enum ScreenshotTarget {
     },
 }
 
+/// The newest screenshot a session saved. Input tools report it
+/// so coordinates always name the screenshot they refer to (plan
+/// Phase 2: a stale screenshot cannot silently mis-click).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShotInfo {
+    pub path: PathBuf,
+    /// Saved image size (after the downscale cap).
+    pub width: u32,
+    pub height: u32,
+    /// Size the backend captured, before downscaling. Input
+    /// coordinates are absolute desktop pixels, so a caller
+    /// grounding on the saved image scales by
+    /// captured/saved on each axis.
+    pub captured_width: u32,
+    pub captured_height: u32,
+    pub n: u32,
+    /// When the shot was taken, so input results can state the
+    /// screenshot's age (plan risk 4: a stale screenshot must not
+    /// silently mis-click).
+    pub captured_at: std::time::Instant,
+}
+
 /// One desktop session, mirroring `BrowserSession`: one session per
-/// agent run, lazy start (the backend needs no process — xcap is a
-/// library), artifacts written under the session work dir.
+/// agent run, lazy start (the backends need no process — xcap and
+/// enigo are libraries), artifacts written under the session work
+/// dir.
 pub struct ComputerSession {
     work_dir: PathBuf,
     shot_count: u32,
     backend: Arc<dyn ScreenBackend>,
+    input: Arc<dyn InputBackend>,
     session_key: String,
-    /// Last screenshot (path, width, height). Phase 2 reads this to bind
-    /// input coordinates to the screenshot they refer to.
-    last_shot: Option<(PathBuf, u32, u32)>,
+    last_shot: Option<ShotInfo>,
 }
 
 impl ComputerSession {
-    pub fn new(session_key: String, work_dir: PathBuf, backend: Arc<dyn ScreenBackend>) -> Self {
+    pub fn new(
+        session_key: String,
+        work_dir: PathBuf,
+        backend: Arc<dyn ScreenBackend>,
+        input: Arc<dyn InputBackend>,
+    ) -> Self {
         Self {
             work_dir,
             shot_count: 0,
             backend,
+            input,
             session_key,
             last_shot: None,
         }
@@ -393,7 +1371,7 @@ impl ComputerSession {
         &self.session_key
     }
 
-    pub fn last_shot(&self) -> Option<&(PathBuf, u32, u32)> {
+    pub fn last_shot(&self) -> Option<&ShotInfo> {
         self.last_shot.as_ref()
     }
 
@@ -421,6 +1399,7 @@ impl ComputerSession {
                 height,
             } => self.backend.capture_region(x, y, width, height)?,
         };
+        let (captured_width, captured_height) = img.dimensions();
         let img = downscale_to_max_edge(img, DEFAULT_MAX_EDGE);
         let (width, height) = img.dimensions();
         let bytes = encode_png(&img)?;
@@ -431,12 +1410,393 @@ impl ComputerSession {
             .work_dir
             .join(format!("computer-screenshot-{}.png", self.shot_count));
         std::fs::write(&path, &bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
-        self.last_shot = Some((path.clone(), width, height));
+        self.last_shot = Some(ShotInfo {
+            path: path.clone(),
+            width,
+            height,
+            captured_width,
+            captured_height,
+            n: self.shot_count,
+            captured_at: std::time::Instant::now(),
+        });
         Ok((path, bytes.len() as u64, width, height))
     }
 
     pub fn list_windows(&self) -> Result<Vec<WindowInfo>, String> {
         self.backend.windows()
+    }
+
+    /// The focused window right now, or `None` when the backend
+    /// cannot list windows or none is focused. Updates the audit
+    /// cache the permission gate reads.
+    pub fn focused_window(&self) -> Option<WindowInfo> {
+        let w = self
+            .backend
+            .windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.focused)?;
+        record_last_focused(&self.session_key, &w);
+        Some(w)
+    }
+
+    /// The screenshot input coordinates refer to: the last one the
+    /// session took, or a fresh full-screen shot when there is
+    /// none, so a call never acts on coordinates with no named
+    /// screenshot behind them.
+    fn ensure_shot(&mut self) -> Result<ShotInfo, String> {
+        if self.last_shot.is_none() {
+            self.screenshot(ScreenshotTarget::FullScreen { monitor: None })?;
+        }
+        self.last_shot
+            .clone()
+            .ok_or_else(|| "screenshot did not record a shot".to_string())
+    }
+
+    fn shot_reference(shot: &ShotInfo) -> String {
+        format!(
+            "coordinates refer to {} ({}x{} image, captured at {}x{}, taken {}s ago; pass absolute desktop pixels)",
+            shot.path.display(),
+            shot.width,
+            shot.height,
+            shot.captured_width,
+            shot.captured_height,
+            shot.captured_at.elapsed().as_secs()
+        )
+    }
+
+    fn focused_reference(focused: Option<&WindowInfo>) -> String {
+        match focused {
+            Some(w) => format!("focused window {}", window_label(w)),
+            None => "focused window unknown".to_string(),
+        }
+    }
+
+    /// Audit line for one performed input call (plan section 6):
+    /// tool, coordinates or character count, target window,
+    /// screenshot. Typed text is never logged.
+    fn audit_input(
+        &self,
+        tool: &str,
+        detail: &str,
+        focused: Option<&WindowInfo>,
+        shot: &ShotInfo,
+    ) -> String {
+        let line = audit_line(tool, detail, focused, shot);
+        eprintln!("{line}");
+        line
+    }
+
+    /// Audit a failed input attempt (plan section 6: every
+    /// mutating call is logged). A backend error can leave
+    /// partial input behind — half-typed text, a press without
+    /// its release — so the attempt is logged with its outcome
+    /// instead of vanishing.
+    fn audit_input_error(
+        &self,
+        tool: &str,
+        detail: &str,
+        focused: Option<&WindowInfo>,
+        shot: &ShotInfo,
+    ) -> String {
+        self.audit_input(tool, &format!("{detail} outcome=error"), focused, shot)
+    }
+
+    /// Post-input focus re-read (security review M3): focus can
+    /// move between the pre-flight check and the input landing (a
+    /// popup steals focus, the user alt-tabs). The input cannot be
+    /// taken back, but the result must say so instead of silently
+    /// claiming the input landed in the window the gate
+    /// classified. Returns the warning text and the window focus
+    /// moved to.
+    fn focus_change_note(
+        &self,
+        before: Option<&WindowInfo>,
+    ) -> Option<(String, Option<WindowInfo>)> {
+        let before = before?;
+        let after = self.focused_window();
+        match &after {
+            Some(a) if a.id == before.id => None,
+            Some(a) => Some((
+                format!(
+                    "focus changed after input: was window {}, now window {}",
+                    before.id, a.id
+                ),
+                after,
+            )),
+            None => Some((
+                format!(
+                    "focus changed after input: was window {}, now no window is focused",
+                    before.id
+                ),
+                after,
+            )),
+        }
+    }
+
+    /// Append the post-input focus warning (M3) to a successful
+    /// result, auditing the change against the window focus
+    /// moved to.
+    fn with_focus_change_note(
+        &self,
+        tool: &str,
+        detail: &str,
+        before: Option<&WindowInfo>,
+        shot: &ShotInfo,
+        mut out: String,
+    ) -> String {
+        if let Some((note, after)) = self.focus_change_note(before) {
+            self.audit_input(
+                tool,
+                &format!("{detail} outcome=focus_changed_after_input"),
+                after.as_ref(),
+                shot,
+            );
+            out.push_str(&format!("; warning: {note}"));
+        }
+        out
+    }
+
+    /// Shared pre-flight for coordinate input: validate the point
+    /// against the live desktop bounds, bind the call to a
+    /// screenshot, and run the gate-mark re-check against the live
+    /// focused window. Nothing touches the input backend before
+    /// all three pass.
+    fn prepare_input(
+        &mut self,
+        tool: &str,
+        x: i32,
+        y: i32,
+    ) -> Result<(ShotInfo, Option<WindowInfo>), String> {
+        let monitors = self.backend.monitors()?;
+        let bounds = desktop_bounds(&monitors).ok_or_else(|| "no monitors found".to_string())?;
+        if !point_in_bounds(bounds, x, y) {
+            return Err(format!(
+                "coordinates ({x}, {y}) are outside the desktop bounds ({}, {})..({}, {})",
+                bounds.0, bounds.1, bounds.2, bounds.3
+            ));
+        }
+        let shot = self.ensure_shot()?;
+        let focused = self.focused_window();
+        check_computer_gate_mark(&self.session_key, tool, focused.as_ref())?;
+        Ok((shot, focused))
+    }
+
+    /// Pre-flight for keyboard input, which has no coordinates:
+    /// bind to a screenshot and re-check the gate mark against the
+    /// live focused window the keys will land in.
+    fn prepare_input_no_coords(
+        &mut self,
+        tool: &str,
+    ) -> Result<(ShotInfo, Option<WindowInfo>), String> {
+        self.prepare_keyboard(tool, None)
+    }
+
+    /// Keyboard pre-flight with an optional target window (plan
+    /// Phase 2: `computer_type` takes an optional target window).
+    /// The target is a binding, not a focus request: typing fails
+    /// unless that window is the focused one right now, so text
+    /// cannot land in a different app than the one named. Focusing
+    /// a window is Phase 3 (`computer_focus`).
+    fn prepare_keyboard(
+        &mut self,
+        tool: &str,
+        target_window: Option<u32>,
+    ) -> Result<(ShotInfo, Option<WindowInfo>), String> {
+        let shot = self.ensure_shot()?;
+        let focused = self.focused_window();
+        if let Some(id) = target_window {
+            match &focused {
+                Some(w) if w.id == id => {}
+                Some(w) => {
+                    return Err(format!(
+                        "window {id} is not focused (window {} is focused); click the target window first",
+                        w.id
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "window {id} is not focused (no window is focused); click the target window first"
+                    ));
+                }
+            }
+        }
+        check_computer_gate_mark(&self.session_key, tool, focused.as_ref())?;
+        Ok((shot, focused))
+    }
+
+    pub fn move_pointer(&mut self, x: i32, y: i32) -> Result<String, String> {
+        let (shot, focused) = self.prepare_input(COMPUTER_MOVE, x, y)?;
+        if let Err(e) = self.input.move_to(x, y) {
+            self.audit_input_error(
+                COMPUTER_MOVE,
+                &format!("x={x} y={y}"),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
+        let detail = format!("x={x} y={y}");
+        self.audit_input(COMPUTER_MOVE, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
+            COMPUTER_MOVE,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "moved pointer to ({x}, {y}); {}; {}",
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
+        ))
+    }
+
+    pub fn click(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        count: u32,
+    ) -> Result<String, String> {
+        let (shot, focused) = self.prepare_input(COMPUTER_CLICK, x, y)?;
+        let detail = format!("x={x} y={y} button={} count={count}", button.as_str());
+        let attempt = (|| -> Result<(), String> {
+            self.input.move_to(x, y)?;
+            for _ in 0..count {
+                self.input.button(button, true)?;
+                if let Err(e) = self.input.button(button, false) {
+                    // A failed release can leave the button stuck
+                    // down; retry the release once before giving up.
+                    self.input
+                        .button(button, false)
+                        .map_err(|e2| format!("{e}; release retry also failed: {e2}"))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(e) = attempt {
+            self.audit_input_error(COMPUTER_CLICK, &detail, focused.as_ref(), &shot);
+            return Err(e);
+        }
+        self.audit_input(COMPUTER_CLICK, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
+            COMPUTER_CLICK,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "clicked {} x{count} at ({x}, {y}); {}; {}",
+                button.as_str(),
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
+        ))
+    }
+
+    pub fn scroll(&mut self, x: i32, y: i32, delta_x: i32, delta_y: i32) -> Result<String, String> {
+        let (shot, focused) = self.prepare_input(COMPUTER_SCROLL, x, y)?;
+        let detail = format!("x={x} y={y} delta_x={delta_x} delta_y={delta_y}");
+        let attempt = (|| -> Result<(), String> {
+            self.input.move_to(x, y)?;
+            self.input.scroll(delta_x, delta_y)
+        })();
+        if let Err(e) = attempt {
+            self.audit_input_error(COMPUTER_SCROLL, &detail, focused.as_ref(), &shot);
+            return Err(e);
+        }
+        self.audit_input(COMPUTER_SCROLL, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
+            COMPUTER_SCROLL,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "scrolled ({delta_x}, {delta_y}) wheel clicks at ({x}, {y}); {}; {}",
+                Self::shot_reference(&shot),
+                Self::focused_reference(focused.as_ref())
+            ),
+        ))
+    }
+
+    pub fn type_text(&mut self, text: &str, target_window: Option<u32>) -> Result<String, String> {
+        let (shot, focused) = self.prepare_keyboard(COMPUTER_TYPE, target_window)?;
+        let chars = text.chars().count();
+        if let Err(e) = self.input.type_text(text) {
+            self.audit_input_error(
+                COMPUTER_TYPE,
+                &format!("chars={chars}"),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
+        let detail = format!("chars={chars}");
+        self.audit_input(COMPUTER_TYPE, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
+            COMPUTER_TYPE,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "typed {chars} characters into {}; {}",
+                Self::focused_reference(focused.as_ref()),
+                Self::shot_reference(&shot)
+            ),
+        ))
+    }
+
+    pub fn press_key(&mut self, chord: &KeyChord) -> Result<String, String> {
+        let (shot, focused) = self.prepare_input_no_coords(COMPUTER_KEY)?;
+        let mut pressed: Vec<Modifier> = Vec::new();
+        let mut result: Result<(), String> = Ok(());
+        for m in &chord.modifiers {
+            match self.input.key(NamedKey::Modifier(*m), true) {
+                Ok(()) => pressed.push(*m),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        if result.is_ok() {
+            result = self.input.key(chord.key, true).and_then(|()| {
+                self.input.key(chord.key, false).or_else(|e| {
+                    // A failed release can leave the key stuck
+                    // down; retry the release once before giving up.
+                    self.input
+                        .key(chord.key, false)
+                        .map_err(|e2| format!("{e}; release retry also failed: {e2}"))
+                })
+            });
+        }
+        // Release every modifier that went down, even when the key
+        // press failed: a stuck modifier would poison later input.
+        for m in pressed.iter().rev() {
+            let _ = self.input.key(NamedKey::Modifier(*m), false);
+        }
+        if let Err(e) = result {
+            self.audit_input_error(
+                COMPUTER_KEY,
+                &format!("key={}", chord.describe()),
+                focused.as_ref(),
+                &shot,
+            );
+            return Err(e);
+        }
+        let detail = format!("key={}", chord.describe());
+        self.audit_input(COMPUTER_KEY, &detail, focused.as_ref(), &shot);
+        Ok(self.with_focus_change_note(
+            COMPUTER_KEY,
+            &detail,
+            focused.as_ref(),
+            &shot,
+            format!(
+                "pressed {} in {}; {}",
+                chord.describe(),
+                Self::focused_reference(focused.as_ref()),
+                Self::shot_reference(&shot)
+            ),
+        ))
     }
 
     fn primary_monitor_index(&self) -> Result<usize, String> {
@@ -465,7 +1825,12 @@ pub fn session_for(ctx: &ToolContext) -> Result<Arc<tokio::sync::Mutex<ComputerS
         }
     }
     let work_dir = ctx.session_dir.clone().unwrap_or_else(std::env::temp_dir);
-    let session = ComputerSession::new(key.clone(), work_dir, default_backend());
+    let session = ComputerSession::new(
+        key.clone(),
+        work_dir,
+        default_backend(),
+        default_input_backend(),
+    );
     let arc = Arc::new(tokio::sync::Mutex::new(session));
     {
         let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -660,6 +2025,373 @@ impl Tool for ComputerWindowsTool {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Input argument parsing (Phase 2). Pure functions: every rejection
+// happens before the session or the backend is touched.
+// ---------------------------------------------------------------------------
+
+fn arg_coord(args: &Value, key: &str) -> Result<i32, String> {
+    let v = arg_i64(args, key).ok_or_else(|| format!("{key} must be an integer"))?;
+    i32::try_from(v).map_err(|_| format!("{key} {v} does not fit in i32"))
+}
+
+pub struct MoveArgs {
+    pub x: i32,
+    pub y: i32,
+}
+
+pub struct ClickArgs {
+    pub x: i32,
+    pub y: i32,
+    pub button: MouseButton,
+    pub count: u32,
+}
+
+pub struct ScrollArgs {
+    pub x: i32,
+    pub y: i32,
+    pub delta_x: i32,
+    pub delta_y: i32,
+}
+
+pub struct TypeArgs {
+    pub text: String,
+    pub window_id: Option<u32>,
+}
+
+pub struct KeyArgs {
+    pub chord: KeyChord,
+}
+
+fn parse_move_args(args: &Value) -> Result<MoveArgs, String> {
+    Ok(MoveArgs {
+        x: arg_coord(args, "x")?,
+        y: arg_coord(args, "y")?,
+    })
+}
+
+fn parse_click_args(args: &Value) -> Result<ClickArgs, String> {
+    let button = match args.get("button") {
+        None => MouseButton::Left,
+        Some(v) => parse_mouse_button(
+            v.as_str()
+                .ok_or_else(|| "button must be a string".to_string())?,
+        )?,
+    };
+    let count = match args.get("count") {
+        None => 1,
+        Some(v) => {
+            let c = v
+                .as_u64()
+                .ok_or_else(|| "count must be an integer".to_string())?;
+            let c = u32::try_from(c).map_err(|_| format!("count {c} does not fit in u32"))?;
+            if !(1..=3).contains(&c) {
+                return Err(format!("count must be between 1 and 3, got {c}"));
+            }
+            c
+        }
+    };
+    Ok(ClickArgs {
+        x: arg_coord(args, "x")?,
+        y: arg_coord(args, "y")?,
+        button,
+        count,
+    })
+}
+
+fn parse_scroll_args(args: &Value) -> Result<ScrollArgs, String> {
+    let delta = |key: &str| -> Result<i32, String> {
+        let v = match args.get(key) {
+            None => 0,
+            Some(v) => v
+                .as_i64()
+                .ok_or_else(|| format!("{key} must be an integer"))?,
+        };
+        let v = i32::try_from(v).map_err(|_| format!("{key} {v} does not fit in i32"))?;
+        if !(-100..=100).contains(&v) {
+            return Err(format!("{key} must be between -100 and 100, got {v}"));
+        }
+        Ok(v)
+    };
+    let delta_x = delta("delta_x")?;
+    let delta_y = delta("delta_y")?;
+    if delta_x == 0 && delta_y == 0 {
+        return Err("delta_x and delta_y must not both be 0".to_string());
+    }
+    Ok(ScrollArgs {
+        x: arg_coord(args, "x")?,
+        y: arg_coord(args, "y")?,
+        delta_x,
+        delta_y,
+    })
+}
+
+/// Longest text one computer_type call may type. Typing is
+/// per-keystroke input with no timeout at this layer, so an
+/// unbounded text would hold the desktop for as long as it takes
+/// to type (security review L2).
+pub const MAX_TYPE_CHARS: usize = 10_000;
+
+fn parse_type_args(args: &Value) -> Result<TypeArgs, String> {
+    let text = args
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "text must be a string".to_string())?;
+    if text.is_empty() {
+        return Err("text must not be empty".to_string());
+    }
+    if text.contains('\0') {
+        return Err("text must not contain NUL bytes".to_string());
+    }
+    if text.chars().count() > MAX_TYPE_CHARS {
+        return Err(format!(
+            "text must be at most {MAX_TYPE_CHARS} characters; split longer text into several computer_type calls"
+        ));
+    }
+    let window_id = match args.get("window_id") {
+        None => None,
+        Some(v) => {
+            let id = v
+                .as_u64()
+                .ok_or_else(|| "window_id must be an integer".to_string())?;
+            let id =
+                u32::try_from(id).map_err(|_| format!("window_id {id} does not fit in u32"))?;
+            if id == 0 {
+                return Err("window_id must be a window id from computer_windows".to_string());
+            }
+            Some(id)
+        }
+    };
+    Ok(TypeArgs {
+        text: text.to_string(),
+        window_id,
+    })
+}
+
+fn parse_key_args(args: &Value) -> Result<KeyArgs, String> {
+    let key = args
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "key must be a string".to_string())?;
+    Ok(KeyArgs {
+        chord: parse_key_chord(key)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The five input tools (Phase 2). All mutating: the permission gate
+// asks on every call in every mode (permissions.rs 2c), and each
+// call re-checks its gate mark against the live focused window.
+// ---------------------------------------------------------------------------
+
+pub struct ComputerMoveTool;
+
+#[async_trait]
+impl Tool for ComputerMoveTool {
+    fn name(&self) -> &str {
+        COMPUTER_MOVE
+    }
+    fn description(&self) -> &str {
+        "Move the mouse pointer to absolute screen coordinates (x, y). Mutating: always asks for approval."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Absolute screen x in pixels"},
+                "y": {"type": "integer", "description": "Absolute screen y in pixels"}
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let a = match parse_move_args(&args) {
+            Ok(a) => a,
+            Err(e) => return tool_err(COMPUTER_MOVE, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_MOVE, e),
+        };
+        let mut s = session.lock().await;
+        match s.move_pointer(a.x, a.y) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_MOVE, e),
+        }
+    }
+}
+
+pub struct ComputerClickTool;
+
+#[async_trait]
+impl Tool for ComputerClickTool {
+    fn name(&self) -> &str {
+        COMPUTER_CLICK
+    }
+    fn description(&self) -> &str {
+        "Click the mouse at absolute screen coordinates (x, y); button (left/middle/right) and count optional. Always asks."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Absolute screen x in pixels"},
+                "y": {"type": "integer", "description": "Absolute screen y in pixels"},
+                "button": {"type": "string", "description": "left (default), middle or right"},
+                "count": {"type": "integer", "description": "Click count, 1-3 (default 1)"}
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let a = match parse_click_args(&args) {
+            Ok(a) => a,
+            Err(e) => return tool_err(COMPUTER_CLICK, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_CLICK, e),
+        };
+        let mut s = session.lock().await;
+        match s.click(a.x, a.y, a.button, a.count) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_CLICK, e),
+        }
+    }
+}
+
+pub struct ComputerScrollTool;
+
+#[async_trait]
+impl Tool for ComputerScrollTool {
+    fn name(&self) -> &str {
+        COMPUTER_SCROLL
+    }
+    fn description(&self) -> &str {
+        "Scroll the mouse wheel at (x, y) by delta_x/delta_y wheel clicks (positive delta_y scrolls down). Always asks."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "x": {"type": "integer", "description": "Absolute screen x in pixels"},
+                "y": {"type": "integer", "description": "Absolute screen y in pixels"},
+                "delta_x": {"type": "integer", "description": "Horizontal wheel clicks, -100..100 (default 0); positive scrolls right"},
+                "delta_y": {"type": "integer", "description": "Vertical wheel clicks, -100..100 (default 0); positive scrolls down"}
+            },
+            "required": ["x", "y"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let a = match parse_scroll_args(&args) {
+            Ok(a) => a,
+            Err(e) => return tool_err(COMPUTER_SCROLL, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_SCROLL, e),
+        };
+        let mut s = session.lock().await;
+        match s.scroll(a.x, a.y, a.delta_x, a.delta_y) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_SCROLL, e),
+        }
+    }
+}
+
+pub struct ComputerTypeTool;
+
+#[async_trait]
+impl Tool for ComputerTypeTool {
+    fn name(&self) -> &str {
+        COMPUTER_TYPE
+    }
+    fn description(&self) -> &str {
+        "Type text verbatim into the focused window. Always asks; passwords need a separate approval."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": "Text to type into the focused window, verbatim"},
+                "window_id": {"type": "integer", "description": "Optional target window id from computer_windows; typing fails if it is not focused"}
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let a = match parse_type_args(&args) {
+            Ok(a) => a,
+            Err(e) => return tool_err(COMPUTER_TYPE, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_TYPE, e),
+        };
+        let mut s = session.lock().await;
+        match s.type_text(&a.text, a.window_id) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_TYPE, e),
+        }
+    }
+}
+
+pub struct ComputerKeyTool;
+
+#[async_trait]
+impl Tool for ComputerKeyTool {
+    fn name(&self) -> &str {
+        COMPUTER_KEY
+    }
+    fn description(&self) -> &str {
+        "Press a key or chord (ctrl+c, alt+tab, enter, f5) in the focused window. Always asks for approval."
+    }
+    fn parameters_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "key": {"type": "string", "description": "Key or chord: modifiers ctrl/alt/shift/meta joined with '+' to a named key or single character"}
+            },
+            "required": ["key"],
+            "additionalProperties": false
+        })
+    }
+    fn is_read_only(&self) -> bool {
+        false
+    }
+    async fn call(&self, args: Value, ctx: &ToolContext) -> ToolOutput {
+        let a = match parse_key_args(&args) {
+            Ok(a) => a,
+            Err(e) => return tool_err(COMPUTER_KEY, e),
+        };
+        let session = match session_for(ctx) {
+            Ok(s) => s,
+            Err(e) => return tool_err(COMPUTER_KEY, e),
+        };
+        let mut s = session.lock().await;
+        match s.press_key(&a.chord) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => tool_err(COMPUTER_KEY, e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -717,6 +2449,11 @@ mod tests {
         image: RgbaImage,
         windows: Vec<WindowInfo>,
         monitors: Vec<MonitorInfo>,
+        /// Focus-switch scripting for the M3 post-input re-read:
+        /// after `after_calls` windows() calls, later calls return
+        /// the switched list (a popup stealing focus mid-call).
+        windows_calls: std::sync::atomic::AtomicUsize,
+        windows_switch: Option<(usize, Vec<WindowInfo>)>,
     }
 
     impl FakeScreenBackend {
@@ -725,6 +2462,22 @@ mod tests {
                 image,
                 windows,
                 monitors: canned_monitors(),
+                windows_calls: std::sync::atomic::AtomicUsize::new(0),
+                windows_switch: None,
+            }
+        }
+
+        fn switching(
+            windows: Vec<WindowInfo>,
+            after_calls: usize,
+            switched: Vec<WindowInfo>,
+        ) -> Self {
+            Self {
+                image: RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])),
+                windows,
+                monitors: canned_monitors(),
+                windows_calls: std::sync::atomic::AtomicUsize::new(0),
+                windows_switch: Some((after_calls, switched)),
             }
         }
 
@@ -779,6 +2532,15 @@ mod tests {
             }
         }
         fn windows(&self) -> Result<Vec<WindowInfo>, String> {
+            let n = self
+                .windows_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if let Some((after_calls, switched)) = &self.windows_switch
+                && n > *after_calls
+            {
+                return Ok(switched.clone());
+            }
             Ok(self.windows.clone())
         }
     }
@@ -788,8 +2550,21 @@ mod tests {
     }
 
     fn fake_session_with(backend: FakeScreenBackend, name: &str) -> (ComputerSession, PathBuf) {
+        fake_session_full(backend, FakeInputBackend::default(), name)
+    }
+
+    fn fake_session_full(
+        backend: FakeScreenBackend,
+        input: FakeInputBackend,
+        name: &str,
+    ) -> (ComputerSession, PathBuf) {
         let dir = tmpdir(name);
-        let s = ComputerSession::new(format!("fake-{name}"), dir.clone(), Arc::new(backend));
+        let s = ComputerSession::new(
+            format!("fake-{name}"),
+            dir.clone(),
+            Arc::new(backend),
+            Arc::new(input),
+        );
         (s, dir)
     }
 
@@ -824,11 +2599,13 @@ mod tests {
             path2.file_name().unwrap().to_string_lossy(),
             "computer-screenshot-2.png"
         );
-        assert_eq!(
-            s.last_shot(),
-            Some(&(path2.clone(), 1, 1)),
-            "last_shot records the newest screenshot for Phase 2"
-        );
+        let last = s
+            .last_shot()
+            .expect("last_shot records the newest screenshot");
+        assert_eq!(last.path, path2);
+        assert_eq!((last.width, last.height), (1, 1));
+        assert_eq!((last.captured_width, last.captured_height), (1, 1));
+        assert_eq!(last.n, 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1209,8 +2986,12 @@ mod tests {
             ],
         };
         let dir = tmpdir("primary-pick");
-        let mut s =
-            ComputerSession::new("primary-pick".to_string(), dir.clone(), Arc::new(backend));
+        let mut s = ComputerSession::new(
+            "primary-pick".to_string(),
+            dir.clone(),
+            Arc::new(backend),
+            Arc::new(FakeInputBackend::default()),
+        );
         let (_path, _size, w, _h) = s
             .screenshot(ScreenshotTarget::FullScreen { monitor: None })
             .expect("primary screenshot");
@@ -1225,6 +3006,7 @@ mod tests {
             Arc::new(PrimaryFakeBackend {
                 monitors: Vec::new(),
             }),
+            Arc::new(FakeInputBackend::default()),
         );
         let err = s
             .screenshot(ScreenshotTarget::FullScreen { monitor: None })
@@ -1293,6 +3075,26 @@ mod tests {
             "description: {}",
             ComputerWindowsTool.description()
         );
+        assert_eq!(
+            ComputerMoveTool.description(),
+            "Move the mouse pointer to absolute screen coordinates (x, y). Mutating: always asks for approval."
+        );
+        assert_eq!(
+            ComputerClickTool.description(),
+            "Click the mouse at absolute screen coordinates (x, y); button (left/middle/right) and count optional. Always asks."
+        );
+        assert_eq!(
+            ComputerScrollTool.description(),
+            "Scroll the mouse wheel at (x, y) by delta_x/delta_y wheel clicks (positive delta_y scrolls down). Always asks."
+        );
+        assert_eq!(
+            ComputerTypeTool.description(),
+            "Type text verbatim into the focused window. Always asks; passwords need a separate approval."
+        );
+        assert_eq!(
+            ComputerKeyTool.description(),
+            "Press a key or chord (ctrl+c, alt+tab, enter, f5) in the focused window. Always asks for approval."
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1303,6 +3105,1494 @@ mod tests {
     // openbox (not xfwm4): xfwm4 does not publish
     // _NET_CLIENT_LIST_STACKING here, so xcap finds no windows under it.
     // ------------------------------------------------------------------
+
+    /// Fake input backend (plan section 7): records every event so
+    /// tests assert exact sequences. `fail_at` fails the Nth call
+    /// (0-based) without recording it, so error paths and modifier
+    /// cleanup are testable without a display. Clones share state,
+    /// so a test keeps a handle after the session takes ownership.
+    #[derive(Clone, Default)]
+    struct FakeInputBackend {
+        state: Arc<StdMutex<FakeInputState>>,
+    }
+
+    #[derive(Default)]
+    struct FakeInputState {
+        events: Vec<InputEvent>,
+        calls: usize,
+        fail_at: Option<usize>,
+        pointer: (i32, i32),
+    }
+
+    impl FakeInputBackend {
+        fn failing_at(call: usize) -> Self {
+            let b = Self::default();
+            b.state.lock().unwrap().fail_at = Some(call);
+            b
+        }
+
+        fn events(&self) -> Vec<InputEvent> {
+            self.state.lock().unwrap().events.clone()
+        }
+
+        fn record(&self, ev: InputEvent) -> Result<(), String> {
+            let mut st = self.state.lock().unwrap();
+            let n = st.calls;
+            st.calls += 1;
+            if st.fail_at == Some(n) {
+                return Err(format!("fake input failure at call {n}"));
+            }
+            if let InputEvent::Move { x, y } = ev {
+                st.pointer = (x, y);
+            }
+            st.events.push(ev);
+            Ok(())
+        }
+    }
+
+    impl InputBackend for FakeInputBackend {
+        fn move_to(&self, x: i32, y: i32) -> Result<(), String> {
+            self.record(InputEvent::Move { x, y })
+        }
+        fn button(&self, button: MouseButton, pressed: bool) -> Result<(), String> {
+            self.record(if pressed {
+                InputEvent::Press(button)
+            } else {
+                InputEvent::Release(button)
+            })
+        }
+        fn scroll(&self, delta_x: i32, delta_y: i32) -> Result<(), String> {
+            self.record(InputEvent::Scroll { delta_x, delta_y })
+        }
+        fn type_text(&self, text: &str) -> Result<(), String> {
+            self.record(InputEvent::Type(text.to_string()))
+        }
+        fn key(&self, key: NamedKey, pressed: bool) -> Result<(), String> {
+            self.record(if pressed {
+                InputEvent::KeyDown(key)
+            } else {
+                InputEvent::KeyUp(key)
+            })
+        }
+        fn pointer_location(&self) -> Result<(i32, i32), String> {
+            Ok(self.state.lock().unwrap().pointer)
+        }
+    }
+
+    #[test]
+    fn is_computer_mutating_matches_only_input_tools() {
+        for t in [
+            "computer_move",
+            "computer_click",
+            "computer_scroll",
+            "computer_type",
+            "computer_key",
+        ] {
+            assert!(is_computer_mutating(t), "{t} must be mutating");
+            assert!(is_computer_tool(t), "{t} must be a computer tool");
+        }
+        assert!(!is_computer_mutating("computer_screenshot"));
+        assert!(!is_computer_mutating("computer_windows"));
+        assert!(!is_computer_mutating("browser_click"));
+        assert!(!is_computer_mutating("Read"));
+    }
+
+    #[test]
+    fn parse_mouse_button_accepts_three_buttons() {
+        assert_eq!(parse_mouse_button("left").unwrap(), MouseButton::Left);
+        assert_eq!(parse_mouse_button("MIDDLE").unwrap(), MouseButton::Middle);
+        assert_eq!(parse_mouse_button(" right ").unwrap(), MouseButton::Right);
+        assert!(parse_mouse_button("back").is_err());
+        assert!(parse_mouse_button("").is_err());
+    }
+
+    #[test]
+    fn parse_key_chord_reads_modifiers_and_keys() {
+        assert_eq!(
+            parse_key_chord("ctrl+c").unwrap(),
+            KeyChord {
+                modifiers: vec![Modifier::Control],
+                key: NamedKey::Char('c'),
+            }
+        );
+        assert_eq!(
+            parse_key_chord("ctrl+shift+left").unwrap().describe(),
+            "ctrl+shift+left"
+        );
+        assert_eq!(
+            parse_key_chord("enter").unwrap(),
+            KeyChord {
+                modifiers: vec![],
+                key: NamedKey::Return,
+            }
+        );
+        assert_eq!(parse_key_chord("Alt+Tab").unwrap().describe(), "alt+tab");
+        assert_eq!(parse_key_chord("f5").unwrap().key, NamedKey::F(5));
+        assert_eq!(parse_key_chord("f32").unwrap().key, NamedKey::F(32));
+        assert_eq!(
+            parse_key_chord("meta+space").unwrap().modifiers,
+            vec![Modifier::Meta]
+        );
+        assert_eq!(parse_key_chord("a").unwrap().key, NamedKey::Char('a'));
+        assert_eq!(parse_key_chord("5").unwrap().key, NamedKey::Char('5'));
+        assert_eq!(
+            parse_key_chord("ctrl+alt+delete").unwrap().key,
+            NamedKey::Delete
+        );
+        assert_eq!(parse_key_chord("esc").unwrap().key, NamedKey::Escape);
+        assert_eq!(parse_key_chord("pgdn").unwrap().key, NamedKey::PageDown);
+        // Aliases and spacing.
+        assert_eq!(parse_key_chord("return").unwrap().key, NamedKey::Return);
+        assert_eq!(parse_key_chord("del").unwrap().key, NamedKey::Delete);
+        assert_eq!(parse_key_chord("ins").unwrap().key, NamedKey::Insert);
+        assert_eq!(parse_key_chord("pgup").unwrap().key, NamedKey::PageUp);
+        assert_eq!(parse_key_chord("prtsc").unwrap().key, NamedKey::PrintScreen);
+        assert_eq!(parse_key_chord("f").unwrap().key, NamedKey::Char('f'));
+        assert_eq!(parse_key_chord(" ctrl + c ").unwrap().describe(), "ctrl+c");
+        for alias in ["control", "super", "cmd", "command", "win", "windows"] {
+            let chord = parse_key_chord(&format!("{alias}+x")).unwrap();
+            assert_eq!(chord.modifiers.len(), 1, "{alias}");
+        }
+        assert_eq!(
+            parse_key_chord("control+c").unwrap().modifiers,
+            vec![Modifier::Control]
+        );
+        assert_eq!(
+            parse_key_chord("super+l").unwrap().modifiers,
+            vec![Modifier::Meta]
+        );
+        assert_eq!(parse_key_chord("meta+q").unwrap().describe(), "meta+q");
+    }
+
+    #[test]
+    fn named_key_as_str_covers_every_variant() {
+        let cases: &[(NamedKey, &str)] = &[
+            (NamedKey::Char('z'), "z"),
+            (NamedKey::Modifier(Modifier::Control), "ctrl"),
+            (NamedKey::Modifier(Modifier::Alt), "alt"),
+            (NamedKey::Modifier(Modifier::Shift), "shift"),
+            (NamedKey::Modifier(Modifier::Meta), "meta"),
+            (NamedKey::Return, "enter"),
+            (NamedKey::Tab, "tab"),
+            (NamedKey::Escape, "esc"),
+            (NamedKey::Space, "space"),
+            (NamedKey::Backspace, "backspace"),
+            (NamedKey::Delete, "delete"),
+            (NamedKey::Insert, "insert"),
+            (NamedKey::Home, "home"),
+            (NamedKey::End, "end"),
+            (NamedKey::PageUp, "pageup"),
+            (NamedKey::PageDown, "pagedown"),
+            (NamedKey::Up, "up"),
+            (NamedKey::Down, "down"),
+            (NamedKey::Left, "left"),
+            (NamedKey::Right, "right"),
+            (NamedKey::F(1), "f1"),
+            (NamedKey::F(12), "f12"),
+            (NamedKey::F(32), "f32"),
+            (NamedKey::CapsLock, "capslock"),
+            (NamedKey::NumLock, "numlock"),
+            (NamedKey::ScrollLock, "scrolllock"),
+            (NamedKey::Pause, "pause"),
+            (NamedKey::PrintScreen, "printscreen"),
+            (NamedKey::Menu, "menu"),
+        ];
+        for (key, want) in cases {
+            assert_eq!(key.as_str(), *want, "{key:?}");
+            // as_str output parses back to the same key (modifiers
+            // excluded: a bare modifier is not a valid chord).
+            if !matches!(key, NamedKey::Modifier(_)) {
+                assert_eq!(parse_key_chord(want).unwrap().key, *key, "{want}");
+            }
+        }
+        assert_eq!(MouseButton::Left.as_str(), "left");
+        assert_eq!(MouseButton::Middle.as_str(), "middle");
+        assert_eq!(MouseButton::Right.as_str(), "right");
+    }
+
+    #[test]
+    fn enigo_key_maps_every_named_key() {
+        use enigo::Key;
+        let cases: &[(NamedKey, Key)] = &[
+            (NamedKey::Char('c'), Key::Unicode('c')),
+            (NamedKey::Char('5'), Key::Unicode('5')),
+            (NamedKey::Char('é'), Key::Unicode('é')),
+            (NamedKey::Modifier(Modifier::Control), Key::Control),
+            (NamedKey::Modifier(Modifier::Alt), Key::Alt),
+            (NamedKey::Modifier(Modifier::Shift), Key::Shift),
+            (NamedKey::Modifier(Modifier::Meta), Key::Meta),
+            (NamedKey::Return, Key::Return),
+            (NamedKey::Tab, Key::Tab),
+            (NamedKey::Escape, Key::Escape),
+            (NamedKey::Space, Key::Space),
+            (NamedKey::Backspace, Key::Backspace),
+            (NamedKey::Delete, Key::Delete),
+            (NamedKey::Home, Key::Home),
+            (NamedKey::End, Key::End),
+            (NamedKey::PageUp, Key::PageUp),
+            (NamedKey::PageDown, Key::PageDown),
+            (NamedKey::Up, Key::UpArrow),
+            (NamedKey::Down, Key::DownArrow),
+            (NamedKey::Left, Key::LeftArrow),
+            (NamedKey::Right, Key::RightArrow),
+            (NamedKey::CapsLock, Key::CapsLock),
+        ];
+        for (named, want) in cases {
+            assert_eq!(enigo_key(*named).unwrap(), *want, "{named:?}");
+        }
+        let fkeys = [
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+            Key::F11,
+            Key::F12,
+            Key::F13,
+            Key::F14,
+            Key::F15,
+            Key::F16,
+            Key::F17,
+            Key::F18,
+            Key::F19,
+            Key::F20,
+        ];
+        for (i, want) in fkeys.iter().enumerate() {
+            let n = u8::try_from(i + 1).unwrap();
+            assert_eq!(enigo_key(NamedKey::F(n)).unwrap(), *want, "f{n}");
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            for (n, want) in [
+                (25, Key::F25),
+                (26, Key::F26),
+                (27, Key::F27),
+                (28, Key::F28),
+                (29, Key::F29),
+                (30, Key::F30),
+                (31, Key::F31),
+                (32, Key::F32),
+            ] {
+                assert_eq!(enigo_key(NamedKey::F(n)).unwrap(), want, "f{n}");
+            }
+            assert_eq!(enigo_key(NamedKey::NumLock).unwrap(), Key::Numlock);
+            assert_eq!(enigo_key(NamedKey::ScrollLock).unwrap(), Key::ScrollLock);
+            assert_eq!(enigo_key(NamedKey::Pause).unwrap(), Key::Pause);
+            assert_eq!(enigo_key(NamedKey::Menu).unwrap(), Key::LMenu);
+        }
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(enigo_key(NamedKey::NumLock).unwrap(), Key::Numlock);
+            assert_eq!(enigo_key(NamedKey::Pause).unwrap(), Key::Pause);
+            assert_eq!(enigo_key(NamedKey::Menu).unwrap(), Key::LMenu);
+            assert!(enigo_key(NamedKey::F(25)).is_err());
+            assert!(enigo_key(NamedKey::ScrollLock).is_err());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(enigo_key(NamedKey::Insert).unwrap(), Key::Insert);
+            assert_eq!(enigo_key(NamedKey::PrintScreen).unwrap(), Key::PrintScr);
+            for (n, want) in [
+                (21, Key::F21),
+                (22, Key::F22),
+                (23, Key::F23),
+                (24, Key::F24),
+            ] {
+                assert_eq!(enigo_key(NamedKey::F(n)).unwrap(), want, "f{n}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(enigo_key(NamedKey::F(21)).is_err());
+            assert!(enigo_key(NamedKey::F(25)).is_err());
+            assert!(enigo_key(NamedKey::Insert).is_err());
+            assert!(enigo_key(NamedKey::PrintScreen).is_err());
+            assert!(enigo_key(NamedKey::NumLock).is_err());
+            assert!(enigo_key(NamedKey::ScrollLock).is_err());
+            assert!(enigo_key(NamedKey::Pause).is_err());
+            assert!(enigo_key(NamedKey::Menu).is_err());
+        }
+    }
+
+    #[test]
+    fn key_unavailable_message_is_exact() {
+        assert_eq!(
+            key_unavailable(NamedKey::F(25)),
+            "key f25 is not available on this platform"
+        );
+        assert_eq!(
+            key_unavailable(NamedKey::ScrollLock),
+            "key scrolllock is not available on this platform"
+        );
+    }
+
+    #[test]
+    fn enigo_button_direction_and_scroll_plan_are_exact() {
+        assert_eq!(enigo_button(MouseButton::Left), enigo::Button::Left);
+        assert_eq!(enigo_button(MouseButton::Middle), enigo::Button::Middle);
+        assert_eq!(enigo_button(MouseButton::Right), enigo::Button::Right);
+        assert_eq!(enigo_direction(true), enigo::Direction::Press);
+        assert_eq!(enigo_direction(false), enigo::Direction::Release);
+        assert_eq!(scroll_plan(0, 0), Vec::new());
+        assert_eq!(scroll_plan(5, 0), vec![(5, enigo::Axis::Horizontal)]);
+        assert_eq!(scroll_plan(0, -3), vec![(-3, enigo::Axis::Vertical)]);
+        assert_eq!(
+            scroll_plan(5, -3),
+            vec![(-3, enigo::Axis::Vertical), (5, enigo::Axis::Horizontal)]
+        );
+    }
+
+    #[test]
+    fn lazy_init_constructs_once_and_retries_after_failure() {
+        let mut slot: Option<u32> = None;
+        let mut calls = 0;
+        let v = lazy_init(&mut slot, || {
+            calls += 1;
+            Ok(7)
+        })
+        .unwrap();
+        assert_eq!(*v, 7);
+        let v = lazy_init(&mut slot, || {
+            calls += 1;
+            Ok(9)
+        })
+        .unwrap();
+        assert_eq!(*v, 7, "second call must reuse the constructed value");
+        assert_eq!(calls, 1);
+
+        let mut slot: Option<u32> = None;
+        let err = lazy_init(&mut slot, || Err("no display".to_string())).unwrap_err();
+        assert_eq!(err, "no display");
+        assert!(slot.is_none(), "failure must leave the slot empty");
+        let v = lazy_init(&mut slot, || Ok(3)).unwrap();
+        assert_eq!(*v, 3, "retry after failure must construct");
+    }
+
+    #[test]
+    fn audit_input_returns_the_line_it_prints() {
+        let (s, dir) = fake_session("audit-input");
+        let shot = ShotInfo {
+            path: PathBuf::from("/tmp/s/computer-screenshot-3.png"),
+            width: 1280,
+            height: 800,
+            captured_width: 1280,
+            captured_height: 800,
+            n: 3,
+            captured_at: std::time::Instant::now(),
+        };
+        let win = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        assert_eq!(
+            s.audit_input(
+                "computer_click",
+                "x=10 y=20 button=left count=2",
+                Some(&win),
+                &shot,
+            ),
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=\"Terminal\" (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
+        );
+        assert_eq!(
+            s.audit_input("computer_type", "chars=5", None, &shot),
+            "computer input: tool=computer_type chars=5 window=unknown shot=/tmp/s/computer-screenshot-3.png"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_input_error_line_names_outcome() {
+        let (s, dir) = fake_session("audit-error-line");
+        let shot = ShotInfo {
+            path: PathBuf::from("/tmp/s/computer-screenshot-3.png"),
+            width: 1280,
+            height: 800,
+            captured_width: 1280,
+            captured_height: 800,
+            n: 3,
+            captured_at: std::time::Instant::now(),
+        };
+        let win = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        assert_eq!(
+            s.audit_input_error(
+                "computer_click",
+                "x=10 y=20 button=left count=2",
+                Some(&win),
+                &shot,
+            ),
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 outcome=error window=\"Terminal\" (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_line_format_is_exact() {
+        let shot = ShotInfo {
+            path: PathBuf::from("/tmp/s/computer-screenshot-2.png"),
+            width: 1280,
+            height: 800,
+            captured_width: 2560,
+            captured_height: 1600,
+            n: 2,
+            captured_at: std::time::Instant::now(),
+        };
+        let win = WindowInfo {
+            id: 11,
+            title: "Term\ninal\rX".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        assert_eq!(
+            audit_line(
+                "computer_click",
+                "x=10 y=20 button=left count=2",
+                Some(&win),
+                &shot
+            ),
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=\"Term inal X\" (gnome-terminal) shot=/tmp/s/computer-screenshot-2.png"
+        );
+        assert_eq!(
+            audit_line("computer_type", "chars=5", None, &shot),
+            "computer input: tool=computer_type chars=5 window=unknown shot=/tmp/s/computer-screenshot-2.png"
+        );
+    }
+
+    #[test]
+    fn input_unavailable_messages_are_exact() {
+        let msg = input_unavailable(&enigo::NewConError::NoPermission);
+        assert!(msg.contains("not permitted"), "{msg}");
+        assert!(msg.contains("Accessibility"), "{msg}");
+        let msg = input_unavailable(&enigo::NewConError::EstablishCon("no display"));
+        assert_eq!(
+            msg,
+            "computer input unavailable: no connection could be established: (no display)"
+        );
+    }
+
+    #[test]
+    fn parse_key_chord_rejects_malformed_chords() {
+        for bad in [
+            "",
+            "ctrl+",
+            "+c",
+            "ctrl++c",
+            "ctrl+banana",
+            "ctrl+ctrl+c",
+            "ctrl+control+c",
+            "control",
+            "shift",
+            "ctrl+shift",
+            "f0",
+            "f33",
+            "\u{1}",
+            "ctrl+\u{7f}",
+        ] {
+            assert!(parse_key_chord(bad).is_err(), "{bad:?} must fail");
+        }
+    }
+
+    #[test]
+    fn desktop_bounds_unions_monitors() {
+        assert_eq!(desktop_bounds(&[]), None);
+        assert_eq!(desktop_bounds(&canned_monitors()), Some((0, 0, 1280, 800)));
+        let two = vec![
+            MonitorInfo {
+                id: 1,
+                name: "left".to_string(),
+                x: -1280,
+                y: 0,
+                width: 1280,
+                height: 800,
+                scale_factor: 1.0,
+                primary: false,
+            },
+            MonitorInfo {
+                id: 2,
+                name: "main".to_string(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                scale_factor: 1.0,
+                primary: true,
+            },
+        ];
+        assert_eq!(desktop_bounds(&two), Some((-1280, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn point_in_bounds_is_half_open() {
+        let b = (0, 0, 1280, 800);
+        assert!(point_in_bounds(b, 0, 0));
+        assert!(point_in_bounds(b, 1279, 799));
+        assert!(!point_in_bounds(b, 1280, 800));
+        assert!(!point_in_bounds(b, 1280, 0));
+        assert!(!point_in_bounds(b, 0, 800));
+        assert!(!point_in_bounds(b, -1, 0));
+        assert!(!point_in_bounds(b, 0, -1));
+    }
+
+    #[test]
+    fn move_records_event_and_names_screenshot() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-move");
+        let out = s.move_pointer(10, 20).expect("move");
+        assert_eq!(input.events(), vec![InputEvent::Move { x: 10, y: 20 }]);
+        assert!(out.contains("moved pointer to (10, 20)"), "{out}");
+        assert!(out.contains("computer-screenshot-1.png"), "{out}");
+        assert!(
+            out.contains("focused window \"Terminal\" (gnome-terminal)"),
+            "{out}"
+        );
+        assert!(out.contains("s ago"), "result states screenshot age: {out}");
+        // A second call reuses the same screenshot.
+        s.move_pointer(11, 21).expect("move again");
+        assert_eq!(s.last_shot().map(|shot| shot.n), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_report_names_captured_size_behind_downscaled_image() {
+        let input = FakeInputBackend::default();
+        let backend = FakeScreenBackend {
+            image: RgbaImage::from_pixel(2560, 1440, Rgba([10, 20, 30, 255])),
+            windows: canned_windows(),
+            monitors: vec![MonitorInfo {
+                id: 1,
+                name: "screen".to_string(),
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+                scale_factor: 1.0,
+                primary: true,
+            }],
+            windows_calls: std::sync::atomic::AtomicUsize::new(0),
+            windows_switch: None,
+        };
+        let (mut s, dir) = fake_session_full(backend, input.clone(), "input-move-scale");
+        let out = s.move_pointer(2000, 1000).expect("move");
+        assert!(
+            out.contains("1280x720 image, captured at 2560x1440"),
+            "{out}"
+        );
+        assert!(out.contains("pass absolute desktop pixels"), "{out}");
+        let shot = s.last_shot().expect("shot recorded");
+        assert_eq!((shot.width, shot.height), (1280, 720));
+        assert_eq!((shot.captured_width, shot.captured_height), (2560, 1440));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_records_move_then_press_release_per_count() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-click");
+        let out = s.click(100, 50, MouseButton::Left, 2).expect("click");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::Move { x: 100, y: 50 },
+                InputEvent::Press(MouseButton::Left),
+                InputEvent::Release(MouseButton::Left),
+                InputEvent::Press(MouseButton::Left),
+                InputEvent::Release(MouseButton::Left),
+            ]
+        );
+        assert!(out.contains("clicked left x2 at (100, 50)"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_outside_desktop_bounds_never_touches_backend() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-bounds");
+        for (x, y) in [(1280, 0), (0, 800), (-1, 0), (0, -1)] {
+            let err = s
+                .click(x, y, MouseButton::Left, 1)
+                .expect_err("out-of-bounds click must fail");
+            assert!(err.contains("outside the desktop bounds"), "{err}");
+        }
+        assert!(input.events().is_empty(), "no event may be recorded");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scroll_records_move_then_scroll() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-scroll");
+        let out = s.scroll(5, 5, 0, -3).expect("scroll");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::Move { x: 5, y: 5 },
+                InputEvent::Scroll {
+                    delta_x: 0,
+                    delta_y: -3
+                },
+            ]
+        );
+        assert!(
+            out.contains("scrolled (0, -3) wheel clicks at (5, 5)"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn type_records_text_verbatim_and_never_echoes_it() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-type");
+        let out = s.type_text("héllo\nworld", None).expect("type");
+        assert_eq!(
+            input.events(),
+            vec![InputEvent::Type("héllo\nworld".to_string())]
+        );
+        assert!(out.contains("typed 11 characters"), "{out}");
+        assert!(!out.contains("héllo"), "report must not echo text: {out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn type_target_window_must_be_focused() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-type-target",
+        );
+        // canned_windows: id 11 focused, id 22 not.
+        let err = s
+            .type_text("hello", Some(22))
+            .expect_err("typing into an unfocused target must fail");
+        assert!(err.contains("window 22 is not focused"), "{err}");
+        assert!(err.contains("window 11 is focused"), "{err}");
+        assert!(input.events().is_empty(), "no event may be recorded");
+        let out = s
+            .type_text("hello", Some(11))
+            .expect("focused target types");
+        assert_eq!(input.events(), vec![InputEvent::Type("hello".to_string())]);
+        assert!(out.contains("typed 5 characters"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_chord_presses_modifiers_in_order_and_releases_in_reverse() {
+        let input = FakeInputBackend::default();
+        let (mut s, dir) =
+            fake_session_full(FakeScreenBackend::default(), input.clone(), "input-key");
+        let chord = parse_key_chord("ctrl+shift+c").unwrap();
+        let out = s.press_key(&chord).expect("key");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::KeyDown(NamedKey::Modifier(Modifier::Control)),
+                InputEvent::KeyDown(NamedKey::Modifier(Modifier::Shift)),
+                InputEvent::KeyDown(NamedKey::Char('c')),
+                InputEvent::KeyUp(NamedKey::Char('c')),
+                InputEvent::KeyUp(NamedKey::Modifier(Modifier::Shift)),
+                InputEvent::KeyUp(NamedKey::Modifier(Modifier::Control)),
+            ]
+        );
+        assert!(out.contains("pressed ctrl+shift+c"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_chord_releases_modifiers_when_key_press_fails() {
+        // Calls: 0 = ctrl down, 1 = shift down, 2 = c down (fails).
+        let input = FakeInputBackend::failing_at(2);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-key-fail",
+        );
+        let chord = parse_key_chord("ctrl+shift+c").unwrap();
+        let err = s.press_key(&chord).expect_err("failing key press");
+        assert!(err.contains("fake input failure at call 2"), "{err}");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::KeyDown(NamedKey::Modifier(Modifier::Control)),
+                InputEvent::KeyDown(NamedKey::Modifier(Modifier::Shift)),
+                InputEvent::KeyUp(NamedKey::Modifier(Modifier::Shift)),
+                InputEvent::KeyUp(NamedKey::Modifier(Modifier::Control)),
+            ],
+            "modifiers must be released even when the key press fails"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_chord_modifier_press_failure_stops_and_releases() {
+        // Call 0 (ctrl down) fails: nothing else may be pressed.
+        let input = FakeInputBackend::failing_at(0);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-key-modfail0",
+        );
+        let err = s
+            .press_key(&parse_key_chord("ctrl+shift+c").unwrap())
+            .expect_err("modifier press failure must propagate");
+        assert!(err.contains("fake input failure at call 0"), "{err}");
+        assert!(
+            input.events().is_empty(),
+            "no key may go down: {:?}",
+            input.events()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Call 1 (shift down) fails: ctrl went down, so ctrl must
+        // be released and the key itself never pressed.
+        let input = FakeInputBackend::failing_at(1);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-key-modfail1",
+        );
+        s.press_key(&parse_key_chord("ctrl+shift+c").unwrap())
+            .expect_err("modifier press failure must propagate");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::KeyDown(NamedKey::Modifier(Modifier::Control)),
+                InputEvent::KeyUp(NamedKey::Modifier(Modifier::Control)),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_release_failure_retries_once() {
+        // Calls: 0 = move, 1 = press, 2 = release (fails),
+        // 3 = release retry. The button must not stay down.
+        let input = FakeInputBackend::failing_at(2);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-click-release-retry",
+        );
+        s.click(10, 20, MouseButton::Left, 1)
+            .expect("release retry recovers the click");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::Move { x: 10, y: 20 },
+                InputEvent::Press(MouseButton::Left),
+                InputEvent::Release(MouseButton::Left),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_release_failure_retries_once() {
+        // Calls: 0 = c down, 1 = c up (fails), 2 = c up retry.
+        let input = FakeInputBackend::failing_at(1);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-key-release-retry",
+        );
+        s.press_key(&parse_key_chord("c").unwrap())
+            .expect("release retry recovers the key press");
+        assert_eq!(
+            input.events(),
+            vec![
+                InputEvent::KeyDown(NamedKey::Char('c')),
+                InputEvent::KeyUp(NamedKey::Char('c')),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_reports_focus_change_after_input() {
+        // The pre-flight read sees window 5; by the post-input
+        // re-read focus has moved to window 9 (M3). The click
+        // landed, but the result must say focus moved.
+        let terminal = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let sign_in = WindowInfo {
+            id: 9,
+            title: "Sign in".to_string(),
+            app: "browser".to_string(),
+            ..terminal.clone()
+        };
+        let screen = FakeScreenBackend::switching(vec![terminal], 1, vec![sign_in]);
+        let (mut s, dir) =
+            fake_session_full(screen, FakeInputBackend::default(), "input-focus-change");
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(
+            out.contains("focus changed after input: was window 5, now window 9"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_reports_focus_vanishing_after_input() {
+        let terminal = WindowInfo {
+            id: 5,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let screen = FakeScreenBackend::switching(vec![terminal], 1, vec![]);
+        let (mut s, dir) =
+            fake_session_full(screen, FakeInputBackend::default(), "input-focus-vanish");
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(
+            out.contains("focus changed after input: was window 5, now no window is focused"),
+            "{out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn click_has_no_focus_warning_when_focus_is_stable() {
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            FakeInputBackend::default(),
+            "input-focus-stable",
+        );
+        let out = s
+            .click(10, 20, MouseButton::Left, 1)
+            .expect("click succeeds");
+        assert!(!out.contains("focus changed"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backend_error_propagates_from_move() {
+        let input = FakeInputBackend::failing_at(0);
+        let (mut s, dir) = fake_session_full(
+            FakeScreenBackend::default(),
+            input.clone(),
+            "input-move-fail",
+        );
+        let err = s.move_pointer(1, 1).expect_err("failing backend");
+        assert!(err.contains("fake input failure at call 0"), "{err}");
+        assert!(input.events().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_click_args_defaults_and_bounds() {
+        let a = parse_click_args(&json!({"x": 1, "y": 2})).unwrap();
+        assert_eq!(a.button, MouseButton::Left);
+        assert_eq!(a.count, 1);
+        assert_eq!((a.x, a.y), (1, 2));
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": 3})).is_ok());
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": 0})).is_err());
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": 4})).is_err());
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "button": "back"})).is_err());
+        // A present-but-wrong-typed count is an error, never a
+        // silent default to 1.
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": "2"})).is_err());
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": -1})).is_err());
+        assert!(parse_click_args(&json!({"x": 1, "y": 2, "count": 2.5})).is_err());
+        assert!(parse_click_args(&json!({"y": 2})).is_err());
+        assert!(parse_click_args(&json!({"x": 1099511627776_i64, "y": 2})).is_err());
+    }
+
+    #[test]
+    fn parse_scroll_args_rejects_zero_and_out_of_range() {
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2})).is_err());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_y": 101})).is_err());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_y": "3"})).is_err());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_x": 1.5})).is_err());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_y": -100})).is_ok());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_y": 100})).is_ok());
+        assert!(parse_scroll_args(&json!({"x": 1, "y": 2, "delta_x": -101})).is_err());
+        let a = parse_scroll_args(&json!({"x": 1, "y": 2, "delta_x": 5})).unwrap();
+        assert_eq!((a.delta_x, a.delta_y), (5, 0));
+    }
+
+    #[test]
+    fn parse_type_args_rejects_empty_and_nul() {
+        assert!(parse_type_args(&json!({"text": ""})).is_err());
+        assert!(parse_type_args(&json!({"text": "a\u{0}b"})).is_err());
+        assert!(parse_type_args(&json!({})).is_err());
+        assert_eq!(parse_type_args(&json!({"text": "ok"})).unwrap().text, "ok");
+        assert_eq!(
+            parse_type_args(&json!({"text": "ok"})).unwrap().window_id,
+            None
+        );
+        assert_eq!(
+            parse_type_args(&json!({"text": "ok", "window_id": 11}))
+                .unwrap()
+                .window_id,
+            Some(11)
+        );
+        assert!(parse_type_args(&json!({"text": "ok", "window_id": 0})).is_err());
+        assert!(parse_type_args(&json!({"text": "ok", "window_id": "11"})).is_err());
+        assert!(parse_type_args(&json!({"text": "ok", "window_id": 4294967296_u64})).is_err());
+    }
+
+    #[test]
+    fn parse_key_args_rejects_bad_chord() {
+        assert!(parse_key_args(&json!({"key": "ctrl+"})).is_err());
+        assert!(parse_key_args(&json!({})).is_err());
+        assert_eq!(
+            parse_key_args(&json!({"key": "ctrl+c"}))
+                .unwrap()
+                .chord
+                .describe(),
+            "ctrl+c"
+        );
+    }
+
+    #[test]
+    fn password_hint_matches_login_windows() {
+        assert!(password_hint("Sign in to GitHub"));
+        assert!(password_hint("Enter password"));
+        assert!(password_hint("Unlock Keyring"));
+        assert!(password_hint("login"));
+        assert!(password_hint("Đăng nhập"));
+        assert!(password_hint("Nhập mật khẩu"));
+        assert!(password_hint("dang nhap"));
+        assert!(password_hint("mat khau"));
+        assert!(!password_hint("Terminal"));
+        assert!(!password_hint("Notes - draft"));
+    }
+
+    #[test]
+    fn destructive_chords_are_classified() {
+        for raw in [
+            "alt+f4",
+            "ctrl+q",
+            "ctrl+w",
+            "meta+l",
+            "ctrl+shift+q",
+            "alt+shift+f4",
+        ] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(chord_is_destructive(&chord), "{raw} must be destructive");
+        }
+        for raw in ["ctrl+c", "alt+tab", "f4", "meta+d", "q", "ctrl+l", "alt+q"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                !chord_is_destructive(&chord),
+                "{raw} must not be destructive"
+            );
+        }
+        // macOS quit/close is Cmd+Q / Cmd+W (Meta), not Ctrl+Q /
+        // Ctrl+W: the Meta chords are destructive on macOS only,
+        // while the Ctrl chords stay destructive everywhere.
+        for raw in ["meta+q", "meta+w", "meta+shift+q"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                chord_is_destructive_on(&chord, true),
+                "{raw} must be destructive on macOS"
+            );
+            assert!(
+                !chord_is_destructive_on(&chord, false),
+                "{raw} must not be destructive off macOS"
+            );
+        }
+        for raw in ["ctrl+q", "ctrl+w"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                chord_is_destructive_on(&chord, true),
+                "{raw} must stay destructive on macOS"
+            );
+        }
+        for raw in ["alt+q", "meta+c", "ctrl+l"] {
+            let chord = parse_key_chord(raw).unwrap();
+            assert!(
+                !chord_is_destructive_on(&chord, true),
+                "{raw} must not be destructive on macOS"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_marks_unclassified_without_focused_window() {
+        // M1: no session and no seeded window for this key, so
+        // the target cannot be classified.
+        let mark = classify_computer_call(COMPUTER_TYPE, "unclassified-none-test", None);
+        assert!(mark.unclassified);
+        assert!(!mark.password);
+        assert!(!mark.destructive);
+    }
+
+    #[test]
+    fn classify_marks_unclassified_for_empty_title() {
+        // M2: a focused window whose title cannot be read.
+        let key = "unclassified-empty-title-test";
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 51,
+                title: String::new(),
+                app: "xmessage".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 200,
+                focused: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert!(mark.unclassified);
+        assert_eq!(mark.window_id, 51);
+        // The runtime re-check accepts the same window once the
+        // gate classified it unclassified.
+        let win = WindowInfo {
+            id: 51,
+            title: String::new(),
+            app: "xmessage".to_string(),
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 200,
+            focused: true,
+        };
+        assert!(check_computer_gate_mark(key, COMPUTER_CLICK, Some(&win)).is_ok());
+    }
+
+    #[test]
+    fn runtime_refuses_empty_title_without_unclassified_mark() {
+        // Gate classified a plain window; at runtime the same
+        // window reports an empty title, so the plain approval
+        // must not carry the input (M2).
+        let key = "runtime-empty-title-test";
+        let plain = WindowInfo {
+            id: 61,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        seed_focused_window_for_test(key, plain.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(!mark.unclassified);
+        let blank = WindowInfo {
+            title: String::new(),
+            ..plain
+        };
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, Some(&blank))
+            .expect_err("empty title without unclassified mark must refuse");
+        assert!(err.contains("unclassified window"), "{err}");
+    }
+
+    #[test]
+    fn runtime_refuses_when_focus_vanishes_after_classification() {
+        // M1: gate classified window 71; by execution time no
+        // window is focused, so input is refused, not failed open.
+        let key = "runtime-vanish-test";
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 71,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert_eq!(mark.window_id, 71);
+        let err = check_computer_gate_mark(key, COMPUTER_CLICK, None)
+            .expect_err("vanished focus must refuse");
+        assert!(err.contains("no window is focused"), "{err}");
+    }
+
+    #[test]
+    fn parse_type_args_caps_text_length() {
+        // L2: 10,000 chars type, 10,001 refuse.
+        let at_cap = "a".repeat(MAX_TYPE_CHARS);
+        assert!(parse_type_args(&json!({"text": at_cap})).is_ok());
+        let over_cap = "a".repeat(MAX_TYPE_CHARS + 1);
+        match parse_type_args(&json!({"text": over_cap})) {
+            Ok(_) => panic!("over-cap text must refuse"),
+            Err(err) => assert!(err.contains("10000"), "{err}"),
+        }
+    }
+
+    #[test]
+    fn flags_for_window_reads_title_and_app() {
+        let destructive = WindowInfo {
+            id: 9,
+            title: "Delete account".to_string(),
+            app: "Settings".to_string(),
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+            focused: true,
+        };
+        let f = flags_for_window(&destructive);
+        assert!(f.destructive);
+        assert!(!f.password);
+        let signin = WindowInfo {
+            title: "Sign in".to_string(),
+            ..destructive.clone()
+        };
+        let f = flags_for_window(&signin);
+        assert!(f.password);
+        assert!(!f.destructive);
+        let plain = WindowInfo {
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            ..destructive
+        };
+        assert_eq!(flags_for_window(&plain), ComputerRuntimeFlags::default());
+    }
+
+    #[test]
+    fn gate_mark_refuses_unapproved_password_target_then_learns() {
+        let input = FakeInputBackend::default();
+        let backend = FakeScreenBackend::new(
+            RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])),
+            vec![WindowInfo {
+                id: 7,
+                title: "Sign in".to_string(),
+                app: "browser".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            }],
+        );
+        let (mut s, dir) = fake_session_full(backend, input.clone(), "gate-password");
+        // No gate mark recorded: the runtime re-check refuses and
+        // nothing is typed.
+        let err = s
+            .type_text("secret", None)
+            .expect_err("password target without approval must refuse");
+        assert!(
+            err.contains("separate approval for a password field"),
+            "{err}"
+        );
+        assert!(input.events().is_empty(), "nothing may be typed");
+        // The gate now classifies from the recorded runtime flags
+        // and marks the call; the retry passes the re-check.
+        let mark = classify_computer_call(COMPUTER_TYPE, s.session_key(), None);
+        assert!(mark.password, "gate must mark the password target");
+        s.type_text("secret", None).expect("approved retry");
+        assert_eq!(input.events(), vec![InputEvent::Type("secret".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gate_mark_refuses_unapproved_destructive_click_then_learns() {
+        let input = FakeInputBackend::default();
+        let backend = FakeScreenBackend::new(
+            RgbaImage::from_pixel(1, 1, Rgba([255, 0, 0, 255])),
+            vec![WindowInfo {
+                id: 9,
+                title: "Delete account".to_string(),
+                app: "Settings".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+                focused: true,
+            }],
+        );
+        let (mut s, dir) = fake_session_full(backend, input.clone(), "gate-destructive");
+        let err = s
+            .click(10, 10, MouseButton::Left, 1)
+            .expect_err("destructive target without approval must refuse");
+        assert!(
+            err.contains("separate approval for a destructive action"),
+            "{err}"
+        );
+        assert!(input.events().is_empty(), "no click may land");
+        let mark = classify_computer_call(COMPUTER_CLICK, s.session_key(), None);
+        assert!(mark.destructive, "gate must mark the destructive target");
+        s.click(10, 10, MouseButton::Left, 1)
+            .expect("approved retry");
+        assert_eq!(input.events().len(), 3, "move + press + release");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_merges_runtime_flags_only_for_same_signature() {
+        let key = "gate-merge-test";
+        // Focused window looks ordinary now, but an earlier runtime
+        // refusal recorded password flags for this exact signature:
+        // the merge must still mark the call.
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 42,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        record_runtime_flags(
+            key,
+            &mark_signature(COMPUTER_TYPE, 42),
+            ComputerRuntimeFlags {
+                password: true,
+                destructive: false,
+                unclassified: false,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(mark.password, "runtime flags must merge into the mark");
+        assert!(!mark.destructive);
+        // A different tool has a different signature: no merge.
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert!(!mark.password && !mark.destructive);
+        // The password approval above covers window 42 only: with
+        // no window focused at runtime the re-check refuses, and
+        // the label for a missing session is "unknown".
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, None)
+            .expect_err("password approval must not float to no window");
+        assert!(err.contains("changed since approval"), "{err}");
+        assert_eq!(
+            focused_window_label("gate-merge-no-such-session"),
+            "unknown"
+        );
+        assert_eq!(mark_signature(COMPUTER_CLICK, 7), "computer_click:7");
+    }
+
+    #[test]
+    fn classify_merges_runtime_flags_over_focused_flags() {
+        let key = "gate-merge-over-focused-test";
+        // The focused window alone marks only the destructive flag;
+        // the recorded runtime flags add the password flag. The
+        // merge must keep both (an `&=` merge would drop both).
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 44,
+                title: "Delete account".to_string(),
+                app: "Settings".to_string(),
+                x: 0,
+                y: 0,
+                width: 400,
+                height: 300,
+                focused: true,
+            },
+        );
+        record_runtime_flags(
+            key,
+            &mark_signature(COMPUTER_CLICK, 44),
+            ComputerRuntimeFlags {
+                password: true,
+                destructive: false,
+                unclassified: false,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_CLICK, key, None);
+        assert!(mark.password, "runtime password flag must merge in");
+        assert!(
+            mark.destructive,
+            "focused destructive flag must survive the merge"
+        );
+    }
+
+    #[test]
+    fn gate_refusal_names_both_missing_approvals() {
+        let win = WindowInfo {
+            id: 43,
+            title: "Delete password".to_string(),
+            app: "Settings".to_string(),
+            x: 0,
+            y: 0,
+            width: 400,
+            height: 300,
+            focused: true,
+        };
+        let err = check_computer_gate_mark("gate-both-test", COMPUTER_CLICK, Some(&win))
+            .expect_err("password + destructive target without marks must refuse");
+        assert!(
+            err.contains(
+                "a separate approval for a password field, a separate approval for a destructive action"
+            ),
+            "{err}"
+        );
+        // An ordinary window passes the re-check with no mark at all.
+        let plain = WindowInfo {
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            ..win.clone()
+        };
+        assert!(check_computer_gate_mark("gate-both-test", COMPUTER_CLICK, Some(&plain)).is_ok());
+    }
+
+    #[test]
+    fn classify_merges_runtime_unclassified_flag() {
+        let key = "gate-merge-unclassified-test";
+        // The focused window has a readable title, so classify
+        // alone would not mark it unclassified; an earlier runtime
+        // refusal recorded the unclassified flag for this exact
+        // signature, and the merge must still mark the call.
+        seed_focused_window_for_test(
+            key,
+            WindowInfo {
+                id: 42,
+                title: "Terminal".to_string(),
+                app: "gnome-terminal".to_string(),
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+                focused: true,
+            },
+        );
+        record_runtime_flags(
+            key,
+            &mark_signature(COMPUTER_TYPE, 42),
+            ComputerRuntimeFlags {
+                password: false,
+                destructive: false,
+                unclassified: true,
+            },
+        );
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(
+            mark.unclassified,
+            "runtime unclassified flag must merge into the mark"
+        );
+        assert!(!mark.password && !mark.destructive);
+    }
+
+    #[test]
+    fn gate_mark_refuses_when_focus_changes_after_password_approval() {
+        let key = "gate-focus-change-test";
+        let sign_in = WindowInfo {
+            id: 7,
+            title: "Sign in".to_string(),
+            app: "browser".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        seed_focused_window_for_test(key, sign_in.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key, None);
+        assert!(mark.password);
+        assert_eq!(mark.window_id, 7);
+        // Same window: the approval holds.
+        assert!(check_computer_gate_mark(key, COMPUTER_TYPE, Some(&sign_in)).is_ok());
+        // Focus moved to a plain window: approved password text
+        // must not land there.
+        let plain = WindowInfo {
+            id: 9,
+            title: "Terminal".to_string(),
+            app: "gnome-terminal".to_string(),
+            ..sign_in.clone()
+        };
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, Some(&plain))
+            .expect_err("focus change after password approval must refuse");
+        assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 7, now window 9"), "{err}");
+        // Focus vanished: also refuse.
+        let err = check_computer_gate_mark(key, COMPUTER_TYPE, None)
+            .expect_err("vanished focus after password approval must refuse");
+        assert!(err.contains("changed since approval"), "{err}");
+        assert!(err.contains("approved window 7, now no window"), "{err}");
+        // A plain approval carries no window binding: focus may
+        // move between plain windows.
+        let key2 = "gate-focus-change-plain-test";
+        seed_focused_window_for_test(key2, plain.clone());
+        let mark = classify_computer_call(COMPUTER_TYPE, key2, None);
+        assert!(!mark.password && !mark.destructive);
+        let other_plain = WindowInfo {
+            id: 12,
+            ..plain.clone()
+        };
+        assert!(
+            check_computer_gate_mark(key2, COMPUTER_TYPE, Some(&other_plain)).is_ok(),
+            "plain approval must not bind to one window"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enigo_backend_with_bogus_display_errors() {
+        let b = EnigoInputBackend::with_settings(enigo::Settings {
+            x11_display: Some(":999999".to_string()),
+            ..enigo::Settings::default()
+        });
+        let err = b.move_to(1, 1).expect_err("bogus display must fail");
+        assert!(err.contains("computer input unavailable"), "{err}");
+        assert!(b.pointer_location().is_err());
+        assert!(b.type_text("x").is_err());
+        assert!(b.button(MouseButton::Left, true).is_err());
+        assert!(b.button(MouseButton::Right, false).is_err());
+        assert!(b.scroll(0, 1).is_err());
+        assert!(b.scroll(1, 0).is_err());
+        assert!(b.key(NamedKey::Return, true).is_err());
+        assert!(b.key(NamedKey::Modifier(Modifier::Control), false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn enigo_backend_headless_linux_errors() {
+        // Headless Linux CI (the mutants job) has no display
+        // server, so input must error there instead of reporting
+        // success. Headed runs skip the strict assert.
+        if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            let b = EnigoInputBackend::new();
+            assert!(b.move_to(1, 1).is_err(), "headless move must error");
+            assert!(b.type_text("x").is_err(), "headless type must error");
+        }
+    }
 
     fn headed_display() -> String {
         std::env::var("DISPLAY")
@@ -1320,7 +4610,12 @@ mod tests {
     async fn live_screenshot_is_valid_png_of_reported_size() {
         let display = headed_display();
         let dir = tmpdir("live-shot");
-        let mut s = ComputerSession::new("live-shot".to_string(), dir.clone(), default_backend());
+        let mut s = ComputerSession::new(
+            "live-shot".to_string(),
+            dir.clone(),
+            default_backend(),
+            default_input_backend(),
+        );
         let (path, size, w, h) = s
             .screenshot(ScreenshotTarget::FullScreen { monitor: None })
             .unwrap_or_else(|e| panic!("live screenshot on {display} failed: {e}"));
@@ -1376,7 +4671,12 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn xmessage (install x11-utils)");
-        let s = ComputerSession::new("live-windows".to_string(), dir.clone(), default_backend());
+        let s = ComputerSession::new(
+            "live-windows".to_string(),
+            dir.clone(),
+            default_backend(),
+            default_input_backend(),
+        );
         let start = Instant::now();
         let deadline = Duration::from_secs(30);
         let found = loop {
@@ -1418,6 +4718,376 @@ mod tests {
         );
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Phase 2 acceptance (plan Phase 2): scripted sequence on a
+    /// headed machine — open a terminal running `cat > file`,
+    /// click into it, type a known string, screenshot, and read
+    /// the text back from the file. Deterministic, no network.
+    #[cfg(unix)]
+    #[tokio::test]
+    // floor-guard: headed live test, drives a real terminal via DISPLAY; CI covers input through the fake backend
+    #[ignore = "headed: needs DISPLAY with a real window manager"]
+    async fn live_input_types_into_terminal_and_reads_back() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let display = headed_display();
+        let dir = tmpdir("live-input-type");
+        let out_file = dir.join("typed.txt");
+        let script = dir.join("cat-to-file.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat > {}\n", out_file.display()),
+        )
+        .expect("write cat script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cat script");
+        let mut child = Command::new("xfce4-terminal")
+            .args(["--display", &display, "-e"])
+            .arg(&script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xfce4-terminal");
+
+        let mut s = ComputerSession::new(
+            "live-input-type".to_string(),
+            dir.clone(),
+            default_backend(),
+            default_input_backend(),
+        );
+
+        // Poll for the terminal window (condition wait with a
+        // deadline, elapsed reported on timeout — #622 rules).
+        let start = Instant::now();
+        let win = loop {
+            if let Ok(wins) = s.list_windows()
+                && let Some(w) = wins
+                    .iter()
+                    .find(|w| w.app.to_lowercase().contains("terminal"))
+            {
+                break w.clone();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "no terminal window appeared within {}ms on {display}",
+                start.elapsed().as_millis()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let cx = win.x + (win.width / 2) as i32;
+        let cy = win.y + (win.height / 2) as i32;
+        s.click(cx, cy, MouseButton::Left, 1)
+            .unwrap_or_else(|e| panic!("live click into terminal failed: {e}"));
+        s.type_text("zen phase2 probe", Some(win.id))
+            .unwrap_or_else(|e| panic!("live type failed: {e}"));
+        s.press_key(&parse_key_chord("enter").unwrap())
+            .unwrap_or_else(|e| panic!("live enter failed: {e}"));
+
+        // cat writes the line as soon as Enter lands; poll the
+        // file instead of sleeping a fixed time.
+        let start = Instant::now();
+        let content = loop {
+            if let Ok(c) = std::fs::read_to_string(&out_file)
+                && c == "zen phase2 probe\n"
+            {
+                break c;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "typed text did not reach {} within {}ms (got {:?})",
+                out_file.display(),
+                start.elapsed().as_millis(),
+                std::fs::read_to_string(&out_file).ok()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(content, "zen phase2 probe\n");
+
+        let (path, size, w, h) = s
+            .screenshot(ScreenshotTarget::FullScreen { monitor: None })
+            .unwrap_or_else(|e| panic!("live screenshot after typing failed: {e}"));
+        assert!(size > 0 && path.exists());
+        let img = image::open(&path).expect("decode live screenshot");
+        assert_eq!(img.dimensions(), (w, h));
+        let demo_dir = PathBuf::from("/tmp/phase2-demo");
+        let _ = std::fs::create_dir_all(&demo_dir);
+        let _ = std::fs::copy(&path, demo_dir.join("live-type.png"));
+
+        s.press_key(&parse_key_chord("ctrl+c").unwrap())
+            .unwrap_or_else(|e| panic!("live ctrl+c failed: {e}"));
+        println!(
+            "live input: typed into terminal window id={} on {display}, read back {content:?}",
+            win.id
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tool-trait proof (brief: demo through the Tool trait): the
+    /// terminal flow driven exactly as the agent loop drives it —
+    /// `Tool::call` with JSON args for windows, click, type, key,
+    /// and screenshot.
+    #[cfg(unix)]
+    #[tokio::test]
+    // floor-guard: headed live test, drives real tools via DISPLAY; CI covers input through the fake backend
+    #[ignore = "headed: needs DISPLAY with a real window manager"]
+    async fn live_tools_type_into_terminal_via_tool_trait() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let display = headed_display();
+        let dir = tmpdir("live-tools-type");
+        let out_file = dir.join("typed.txt");
+        let script = dir.join("cat-to-file.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ncat > {}\n", out_file.display()),
+        )
+        .expect("write cat script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cat script");
+        let mut child = Command::new("xfce4-terminal")
+            .args(["--display", &display, "-e"])
+            .arg(&script)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xfce4-terminal");
+
+        let mut ctx = ToolContext::new(dir.clone(), "live-tools-type");
+        ctx.session_dir = Some(dir.clone());
+
+        // Poll computer_windows until the terminal appears; parse
+        // its id and geometry out of the tool output.
+        let start = Instant::now();
+        let (win_id, cx, cy) = loop {
+            let out = ComputerWindowsTool.call(json!({}), &ctx).await;
+            assert!(!out.is_error, "computer_windows failed: {}", out.content);
+            let found = out
+                .content
+                .lines()
+                .find(|l| l.to_lowercase().contains("terminal"))
+                .and_then(|line| {
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    let mut id = None;
+                    let mut geom = None;
+                    let mut pos = None;
+                    for (i, t) in toks.iter().enumerate() {
+                        if let Some(v) = t.strip_prefix("id=") {
+                            id = v.parse::<u32>().ok();
+                        }
+                        if t.contains('x') && toks.get(i + 1) == Some(&"at") {
+                            let mut wh = t.split('x');
+                            let w = wh.next()?.parse::<i32>().ok()?;
+                            let h = wh.next()?.parse::<i32>().ok()?;
+                            geom = Some((w, h));
+                            let mut xy = toks.get(i + 2)?.split(',');
+                            pos = Some((
+                                xy.next()?.parse::<i32>().ok()?,
+                                xy.next()?.parse::<i32>().ok()?,
+                            ));
+                        }
+                    }
+                    match (id, geom, pos) {
+                        (Some(id), Some((w, h)), Some((x, y))) => Some((id, x + w / 2, y + h / 2)),
+                        _ => None,
+                    }
+                });
+            if let Some(v) = found {
+                break v;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "no terminal window in computer_windows output within {}ms: {}",
+                start.elapsed().as_millis(),
+                out.content
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        let out = ComputerClickTool
+            .call(json!({"x": cx, "y": cy}), &ctx)
+            .await;
+        assert!(!out.is_error, "computer_click failed: {}", out.content);
+        assert!(out.content.contains("clicked left x1"), "{}", out.content);
+
+        let out = ComputerTypeTool
+            .call(
+                json!({"text": "zen phase2 tool probe", "window_id": win_id}),
+                &ctx,
+            )
+            .await;
+        assert!(!out.is_error, "computer_type failed: {}", out.content);
+        assert!(
+            out.content.contains("typed 21 characters"),
+            "{}",
+            out.content
+        );
+        assert!(
+            !out.content.contains("zen phase2 tool probe"),
+            "type report must not echo text: {}",
+            out.content
+        );
+
+        let out = ComputerKeyTool.call(json!({"key": "enter"}), &ctx).await;
+        assert!(!out.is_error, "computer_key failed: {}", out.content);
+
+        let start = Instant::now();
+        let content = loop {
+            if let Ok(c) = std::fs::read_to_string(&out_file)
+                && c == "zen phase2 tool probe\n"
+            {
+                break c;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "typed text did not reach the file within {}ms",
+                start.elapsed().as_millis()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert_eq!(content, "zen phase2 tool probe\n");
+
+        let out = ComputerScreenshotTool.call(json!({}), &ctx).await;
+        assert!(!out.is_error, "computer_screenshot failed: {}", out.content);
+        let path = out
+            .content
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("screenshot saved to "))
+            .map(PathBuf::from)
+            .expect("screenshot path in tool output");
+        assert!(path.exists());
+        let demo_dir = PathBuf::from("/tmp/phase2-demo");
+        let _ = std::fs::create_dir_all(&demo_dir);
+        let _ = std::fs::copy(&path, demo_dir.join("live-tools-type.png"));
+
+        let out = ComputerKeyTool.call(json!({"key": "ctrl+c"}), &ctx).await;
+        assert!(!out.is_error, "computer_key ctrl+c failed: {}", out.content);
+        println!(
+            "live tools: typed via Tool trait into terminal window id={win_id} on {display}, read back {content:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Click proof: the xmessage "okay" button closes the window,
+    /// so a landed click is observable in the window list — an
+    /// effect check, never a cross-process pointer query (Phase 0
+    /// consequence).
+    #[tokio::test]
+    // floor-guard: headed live test, clicks a real window via DISPLAY; CI covers input through the fake backend
+    #[ignore = "headed: needs DISPLAY with a real window manager"]
+    async fn live_input_click_closes_xmessage() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let display = headed_display();
+        let dir = tmpdir("live-input-click");
+        let mut child = Command::new("xmessage")
+            .args(["-display", &display, "-center", "zen phase2 click probe"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn xmessage");
+
+        let mut s = ComputerSession::new(
+            "live-input-click".to_string(),
+            dir.clone(),
+            default_backend(),
+            default_input_backend(),
+        );
+
+        let start = Instant::now();
+        let win = loop {
+            if let Ok(wins) = s.list_windows()
+                && let Some(w) = wins.iter().find(|w| w.app == "Xmessage")
+            {
+                break w.clone();
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "no xmessage window appeared within {}ms on {display}",
+                start.elapsed().as_millis()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        // The xmessage "okay" button sits at the window's
+        // bottom-left (Phase 1 demo geometry: 296x68 window, button
+        // centre ~27px from the left edge, ~17px above the bottom).
+        let bx = win.x + 27;
+        let by = win.y + win.height as i32 - 17;
+        s.click(bx, by, MouseButton::Left, 1)
+            .unwrap_or_else(|e| panic!("live click on okay failed: {e}"));
+
+        let start = Instant::now();
+        loop {
+            let gone = s
+                .list_windows()
+                .map(|wins| wins.iter().all(|w| w.id != win.id))
+                .unwrap_or(false);
+            if gone {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "xmessage window id={} still open {}ms after clicking ({bx}, {by}) on window {}x{} at {},{}",
+                win.id,
+                start.elapsed().as_millis(),
+                win.width,
+                win.height,
+                win.x,
+                win.y
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let (path, size, _, _) = s
+            .screenshot(ScreenshotTarget::FullScreen { monitor: None })
+            .unwrap_or_else(|e| panic!("live screenshot after click failed: {e}"));
+        assert!(size > 0 && path.exists());
+        let demo_dir = PathBuf::from("/tmp/phase2-demo");
+        let _ = std::fs::create_dir_all(&demo_dir);
+        let _ = std::fs::copy(&path, demo_dir.join("live-click.png"));
+        println!(
+            "live input: click at ({bx}, {by}) closed xmessage id={} on {display}",
+            win.id
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    // floor-guard: headed live test, moves the real pointer via DISPLAY; CI covers input through the fake backend
+    #[ignore = "headed: needs DISPLAY with a real X server"]
+    async fn live_input_pointer_location_reads_back() {
+        let display = headed_display();
+        let dir = tmpdir("live-input-pointer");
+        let mut s = ComputerSession::new(
+            "live-input-pointer".to_string(),
+            dir.clone(),
+            default_backend(),
+            default_input_backend(),
+        );
+        s.move_pointer(100, 100)
+            .unwrap_or_else(|e| panic!("live move on {display} failed: {e}"));
+        assert_eq!(
+            s.input
+                .pointer_location()
+                .unwrap_or_else(|e| panic!("live location on {display} failed: {e}")),
+            (100, 100),
+            "pointer read-back on {display}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

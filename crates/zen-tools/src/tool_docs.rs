@@ -19,6 +19,13 @@ pub fn tool_long_docs(name: &str) -> Option<&'static str> {
         "JobOutput" => include_str!("../../../docs/tools/joboutput.md"),
         "JobKill" => include_str!("../../../docs/tools/jobkill.md"),
         "delegate" => include_str!("../../../docs/tools/delegate.md"),
+        "computer_screenshot" => include_str!("../../../docs/tools/computer-screenshot.md"),
+        "computer_windows" => include_str!("../../../docs/tools/computer-windows.md"),
+        "computer_move" => include_str!("../../../docs/tools/computer-move.md"),
+        "computer_click" => include_str!("../../../docs/tools/computer-click.md"),
+        "computer_scroll" => include_str!("../../../docs/tools/computer-scroll.md"),
+        "computer_type" => include_str!("../../../docs/tools/computer-type.md"),
+        "computer_key" => include_str!("../../../docs/tools/computer-key.md"),
         _ => return None,
     })
 }
@@ -57,6 +64,13 @@ mod tests {
             "JobOutput",
             "JobKill",
             "delegate",
+            "computer_screenshot",
+            "computer_windows",
+            "computer_move",
+            "computer_click",
+            "computer_scroll",
+            "computer_type",
+            "computer_key",
         ] {
             let docs = tool_long_docs(name).unwrap_or_else(|| panic!("missing docs for {name}"));
             assert!(docs.contains(&format!("# {name}")) || docs.contains(name));

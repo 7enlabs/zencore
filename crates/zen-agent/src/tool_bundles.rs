@@ -62,9 +62,12 @@ pub fn tool_phase(name: &str) -> Option<ToolPhase> {
             Some(ToolPhase::Read)
         }
         "browser_click" | "browser_type" => Some(ToolPhase::Exec),
-        // Computer-use tools (stage 2 Phase 1): both observe tools
-        // are read-only.
+        // Computer-use tools (stage 2): the two observe tools are
+        // read-only; the five Phase 2 input tools mutate the
+        // desktop.
         "computer_screenshot" | "computer_windows" => Some(ToolPhase::Read),
+        "computer_move" | "computer_click" | "computer_scroll" | "computer_type"
+        | "computer_key" => Some(ToolPhase::Exec),
         // LSP navigation tools are genuinely read-only.
         "goto_definition" | "hover" | "find_references" | "diagnostics" => Some(ToolPhase::Read),
         // MCP tools have no per-tool read-only flag visible here:
@@ -160,11 +163,16 @@ impl FromStr for ToolBundle {
 // tools (computer_screenshot 206 tokens, computer_windows 62) joined
 // the Read phase; measured totals Core 1,107 / Read 2,045 / Exec
 // 1,556, each plus a small buffer. Write (1,403) still fits.
+// Raised 2026-12-01 (computer-use stage 2, Phase 2): five input
+// tools joined the Exec phase (full schemas there, deferred stubs
+// in Core/Read/Write); measured totals Core 1,358 / Read
+// 2,296 / Write 1,654 / Exec 2,174, each
+// plus a small buffer.
 pub const SCHEMA_TOKEN_BUDGETS: &[(ToolBundle, u64)] = &[
-    (ToolBundle::Core, 1_120),
-    (ToolBundle::Read, 2_060),
-    (ToolBundle::Write, 1_500),
-    (ToolBundle::Exec, 1_570),
+    (ToolBundle::Core, 1_370),
+    (ToolBundle::Read, 2_310),
+    (ToolBundle::Write, 1_670),
+    (ToolBundle::Exec, 2_190),
 ];
 
 pub fn deferred_stub(name: &str) -> ToolDefinition {
@@ -337,6 +345,15 @@ mod tests {
         assert_eq!(tool_phase("browser_navigate"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("computer_screenshot"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("computer_windows"), Some(ToolPhase::Read));
+        for tool in [
+            "computer_move",
+            "computer_click",
+            "computer_scroll",
+            "computer_type",
+            "computer_key",
+        ] {
+            assert_eq!(tool_phase(tool), Some(ToolPhase::Exec), "{tool}");
+        }
         assert_eq!(tool_phase("browser_content"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_screenshot"), Some(ToolPhase::Read));
         assert_eq!(tool_phase("browser_wait"), Some(ToolPhase::Read));

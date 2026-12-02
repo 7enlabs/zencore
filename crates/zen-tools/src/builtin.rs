@@ -2271,6 +2271,11 @@ pub fn builtin_tools() -> Vec<std::sync::Arc<dyn Tool>> {
         std::sync::Arc::new(crate::browser::BrowserTypeTool),
         std::sync::Arc::new(crate::computer::ComputerScreenshotTool),
         std::sync::Arc::new(crate::computer::ComputerWindowsTool),
+        std::sync::Arc::new(crate::computer::ComputerMoveTool),
+        std::sync::Arc::new(crate::computer::ComputerClickTool),
+        std::sync::Arc::new(crate::computer::ComputerScrollTool),
+        std::sync::Arc::new(crate::computer::ComputerTypeTool),
+        std::sync::Arc::new(crate::computer::ComputerKeyTool),
         std::sync::Arc::new(TodoWriteTool),
     ]
 }
@@ -2787,6 +2792,11 @@ mod tests {
                 "browser_type",
                 "computer_screenshot",
                 "computer_windows",
+                "computer_move",
+                "computer_click",
+                "computer_scroll",
+                "computer_type",
+                "computer_key",
                 "TodoWrite"
             ]
         );
@@ -2817,6 +2827,11 @@ mod tests {
                 && !readonly("WebSearch")
                 && !readonly("browser_click")
                 && !readonly("browser_type")
+                && !readonly("computer_move")
+                && !readonly("computer_click")
+                && !readonly("computer_scroll")
+                && !readonly("computer_type")
+                && !readonly("computer_key")
         );
     }
 

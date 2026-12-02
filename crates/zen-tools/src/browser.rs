@@ -273,6 +273,17 @@ pub fn text_hints_destructive(text: &str) -> bool {
         "send",
         "transfer",
         "unsubscribe",
+        // Close/quit/format wording (security review L4).
+        "close",
+        "quit",
+        "format",
+        "erase",
+        "overwrite",
+        // Vietnamese destructive wording (L4).
+        "xóa",
+        "xoá",
+        "hủy",
+        "huỷ",
     ]
     .iter()
     .any(|k| l.contains(k))
@@ -1822,6 +1833,13 @@ mod tests {
     fn destructive_hints_cover_keywords() {
         assert!(text_hints_destructive("Delete account"));
         assert!(text_hints_destructive("BUY NOW"));
+        assert!(text_hints_destructive("Close account"));
+        assert!(text_hints_destructive("Quit"));
+        assert!(text_hints_destructive("Format disk"));
+        assert!(text_hints_destructive("Erase all data"));
+        assert!(text_hints_destructive("Overwrite file"));
+        assert!(text_hints_destructive("Xóa tài khoản"));
+        assert!(text_hints_destructive("Hủy đăng ký"));
         assert!(!text_hints_destructive("Read more"));
         assert!(selector_hints_password("#password"));
         assert!(selector_hints_password("input[type=password]"));
