@@ -1506,13 +1506,29 @@ pub fn next_round(round: usize, max_rounds: usize, verdict: LiveGateVerdict) -> 
 /// or failed check, reruns once per infrastructure error,
 /// and never exceeds max_rounds rounds.
 pub async fn run_eval_loop(opts: &EvalOptions, max_rounds: usize) -> Result<Vec<EvalReport>> {
+    run_eval_loop_with(max_rounds, |round| {
+        let mut round_opts = opts.clone();
+        round_opts.round = round;
+        async move { run_eval(&round_opts).await }
+    })
+    .await
+}
+
+/// Loop core over an injected round runner, so the round
+/// sequencing is testable without a live backend.
+pub async fn run_eval_loop_with<F, Fut>(
+    max_rounds: usize,
+    mut run_round: F,
+) -> Result<Vec<EvalReport>>
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<EvalReport>>,
+{
     let max_rounds = max_rounds.max(1);
     let mut reports = Vec::new();
     let mut round = 1;
     loop {
-        let mut round_opts = opts.clone();
-        round_opts.round = round;
-        let report = run_eval(&round_opts).await?;
+        let report = run_round(round).await?;
         let verdict = verdict_from_str(&report.gate_verdict);
         reports.push(report);
         // Hard cap on rounds actually run, independent of
@@ -2395,6 +2411,49 @@ mod tests {
             loop_next(1, 1, LiveGateVerdict::RerunOnce),
             LoopAction::Stop
         );
+    }
+
+    fn scripted_report(verdict: &str) -> EvalReport {
+        EvalReport {
+            model: "scripted".into(),
+            eval_set_version: EVAL_SET_VERSION,
+            eval_set_hash: EVAL_SET_HASH.into(),
+            task_count: 0,
+            passed_count: 0,
+            dev_passed: 0,
+            dev_total: 0,
+            heldout_passed: 0,
+            heldout_total: 0,
+            gate_verdict: verdict.into(),
+            route: loop_route(verdict_from_str(verdict)).as_str().into(),
+            tasks: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn eval_loop_reruns_once_after_infra_error_then_passes() {
+        let seen_rounds = Arc::new(StdMutex::new(Vec::new()));
+        let seen = seen_rounds.clone();
+        let reports = run_eval_loop_with(3, move |round| {
+            seen.lock().unwrap().push(round);
+            let verdict = if round == 1 { "rerun-once" } else { "pass" };
+            std::future::ready(Ok(scripted_report(verdict)))
+        })
+        .await
+        .unwrap();
+        assert_eq!(reports.len(), 2, "one rerun, then the pass stops the loop");
+        assert_eq!(seen_rounds.lock().unwrap().as_slice(), [1, 2]);
+        assert_eq!(reports[1].gate_verdict, "pass");
+    }
+
+    #[tokio::test]
+    async fn eval_loop_never_exceeds_max_rounds_on_persistent_infra_errors() {
+        let reports = run_eval_loop_with(3, |_round| {
+            std::future::ready(Ok(scripted_report("rerun-once")))
+        })
+        .await
+        .unwrap();
+        assert_eq!(reports.len(), 3, "the hard cap ends the loop");
     }
 
     #[tokio::test]
