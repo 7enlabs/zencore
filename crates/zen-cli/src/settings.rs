@@ -2656,6 +2656,55 @@ mod tests {
     }
 
     #[test]
+    fn expected_key_prefix_covers_anthropic_and_openrouter() {
+        // Issue #668: only providers with a stable key prefix are
+        // checked. The anthropic case kills the mutant that deletes
+        // its match arm (it would fall through to `None` and skip
+        // the check).
+        assert_eq!(expected_key_prefix("openrouter"), Some("sk-or-"));
+        assert_eq!(expected_key_prefix("anthropic"), Some("sk-ant-"));
+        assert_eq!(expected_key_prefix("openai"), None);
+        assert_eq!(expected_key_prefix("unknown-provider"), None);
+    }
+
+    #[test]
+    fn anthropic_generic_key_with_wrong_prefix_is_an_error() {
+        // Issue #668: a generic ZEN_API_KEY that cannot be an
+        // Anthropic key must fail fast for an Anthropic base_url,
+        // naming the variable to set instead.
+        let err = check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-or-test",
+            "ZEN_API_KEY",
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ZEN_API_KEY"), "{msg}");
+        assert!(msg.contains("anthropic"), "{msg}");
+        assert!(msg.contains("sk-ant-"), "{msg}");
+        assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+
+        // A key with the Anthropic prefix passes from any source.
+        check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-ant-test",
+            "ZEN_API_KEY",
+            None,
+        )
+        .unwrap();
+
+        // The provider's own env var is trusted as explicit.
+        check_api_key_prefix(
+            "https://api.anthropic.com",
+            "proxy-key",
+            "ANTHROPIC_API_KEY",
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn provider_names_are_case_insensitive() {
         let _env = env_lock();
         let _ollama_env = clear_ollama_env();

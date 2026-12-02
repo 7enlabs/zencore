@@ -356,6 +356,13 @@ fn eval_report_output(
     }))
 }
 
+/// Issue #668: the doctor verifies the configured key with one
+/// best-effort probe, but only in an interactive, non-ollama run.
+/// Quiet runs stay silent and local ollama needs no key check.
+fn should_verify_key(quiet: bool, ollama: bool) -> bool {
+    !quiet && !ollama
+}
+
 async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Commands) -> Result<i32> {
     match sub {
         Commands::Doctor => {
@@ -382,7 +389,7 @@ async fn run_subcommand(cli: &Cli, cwd: &Path, home: Option<&Path>, sub: &Comman
             // dies with a bare 401 at the first prompt; the doctor now
             // says so up front. Best-effort: offline, quiet, ollama or
             // an unknown provider leaves the old line untouched.
-            let key_check = if !cli.quiet && !cfg.ollama {
+            let key_check = if should_verify_key(cli.quiet, cfg.ollama) {
                 match (cfg.api_key(), models::provider_for_base_url(&cfg.base_url)) {
                     (Some(key), Some(provider)) => {
                         Some((provider, models::check_api_key(&cfg.base_url, key).await))
@@ -1261,6 +1268,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zencore-lib-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn should_verify_key_only_for_interactive_non_ollama() {
+        // Issue #668: the doctor key probe runs only when the run
+        // is neither quiet nor ollama. The quiet case kills
+        // deleting the first `!`; the ollama case kills deleting
+        // the second; both kill `&&` -> `||`.
+        assert!(should_verify_key(false, false));
+        assert!(!should_verify_key(true, false));
+        assert!(!should_verify_key(false, true));
+        assert!(!should_verify_key(true, true));
     }
 
     #[tokio::test]
