@@ -31,6 +31,9 @@ enigo.workspace = true
 # Both crates are Linux-only, so they live behind a target gate and the
 # sandbox module compiles a warn-and-run stub on other platforms.
 [target.'cfg(target_os = "linux")'.dependencies]
+# Computer-use stage 2 (Phase 3): EWMH window backend (see workspace
+# Cargo.toml). Pure Rust like enigo's backend, so no musl gate.
+x11rb.workspace = true
 landlock = "0.4"
 seccompiler = "0.5"
 libc.workspace = true

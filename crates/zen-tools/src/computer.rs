@@ -9,6 +9,18 @@
 //! by enigo 0.6.1 behind one `InputBackend` trait. Tests use fake
 //! backends; live tests are `#[ignore]`-gated and run on a headed
 //! machine (Xvfb + a real window manager on the dev box).
+//! Phase 3 (windows and apps): `computer_launch`,
+//! `computer_focus` and `computer_close`, behind one
+//! `WindowBackend` trait (Linux X11 via EWMH, Windows via
+//! EnumWindows/SetForegroundWindow/WM_CLOSE, macOS via
+//! `open`/AppleScript; platforms without a real backend report
+//! unavailability instead of faking success). Window tools are
+//! stricter than the Phase 2 input tools: no allow rule ever
+//! auto-allows them, in any mode (launching an arbitrary app is
+//! strictly more powerful than a click), and `computer_close`
+//! needs its own approval whenever the window may hold unsaved
+//! changes (a backend that cannot tell always counts as
+//! "may hold").
 //!
 //! Decisions recorded here (Leader, PR #647 body):
 //! - Linux-first. The xcap backend is compiled out on musl builds
@@ -75,6 +87,9 @@ pub const COMPUTER_CLICK: &str = "computer_click";
 pub const COMPUTER_SCROLL: &str = "computer_scroll";
 pub const COMPUTER_TYPE: &str = "computer_type";
 pub const COMPUTER_KEY: &str = "computer_key";
+pub const COMPUTER_LAUNCH: &str = "computer_launch";
+pub const COMPUTER_FOCUS: &str = "computer_focus";
+pub const COMPUTER_CLOSE: &str = "computer_close";
 
 pub fn is_computer_tool(name: &str) -> bool {
     matches!(
@@ -86,16 +101,36 @@ pub fn is_computer_tool(name: &str) -> bool {
             | COMPUTER_SCROLL
             | COMPUTER_TYPE
             | COMPUTER_KEY
+            | COMPUTER_LAUNCH
+            | COMPUTER_FOCUS
+            | COMPUTER_CLOSE
     )
 }
 
-/// The mutating computer tools (plan section 5): desktop input.
-/// The permission gate never auto-allows them in any mode.
+/// The mutating computer tools (plan section 5): desktop input
+/// (Phase 2) and window/app management (Phase 3). The permission
+/// gate never auto-allows them in any mode.
 pub fn is_computer_mutating(name: &str) -> bool {
     matches!(
         name,
-        COMPUTER_MOVE | COMPUTER_CLICK | COMPUTER_SCROLL | COMPUTER_TYPE | COMPUTER_KEY
+        COMPUTER_MOVE
+            | COMPUTER_CLICK
+            | COMPUTER_SCROLL
+            | COMPUTER_TYPE
+            | COMPUTER_KEY
+            | COMPUTER_LAUNCH
+            | COMPUTER_FOCUS
+            | COMPUTER_CLOSE
     )
+}
+
+/// The Phase 3 window/app tools. Stricter than the Phase 2 input
+/// tools at the gate: an allow rule never auto-allows them in
+/// any mode (see the module note), so the gate returns `Ask`
+/// for them directly instead of falling through to the allow
+/// rules.
+pub fn is_computer_window_tool(name: &str) -> bool {
+    matches!(name, COMPUTER_LAUNCH | COMPUTER_FOCUS | COMPUTER_CLOSE)
 }
 
 /// Default downscale cap (Q8, Leader PR #647): the long edge of a
@@ -921,6 +956,799 @@ fn scroll_plan(delta_x: i32, delta_y: i32) -> Vec<(i32, enigo::Axis)> {
 /// builds compile and fail cleanly at call time.
 pub fn default_input_backend() -> Arc<dyn InputBackend> {
     Arc::new(EnigoInputBackend::new())
+}
+
+// ---------------------------------------------------------------------------
+// Windows and apps (Phase 3): launch/focus/close behind one trait.
+// Per-OS implementation follows the Phase 0 matrix: Linux X11 is
+// the measured backend (EWMH via x11rb); Windows and macOS are
+// implemented but headed-unmeasured (the phase PR states this);
+// Wayland window management needs the desktop portal per session
+// and reports unavailability instead of injecting silently.
+// ---------------------------------------------------------------------------
+
+/// Whether a window may hold unsaved changes, best effort (plan
+/// Phase 3). No supported OS exposes a reliable per-window dirty
+/// flag to another process (X11 has no standard flag at all), so
+/// real backends report `Unknown` and `computer_close` always
+/// asks for its own approval; `Clean` exists for backends that
+/// can prove it and for tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsavedState {
+    Clean,
+    Dirty,
+    Unknown,
+}
+
+impl UnsavedState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UnsavedState::Clean => "clean",
+            UnsavedState::Dirty => "dirty",
+            UnsavedState::Unknown => "unknown",
+        }
+    }
+
+    /// Anything but proven-clean may lose work on close, so it
+    /// needs the separate close approval.
+    pub fn may_hold_unsaved(self) -> bool {
+        self != UnsavedState::Clean
+    }
+}
+
+/// The one trait every window/app call goes through (plan
+/// section 7). Production code uses the per-OS backend; tests
+/// use a fake desktop that records calls and mutates its canned
+/// window list. Agent data never enters a shell string: apps
+/// launch through structured argv (`std::process::Command`),
+/// URLs through the OS opener API, and macOS AppleScript
+/// receives its inputs as argv, never interpolated.
+pub trait WindowBackend: Send + Sync {
+    /// Launch an app by name or path with structured argv.
+    /// Returns the spawned pid, or 0 when the OS launcher does
+    /// not expose one (macOS `open`); window matching then
+    /// falls back to the new-window diff.
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String>;
+    /// Open an http(s) URL in the default browser. The caller
+    /// runs the browser target check first (plan risk 6).
+    fn launch_url(&self, url: &str) -> Result<(), String>;
+    fn focus(&self, window_id: u32) -> Result<(), String>;
+    fn close(&self, window_id: u32) -> Result<(), String>;
+    fn unsaved_state(&self, window_id: u32) -> UnsavedState;
+    /// The window owned by `pid`, for launch matching
+    /// (EWMH `_NET_WM_PID` on X11, `EnumWindows` on Windows).
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String>;
+}
+
+/// Pick the window a launch produced: the pid-matched window
+/// wins when it is in the current list; otherwise the smallest
+/// window id that was not open before the launch (an app whose
+/// launcher forked, e.g. a single-instance terminal, still
+/// matches by diff). `None` while no new window has appeared.
+pub fn pick_launched_window(
+    before: &[u32],
+    current: &[WindowInfo],
+    pid_window: Option<u32>,
+) -> Option<WindowInfo> {
+    if let Some(id) = pid_window
+        && let Some(w) = current.iter().find(|w| w.id == id)
+    {
+        return Some(w.clone());
+    }
+    current
+        .iter()
+        .filter(|w| !before.contains(&w.id))
+        .min_by_key(|w| w.id)
+        .cloned()
+}
+
+/// Whether `window_id` is the focused window in this list.
+pub fn window_focused(windows: &[WindowInfo], window_id: u32) -> bool {
+    windows.iter().any(|w| w.id == window_id && w.focused)
+}
+
+/// Whether `window_id` no longer appears in this list.
+pub fn window_gone(windows: &[WindowInfo], window_id: u32) -> bool {
+    !windows.iter().any(|w| w.id == window_id)
+}
+
+/// Host part of a URL for audit lines: the audit logs the host
+/// only, never the full URL (a query string can carry tokens).
+/// Unparseable input yields an empty host.
+pub fn url_host(url: &str) -> String {
+    let rest = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => return String::new(),
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = match authority.rsplit_once('@') {
+        Some((_, host_port)) => host_port,
+        None => authority,
+    };
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
+        // IPv6 literal: keep up to the closing bracket.
+        stripped.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.to_ascii_lowercase()
+}
+
+/// Spawn a GUI app detached: structured argv only, stdio
+/// nulled, and a reaper thread waits on the child so an exited
+/// app never lingers as a zombie. Returns the child pid.
+fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
+    let child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("launch {program:?}: {e}"))?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Whether an `XDG_SESSION_TYPE` value names a Wayland session,
+/// where EWMH window management does not apply (plan risk 1:
+/// the portal flow asks the user per session; there is no
+/// silent path, so the X11 backend reports unavailability).
+fn wayland_session_type(session_type: Option<&str>) -> bool {
+    session_type.is_some_and(|t| t.eq_ignore_ascii_case("wayland"))
+}
+
+const WAYLAND_UNAVAILABLE: &str = "window management is not available on Wayland without the desktop portal (the compositor must approve remote-desktop access per session); this build ships the X11 backend only, so launch/focus/close are observe-only here";
+
+/// Parse a 32-bit-format X11 property value into cardinals.
+/// A non-32 format or a trailing partial word yields no
+/// phantom values.
+#[cfg(any(test, target_os = "linux"))]
+fn parse_cardinals(value: &[u8], format: u8) -> Vec<u32> {
+    if format != 32 {
+        return Vec::new();
+    }
+    value
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+/// EWMH `_NET_ACTIVE_WINDOW` client-message data: source 1
+/// (application), timestamp 0 (CurrentTime), no requestor
+/// active window.
+#[cfg(any(test, target_os = "linux"))]
+fn ewmh_focus_data() -> [u32; 5] {
+    [1, 0, 0, 0, 0]
+}
+
+/// EWMH `_NET_CLOSE_WINDOW` client-message data: timestamp 0
+/// (CurrentTime), source 1 (application).
+#[cfg(any(test, target_os = "linux"))]
+fn ewmh_close_data() -> [u32; 5] {
+    [0, 1, 0, 0, 0]
+}
+
+/// Windows UIPI check, platform-independent core: a target
+/// whose integrity level is above our own is elevated, and a
+/// non-elevated agent cannot focus or close it. Unknown levels
+/// never count as elevated (the focus call itself then reports
+/// the refusal).
+#[cfg(any(test, target_os = "windows"))]
+fn integrity_is_elevated(target: Option<u32>, own: Option<u32>) -> bool {
+    match (target, own) {
+        (Some(t), Some(o)) => t > o,
+        _ => false,
+    }
+}
+
+/// `ShellExecuteW` reports success as a value above 32.
+#[cfg(any(test, target_os = "windows"))]
+fn shell_execute_ok(result: isize) -> bool {
+    result > 32
+}
+
+/// Fixed AppleScript for focusing by pid; the pid arrives as
+/// argv (never interpolated into the script text).
+#[cfg(any(test, target_os = "macos"))]
+const MAC_FOCUS_SCRIPT: &str = "on run argv\nset targetPid to (item 1 of argv) as integer\ntell application \"System Events\" to set frontmost of (first process whose unix id is targetPid) to true\nend run";
+
+/// Fixed AppleScript for closing one window by pid + title,
+/// both passed as argv. AXClose presses the window's close
+/// button, so an app with unsaved changes can still show its
+/// save prompt (the session then reports the window as still
+/// open instead of forcing it).
+#[cfg(any(test, target_os = "macos"))]
+const MAC_CLOSE_SCRIPT: &str = "on run argv\nset targetPid to (item 1 of argv) as integer\nset targetTitle to item 2 of argv\ntell application \"System Events\"\ntell (first process whose unix id is targetPid)\nperform action \"AXClose\" of (first window whose name is targetTitle)\nend tell\nend tell\nend run";
+
+/// Turn an osascript failure into a user-actionable error: a
+/// TCC denial names the exact Settings path (plan risk 2)
+/// instead of surfacing a bare AppleScript code.
+#[cfg(any(test, target_os = "macos"))]
+fn osascript_error(action: &str, stderr: &str) -> String {
+    let first = stderr.lines().next().unwrap_or("").trim();
+    if stderr.contains("-1743") || stderr.to_ascii_lowercase().contains("not authorized") {
+        format!(
+            "{action} was refused by macOS privacy controls: grant Accessibility (and Automation for System Events) to this app in System Settings > Privacy & Security > Accessibility, then restart the app and retry"
+        )
+    } else if first.is_empty() {
+        format!("{action} failed: osascript reported no detail")
+    } else {
+        format!("{action} failed: {first}")
+    }
+}
+
+/// Linux X11 backend: EWMH over x11rb (Phase 0 measured stack:
+/// Xvfb + openbox; xfwm4 does not publish the stacking list
+/// xcap needs, and bare Xvfb has no window manager at all).
+#[cfg(target_os = "linux")]
+pub struct X11WindowBackend;
+
+#[cfg(target_os = "linux")]
+fn x11_connect() -> Result<(x11rb::rust_connection::RustConnection, u32), String> {
+    use x11rb::connection::Connection as _;
+    if wayland_session_type(std::env::var("XDG_SESSION_TYPE").ok().as_deref()) {
+        return Err(WAYLAND_UNAVAILABLE.to_string());
+    }
+    let (conn, screen_num) = x11rb::rust_connection::RustConnection::connect(None)
+        .map_err(|e| format!("connect to X server: {e} (window management needs an X11 session with a window manager)"))?;
+    let root = conn
+        .setup()
+        .roots
+        .get(screen_num)
+        .map(|s| s.root)
+        .ok_or_else(|| "X server reported no screen".to_string())?;
+    Ok((conn, root))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_atom(
+    conn: &x11rb::rust_connection::RustConnection,
+    name: &str,
+) -> Result<u32, String> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    conn.intern_atom(false, name.as_bytes())
+        .map_err(|e| format!("intern atom {name}: {e}"))?
+        .reply()
+        .map(|r| r.atom)
+        .map_err(|e| format!("intern atom {name}: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_send_ewmh(
+    conn: &x11rb::rust_connection::RustConnection,
+    root: u32,
+    window: u32,
+    atom: u32,
+    data: [u32; 5],
+) -> Result<(), String> {
+    use x11rb::connection::Connection as _;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _, EventMask};
+    let event = ClientMessageEvent::new(32, window, atom, data);
+    conn.send_event(
+        false,
+        root,
+        EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|e| format!("send EWMH message: {e}"))?
+    .check()
+    .map_err(|e| format!("send EWMH message: {e}"))?;
+    conn.flush().map_err(|e| format!("flush X connection: {e}"))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_cardinal_property(
+    conn: &x11rb::rust_connection::RustConnection,
+    window: u32,
+    atom: u32,
+    cardinal_atom: u32,
+) -> Result<Vec<u32>, String> {
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    let reply = conn
+        .get_property(false, window, atom, cardinal_atom, 0, u32::MAX)
+        .map_err(|e| format!("read X property: {e}"))?
+        .reply()
+        .map_err(|e| format!("read X property: {e}"))?;
+    Ok(parse_cardinals(&reply.value, reply.format))
+}
+
+#[cfg(target_os = "linux")]
+impl WindowBackend for X11WindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        spawn_detached(app, args)
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        spawn_detached("xdg-open", &[url.to_string()]).map(|_| ())
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let (conn, root) = x11_connect()?;
+        let atom = x11_atom(&conn, "_NET_ACTIVE_WINDOW")?;
+        x11_send_ewmh(&conn, root, window_id, atom, ewmh_focus_data())
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let (conn, root) = x11_connect()?;
+        let atom = x11_atom(&conn, "_NET_CLOSE_WINDOW")?;
+        x11_send_ewmh(&conn, root, window_id, atom, ewmh_close_data())
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // X11/EWMH has no standard per-window dirty flag, so
+        // the state is honestly unknown and close always asks
+        // for its own approval (plan Phase 3).
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        let (conn, root) = x11_connect()?;
+        let cardinal = x11_atom(&conn, "CARDINAL")?;
+        let pid_atom = x11_atom(&conn, "_NET_WM_PID")?;
+        // _NET_CLIENT_LIST is the EWMH list; some window
+        // managers publish only the stacking variant, so fall
+        // back to it when the plain list is empty.
+        let mut clients = x11_cardinal_property(
+            &conn,
+            root,
+            x11_atom(&conn, "_NET_CLIENT_LIST")?,
+            cardinal,
+        )?;
+        if clients.is_empty() {
+            clients = x11_cardinal_property(
+                &conn,
+                root,
+                x11_atom(&conn, "_NET_CLIENT_LIST_STACKING")?,
+                cardinal,
+            )?;
+        }
+        for window in clients {
+            let pids = x11_cardinal_property(&conn, window, pid_atom, cardinal)?;
+            if pids.first() == Some(&pid) {
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Windows backend: hand-declared user32/kernel32/advapi32 FFI
+/// (no new dependency; the `windows` crate stays enigo's).
+/// Headed-unmeasured in Phase 3 (no Windows machine in the
+/// spike); the session verifies every effect through the
+/// window list, so a refused call surfaces as an error, never
+/// as fake success.
+#[cfg(target_os = "windows")]
+pub struct WindowsWindowBackend;
+
+#[cfg(target_os = "windows")]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub type Hwnd = *mut c_void;
+    pub type Handle = *mut c_void;
+    pub type EnumWindowsProc = unsafe extern "system" fn(Hwnd, isize) -> i32;
+
+    pub const WM_CLOSE: u32 = 0x0010;
+    pub const SW_SHOWNORMAL: i32 = 1;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const TOKEN_QUERY: u32 = 0x0008;
+    pub const TOKEN_INTEGRITY_LEVEL: u32 = 25;
+
+    #[repr(C)]
+    pub struct SidAndAttributes {
+        pub sid: *mut c_void,
+        pub attributes: u32,
+    }
+
+    #[repr(C)]
+    pub struct TokenMandatoryLabel {
+        pub label: SidAndAttributes,
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        pub fn EnumWindows(callback: EnumWindowsProc, lparam: isize) -> i32;
+        pub fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        pub fn IsWindow(hwnd: Hwnd) -> i32;
+        pub fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        pub fn SetForegroundWindow(hwnd: Hwnd) -> i32;
+        pub fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+        pub fn ShellExecuteW(
+            hwnd: Hwnd,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn GetCurrentProcess() -> Handle;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        pub fn CloseHandle(handle: Handle) -> i32;
+        pub fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        pub fn OpenProcessToken(process: Handle, access: u32, token: *mut Handle) -> i32;
+        pub fn GetTokenInformation(
+            token: Handle,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+            ret_len: *mut u32,
+        ) -> i32;
+        pub fn GetSidSubAuthorityCount(sid: *mut c_void) -> *mut u8;
+        pub fn GetSidSubAuthority(sid: *mut c_void, index: u32) -> *mut u32;
+    }
+
+    pub fn wide(s: &str) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt as _;
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Integrity level (last SID sub-authority) of a process
+    /// token, or `None` when any step fails.
+    pub fn integrity_level(pid: Option<u32>) -> Option<u32> {
+        // SAFETY: every handle opened here is closed before
+        // returning; the token-info buffer is sized by the
+        // first GetTokenInformation call and only read while
+        // it is alive.
+        unsafe {
+            let (process, owned) = match pid {
+                Some(pid) => {
+                    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                    if h.is_null() {
+                        return None;
+                    }
+                    (h, true)
+                }
+                None => (GetCurrentProcess(), false),
+            };
+            let mut token: Handle = std::ptr::null_mut();
+            let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token);
+            if owned {
+                CloseHandle(process);
+            }
+            if opened == 0 || token.is_null() {
+                return None;
+            }
+            let mut len: u32 = 0;
+            GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                std::ptr::null_mut(),
+                0,
+                &mut len,
+            );
+            if len == 0 {
+                CloseHandle(token);
+                return None;
+            }
+            let mut buffer = vec![0u8; len as usize];
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_INTEGRITY_LEVEL,
+                buffer.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            );
+            CloseHandle(token);
+            if ok == 0 {
+                return None;
+            }
+            let label = &*(buffer.as_ptr().cast::<TokenMandatoryLabel>());
+            let sid = label.label.sid;
+            if sid.is_null() {
+                return None;
+            }
+            let count_ptr = GetSidSubAuthorityCount(sid);
+            if count_ptr.is_null() {
+                return None;
+            }
+            let count = *count_ptr;
+            if count == 0 {
+                return None;
+            }
+            let rid_ptr = GetSidSubAuthority(sid, u32::from(count) - 1);
+            if rid_ptr.is_null() {
+                return None;
+            }
+            Some(*rid_ptr)
+        }
+    }
+
+    pub struct EnumCtx {
+        pub pid: u32,
+        pub found: u32,
+    }
+
+    pub unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        // SAFETY: lparam is the &mut EnumCtx the caller passed
+        // to EnumWindows; it outlives the enumeration.
+        unsafe {
+            let ctx = &mut *(lparam as *mut EnumCtx);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.pid {
+                ctx.found = hwnd as usize as u32;
+                return 0;
+            }
+            1
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowsWindowBackend {
+    fn hwnd(window_id: u32) -> Result<win32::Hwnd, String> {
+        let hwnd = window_id as usize as win32::Hwnd;
+        // SAFETY: IsWindow only reads the handle value.
+        if unsafe { win32::IsWindow(hwnd) } == 0 {
+            return Err(format!("no window with id {window_id}"));
+        }
+        Ok(hwnd)
+    }
+
+    fn pid_of(hwnd: win32::Hwnd) -> u32 {
+        let mut pid: u32 = 0;
+        // SAFETY: pid is a live local the call writes through.
+        unsafe { win32::GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    fn refuse_if_elevated(window_id: u32, pid: u32, action: &str) -> Result<(), String> {
+        if integrity_is_elevated(
+            win32::integrity_level(Some(pid)),
+            win32::integrity_level(None),
+        ) {
+            return Err(format!(
+                "cannot {action} window {window_id}: it belongs to an elevated process (pid {pid}), and Windows UIPI blocks a non-elevated agent from acting on it; run the agent elevated or act on the window manually"
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl WindowBackend for WindowsWindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        spawn_detached(app, args)
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        let operation = win32::wide("open");
+        let file = win32::wide(url);
+        // SAFETY: both wide strings are NUL-terminated and
+        // outlive the call; null HWND/params/directory are
+        // documented ShellExecuteW inputs.
+        let result = unsafe {
+            win32::ShellExecuteW(
+                std::ptr::null_mut(),
+                operation.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                win32::SW_SHOWNORMAL,
+            )
+        };
+        if shell_execute_ok(result) {
+            Ok(())
+        } else {
+            Err(format!("open URL in default browser: ShellExecuteW returned {result}"))
+        }
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let hwnd = Self::hwnd(window_id)?;
+        Self::refuse_if_elevated(window_id, Self::pid_of(hwnd), "focus")?;
+        // SAFETY: hwnd was validated by IsWindow above.
+        if unsafe { win32::SetForegroundWindow(hwnd) } == 0 {
+            return Err(format!(
+                "SetForegroundWindow refused window {window_id}: the window may be elevated (UIPI) or foreground-locked by another app"
+            ));
+        }
+        Ok(())
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let hwnd = Self::hwnd(window_id)?;
+        Self::refuse_if_elevated(window_id, Self::pid_of(hwnd), "close")?;
+        // SAFETY: hwnd was validated by IsWindow above.
+        // WM_CLOSE asks the app to close; it may still show a
+        // save prompt, which the session's disappearance check
+        // reports instead of forcing the window shut.
+        if unsafe { win32::PostMessageW(hwnd, win32::WM_CLOSE, 0, 0) } == 0 {
+            // SAFETY: GetLastError reads thread-local state.
+            let code = unsafe { win32::GetLastError() };
+            return Err(format!(
+                "PostMessageW(WM_CLOSE) to window {window_id} failed (error {code}); the window may be elevated (UIPI)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // Windows exposes no reliable per-window dirty flag to
+        // another process; WM_CLOSE lets the app prompt, and
+        // close always asks for its own approval first.
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        let mut ctx = win32::EnumCtx { pid, found: 0 };
+        // SAFETY: ctx outlives the synchronous enumeration.
+        unsafe { win32::EnumWindows(win32::enum_proc, &mut ctx as *mut _ as isize) };
+        Ok(if ctx.found == 0 { None } else { Some(ctx.found) })
+    }
+}
+
+/// macOS backend: `open` for launch, System Events AppleScript
+/// (argv-passed) for focus/close, xcap for pid/title lookup.
+/// Headed-unmeasured in Phase 3; TCC denials surface with the
+/// Settings path, and the session verifies every effect
+/// through the window list.
+#[cfg(target_os = "macos")]
+pub struct MacWindowBackend;
+
+#[cfg(target_os = "macos")]
+fn mac_window(window_id: u32) -> Result<(u32, String), String> {
+    let windows = xcap::Window::all().map_err(|e| format!("list windows: {e}"))?;
+    for w in &windows {
+        if w.id().ok() == Some(window_id) {
+            let pid = w
+                .pid()
+                .map_err(|e| format!("window {window_id} pid: {e}"))?;
+            let title = w.title().unwrap_or_default();
+            return Ok((pid, title));
+        }
+    }
+    Err(format!("no window with id {window_id}"))
+}
+
+#[cfg(target_os = "macos")]
+fn run_osascript(action: &str, script: &str, argv: &[String]) -> Result<(), String> {
+    let output = std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script)
+        .arg("--")
+        .args(argv)
+        .output()
+        .map_err(|e| format!("run osascript: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(osascript_error(
+            action,
+            &String::from_utf8_lossy(&output.stderr),
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl WindowBackend for MacWindowBackend {
+    fn launch(&self, app: &str, args: &[String]) -> Result<u32, String> {
+        // A direct binary path spawns directly (real pid); an
+        // app name or .app bundle goes through `open -a`, which
+        // does not expose the pid (0 = match by window diff).
+        if app.contains('/') && !app.ends_with(".app") {
+            return spawn_detached(app, args);
+        }
+        let mut open_args = vec!["-a".to_string(), app.to_string()];
+        if !args.is_empty() {
+            open_args.push("--args".to_string());
+            open_args.extend(args.iter().cloned());
+        }
+        spawn_detached("open", &open_args).map(|_| 0)
+    }
+
+    fn launch_url(&self, url: &str) -> Result<(), String> {
+        spawn_detached("open", &[url.to_string()]).map(|_| ())
+    }
+
+    fn focus(&self, window_id: u32) -> Result<(), String> {
+        let (pid, _title) = mac_window(window_id)?;
+        run_osascript("focus window", MAC_FOCUS_SCRIPT, &[pid.to_string()])
+    }
+
+    fn close(&self, window_id: u32) -> Result<(), String> {
+        let (pid, title) = mac_window(window_id)?;
+        if title.trim().is_empty() {
+            return Err(format!(
+                "cannot close window {window_id}: its title could not be read, so the Accessibility window cannot be identified safely"
+            ));
+        }
+        run_osascript(
+            "close window",
+            MAC_CLOSE_SCRIPT,
+            &[pid.to_string(), title],
+        )
+    }
+
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        // Accessibility exposes no reliable dirty flag across
+        // apps; AXClose lets the app prompt, and close always
+        // asks for its own approval first.
+        UnsavedState::Unknown
+    }
+
+    fn window_for_pid(&self, pid: u32) -> Result<Option<u32>, String> {
+        let windows = xcap::Window::all().map_err(|e| format!("list windows: {e}"))?;
+        for w in &windows {
+            if w.pid().ok() == Some(pid) {
+                return Ok(w.id().ok());
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Platforms without a Phase 3 backend: window management is
+/// observe-only there (plan Phase 0 rule), reported clearly
+/// instead of faked.
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+pub struct UnavailableWindowBackend;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+impl WindowBackend for UnavailableWindowBackend {
+    fn launch(&self, _app: &str, _args: &[String]) -> Result<u32, String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn launch_url(&self, _url: &str) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn focus(&self, _window_id: u32) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn close(&self, _window_id: u32) -> Result<(), String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+    fn unsaved_state(&self, _window_id: u32) -> UnsavedState {
+        UnsavedState::Unknown
+    }
+    fn window_for_pid(&self, _pid: u32) -> Result<Option<u32>, String> {
+        Err(WINDOW_UNAVAILABLE.to_string())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+const WINDOW_UNAVAILABLE: &str = "window management is not available on this platform (observe-only: computer_windows and computer_screenshot still work where a capture backend exists)";
+
+/// The window backend the tools use, per the Phase 0 matrix.
+pub fn default_window_backend() -> Arc<dyn WindowBackend> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(X11WindowBackend)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(WindowsWindowBackend)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(MacWindowBackend)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    {
+        Arc::new(UnavailableWindowBackend)
+    }
 }
 
 /// Union of all monitor rectangles: (min_x, min_y, max_x, max_y)
