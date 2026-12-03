@@ -16,6 +16,8 @@ env:
   # Tests spawn the real `zen` binary with a fresh temp HOME, so opt out
   # of the first-run telemetry notice + ping for every CI run.
   DO_NOT_TRACK: "1"
+permissions:
+  contents: read
 jobs:
   changes:
     # Paths filter by PR type: the expensive cross-platform build
@@ -24,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
+      contents: read
       pull-requests: read
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
