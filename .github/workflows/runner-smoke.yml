@@ -3,6 +3,8 @@ name: Runner smoke (self-hosted)
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
 jobs:
   smoke:
     runs-on: [self-hosted, zc-self]
