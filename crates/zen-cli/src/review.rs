@@ -863,6 +863,25 @@ fn print_stream_json(report: &ReviewReport, threshold: Severity, exit_code: i32)
     }
 }
 
+/// Agent configuration for a review run (issue #685). Extracted
+/// from run_review so the wiring is directly testable: the
+/// delete-field mutants on model, system_prompt, max_turns and
+/// auto_compact_threshold survived because nothing asserted the
+/// values the review agent runs with. permission_mode stays the
+/// explicit Default (review is read-only and must never bypass);
+/// its delete-field mutant is equivalent and excluded in
+/// .cargo/mutants.toml.
+fn review_agent_config(model: String) -> zen_agent::AgentConfig {
+    zen_agent::AgentConfig {
+        model,
+        system_prompt: review_system_prompt(),
+        max_turns: 8,
+        permission_mode: PermissionMode::Default,
+        auto_compact_threshold: None,
+        ..Default::default()
+    }
+}
+
 pub async fn run_review(
     cli: &Cli,
     cwd: &Path,
@@ -952,14 +971,7 @@ pub async fn run_review(
     let llm = cfg.llm_client(sink.clone());
     let session_id = format!("review-{}", uuid::Uuid::new_v4().hyphenated());
     let ctx = ToolContext::new(cwd.to_path_buf(), session_id.clone());
-    let config = zen_agent::AgentConfig {
-        model: cfg.model.clone(),
-        system_prompt: review_system_prompt(),
-        max_turns: 8,
-        permission_mode: PermissionMode::Default,
-        auto_compact_threshold: None,
-        ..Default::default()
-    };
+    let config = review_agent_config(cfg.model.clone());
     let mut agent = zen_agent::Agent::new(
         llm,
         registry,
@@ -1088,6 +1100,32 @@ mod tests {
                 .success()
         );
         dir
+    }
+
+    #[test]
+    fn review_agent_config_wires_every_field() {
+        // Issue #685: the delete-field mutants on model,
+        // system_prompt, max_turns and auto_compact_threshold in
+        // run_review survived because nothing asserted the config
+        // the review agent runs with. Every sentinel differs from
+        // AgentConfig::default, so deleting any wired field falls
+        // back to the default and fails here. permission_mode is
+        // pinned to Default: deleting it is equivalent today
+        // (AgentConfig::default is also Default) and excluded in
+        // .cargo/mutants.toml, and pinning it makes a default
+        // change fail loudly instead of silently flipping the
+        // exclusion premise.
+        let config = review_agent_config("review-model-685".to_string());
+        assert_eq!(config.model, "review-model-685");
+        assert_eq!(config.system_prompt, review_system_prompt());
+        assert!(!config.system_prompt.is_empty());
+        assert_eq!(config.max_turns, 8);
+        assert!(
+            matches!(config.permission_mode, PermissionMode::Default),
+            "review must stay in the default permission mode, got {:?}",
+            config.permission_mode
+        );
+        assert_eq!(config.auto_compact_threshold, None);
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
