@@ -768,6 +768,46 @@ fn short_error(msg: &str) -> String {
     s
 }
 
+/// True when `msg` carries `code` as a standalone status token: the
+/// characters around the match must not be alphanumeric, so "4010",
+/// "1401" and ids like "gpt-401x" do not count as a 401 status.
+fn contains_status_code(msg: &str, code: &str) -> bool {
+    msg.match_indices(code).any(|(i, _)| {
+        let before_ok = msg[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        let after_ok = msg[i + code.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_ascii_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
+/// True when a probe failure is a rejected key (401 / unauthorized):
+/// every model at the same base URL shares the key, so one such
+/// failure means the rest will fail identically (issue #668). Only the
+/// wrong-key shape fails fast; other failures (model not found, rate
+/// limit, timeout) keep probing the remaining models. A 403 is
+/// deliberately not a fail-fast shape here: it can gate a single
+/// model (tier or data-policy limits) while the key still works for
+/// the rest, unlike the doctor's key check, which probes the key
+/// itself and treats 401/403 alike as a rejected key.
+fn is_auth_probe_error(msg: &str) -> bool {
+    contains_status_code(msg, "401")
+        || msg.contains("Unauthorized")
+        || msg.contains("unauthorized")
+        || msg.contains("authentication failed")
+}
+
+/// True when a probe failed because the provider rejected the key
+/// (issue #668): the same key serves every model at this base URL,
+/// so `models_command` stops instead of repeating the failure.
+fn probe_rejected_key(probe: &ModelProbe) -> bool {
+    !probe.success && probe.last_error.as_deref().is_some_and(is_auth_probe_error)
+}
+
 pub struct ProbeClient {
     base_url: String,
     api_key: Option<String>,
@@ -885,6 +925,45 @@ pub struct DiscoveredModel {
 
 fn id_looks_free(id: &str) -> bool {
     id.ends_with(":free")
+}
+
+/// Result of verifying an API key against a base URL (issue #668):
+/// the doctor reports whether the key actually works, instead of
+/// just "configured".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyCheck {
+    /// The provider accepted the key (2xx from GET /models).
+    Valid,
+    /// The provider rejected the key (401/403).
+    Rejected,
+    /// Could not tell (network error, timeout, other status).
+    Unknown,
+}
+
+/// Verify an API key against a base URL by calling GET /models once.
+/// Best-effort: never fails, and never takes long (5s timeout), so the
+/// doctor stays usable offline.
+pub async fn check_api_key(base_url: &str, api_key: &str) -> KeyCheck {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let http = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return KeyCheck::Unknown,
+    };
+    let resp = match http.get(&url).bearer_auth(api_key).send().await {
+        Ok(r) => r,
+        Err(_) => return KeyCheck::Unknown,
+    };
+    let status = resp.status().as_u16();
+    if (200..300).contains(&status) {
+        KeyCheck::Valid
+    } else if status == 401 || status == 403 {
+        KeyCheck::Rejected
+    } else {
+        KeyCheck::Unknown
+    }
 }
 
 pub async fn fetch_models_list(base_url: &str, api_key: Option<&str>) -> Vec<DiscoveredModel> {
@@ -1051,6 +1130,21 @@ pub async fn models_command(
                             probe.last_error.as_deref().unwrap_or("unknown error")
                         )
                     }
+                );
+            }
+            // Issue #668: one rejected key fails every probe identically
+            // (same key, same base URL), so stop after the first 401
+            // instead of repeating it for each model.
+            if probe_rejected_key(&probe) {
+                let provider = provider_for_base_url(&cfg.base_url);
+                let env = provider
+                    .and_then(provider_api_key_env)
+                    .unwrap_or("ZEN_API_KEY");
+                anyhow::bail!(
+                    "API key rejected by {} ({}). The key does not belong to this provider: set {}, or change --base-url.",
+                    cfg.base_url,
+                    probe.last_error.as_deref().unwrap_or("unauthorized"),
+                    env
                 );
             }
             results.push(probe);
@@ -1345,6 +1439,127 @@ mod tests {
         let r = probe_model(&b, "m", "p", None, true).await;
         assert!(!r.success);
         assert_eq!(r.score, 0.0);
+    }
+
+    #[test]
+    fn is_auth_probe_error_matches_each_auth_shape_alone() {
+        // Issue #668 fail-fast: each auth shape on its own must match.
+        // A single-shape message kills the `||` -> `&&` mutant on the
+        // join before it, because the mutant then needs two shapes at
+        // once; every case here also kills `-> false`.
+        for msg in [
+            "401",
+            "HTTP 401 from provider",
+            "status=401,",
+            "(401)",
+            "HTTP status client error (401 Unauthorized) for url",
+            "Unauthorized",
+            "unauthorized",
+            "authentication failed",
+            "request failed: authentication failed for key",
+        ] {
+            assert!(is_auth_probe_error(msg), "auth shape must match: {msg}");
+        }
+    }
+
+    #[test]
+    fn is_auth_probe_error_rejects_non_auth_failures() {
+        // Only the wrong-key shape fails fast; other failures keep
+        // probing. Each case kills the `-> true` mutant.
+        for msg in [
+            "",
+            "model not found",
+            "403 Forbidden",
+            "429 rate limited",
+            "timeout after 30s",
+            "connection reset by peer",
+            // Review note: a bare substring match on "401" also fires
+            // inside longer digit runs and ids; only a standalone 401
+            // status token is a rejected key.
+            "4010",
+            "1401",
+            "a401",
+            "401a",
+            "HTTP 4010: too long",
+            "error 14012 from provider",
+            "model gpt-401x not found",
+        ] {
+            assert!(
+                !is_auth_probe_error(msg),
+                "non-auth failure must not match: {msg}"
+            );
+        }
+    }
+
+    async fn key_check_with_status(status: u16) -> KeyCheck {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status} Test\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        check_api_key(&format!("http://{addr}"), "test-key").await
+    }
+
+    #[tokio::test]
+    async fn check_api_key_maps_status_to_key_check() {
+        // Issue #668 doctor probe: 2xx accepts the key, 401/403 reject
+        // it, anything else cannot tell. The 401 and 403 cases kill
+        // the `||` -> `&&` mutant (it needs both statuses at once);
+        // the 500 case kills both `==` -> `!=` mutants (each turns a
+        // non-auth status into a rejection).
+        assert_eq!(key_check_with_status(200).await, KeyCheck::Valid);
+        assert_eq!(key_check_with_status(204).await, KeyCheck::Valid);
+        assert_eq!(key_check_with_status(401).await, KeyCheck::Rejected);
+        assert_eq!(key_check_with_status(403).await, KeyCheck::Rejected);
+        assert_eq!(key_check_with_status(404).await, KeyCheck::Unknown);
+        assert_eq!(key_check_with_status(429).await, KeyCheck::Unknown);
+        assert_eq!(key_check_with_status(500).await, KeyCheck::Unknown);
+    }
+
+    #[tokio::test]
+    async fn check_api_key_unreachable_is_unknown() {
+        // Best-effort: a refused connection cannot tell, never fails.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        assert_eq!(
+            check_api_key(&format!("http://{addr}"), "test-key").await,
+            KeyCheck::Unknown
+        );
+    }
+
+    #[test]
+    fn probe_rejected_key_requires_failed_auth_probe() {
+        // Issue #668: models_command stops after the first rejected
+        // key. Only a failed probe with an auth error counts: the
+        // failed non-auth case kills `&&` -> `||`, the failed auth
+        // case kills deleting `!`.
+        let mut failed_auth = probe("m", false, 0.0);
+        failed_auth.last_error = Some("HTTP 401 Unauthorized".to_string());
+        assert!(probe_rejected_key(&failed_auth));
+
+        let mut failed_other = probe("m", false, 0.0);
+        failed_other.last_error = Some("model not found".to_string());
+        assert!(!probe_rejected_key(&failed_other));
+
+        let mut failed_no_error = probe("m", false, 0.0);
+        failed_no_error.last_error = None;
+        assert!(!probe_rejected_key(&failed_no_error));
+
+        let ok = probe("m", true, 1.0);
+        assert!(!probe_rejected_key(&ok));
+
+        let mut ok_with_auth_text = probe("m", true, 1.0);
+        ok_with_auth_text.last_error = Some("HTTP 401 Unauthorized".to_string());
+        assert!(!probe_rejected_key(&ok_with_auth_text));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "min_rust_tests": 3267,
+  "min_rust_tests": 3277,
   "max_runtime_allows": 9,
   "min_line_coverage": 88
 }

@@ -601,25 +601,108 @@ pub fn route_to_catalog_entry(
     Ok(())
 }
 
-fn resolve_api_key(api_key_env: Option<&str>) -> Option<String> {
+/// Resolve the API key for the configured route, and the env var it
+/// came from. The provider named by `base_url` wins over the generic
+/// `ZEN_API_KEY` (issue #668): a `ZEN_API_KEY` for another provider
+/// must never be sent to this one. `ZEN_API_KEY` stays a fallback,
+/// not an override. Returns the key and the env var that supplied it,
+/// for the provider-mismatch error.
+fn resolve_api_key_for_route(
+    base_url: &str,
+    api_key_env: Option<&str>,
+) -> Option<(String, String)> {
+    // The provider named by base_url wins: its own key env var is
+    // checked first, so a key for another provider is never sent here.
+    if let Some(provider) = crate::models::provider_for_base_url(base_url)
+        && let Some(env) = crate::models::provider_api_key_env(provider)
+        && let Ok(v) = std::env::var(env)
+        && !v.is_empty()
+    {
+        return Some((v, env.to_string()));
+    }
+    // Generic fallback order (unchanged): ZEN_API_KEY, then
+    // OPENAI_API_KEY, then the settings-level api_key_env.
     if let Ok(v) = std::env::var("ZEN_API_KEY")
         && !v.is_empty()
     {
-        return Some(v);
+        return Some((v, "ZEN_API_KEY".to_string()));
     }
     if let Ok(v) = std::env::var("OPENAI_API_KEY")
         && !v.is_empty()
     {
-        return Some(v);
+        return Some((v, "OPENAI_API_KEY".to_string()));
     }
     if let Some(env_name) = api_key_env
         && !env_name.is_empty()
         && let Ok(v) = std::env::var(env_name)
         && !v.is_empty()
     {
-        return Some(v);
+        return Some((v, env_name.to_string()));
     }
     None
+}
+
+/// Expected key prefix for a provider, when the provider's keys have
+/// a distinctive one. Only providers with a stable, documented prefix
+/// are listed: OpenRouter keys start with `sk-or-`, Anthropic keys
+/// with `sk-ant-`. Providers without a distinctive prefix return
+/// `None` and are never checked.
+fn expected_key_prefix(provider: &str) -> Option<&'static str> {
+    match provider {
+        "openrouter" => Some("sk-or-"),
+        "anthropic" => Some("sk-ant-"),
+        _ => None,
+    }
+}
+
+/// Fail fast when a generic key cannot belong to the provider named by
+/// `base_url` (issue #668). A `ZEN_API_KEY` for another provider would
+/// otherwise sail through config and die with a bare 401 at the first
+/// prompt, while the hint blames the very variable that is set.
+/// Keys that came from the provider's own env var are trusted as
+/// explicit and are never checked here (a proxy or test key need not
+/// match the public prefix). A key from the model-named provider's env
+/// var is trusted only when catalog routing will really send it to
+/// that provider: a catalog entry on the default base URL is
+/// re-routed to its provider before any request, but with an
+/// explicit base URL for a different provider the same key would be
+/// sent to the wrong provider and die with a bare 401.
+fn check_api_key_prefix(
+    base_url: &str,
+    key: &str,
+    source: &str,
+    model_key_env: Option<&str>,
+    is_catalog_id: bool,
+) -> anyhow::Result<()> {
+    let Some(provider) = crate::models::provider_for_base_url(base_url) else {
+        return Ok(());
+    };
+    let Some(prefix) = expected_key_prefix(provider) else {
+        return Ok(());
+    };
+    // The provider's own env var is an explicit choice: trust it.
+    if let Some(env) = crate::models::provider_api_key_env(provider)
+        && source == env
+    {
+        return Ok(());
+    }
+    // The model-named provider's env var is trusted only when
+    // catalog routing sends the key to that provider: a catalog
+    // entry on the default base URL (see above).
+    let model_env_trusted = is_catalog_id && base_url == DEFAULT_BASE_URL;
+    if model_env_trusted
+        && let Some(env) = model_key_env
+        && source == env
+    {
+        return Ok(());
+    }
+    if key.starts_with(prefix) {
+        return Ok(());
+    }
+    let env = crate::models::provider_api_key_env(provider).unwrap_or("its API key");
+    anyhow::bail!(
+        "{source} holds a key that is not a {provider} key ({provider} keys start with '{prefix}'); base_url is {base_url}. Set {env}, or change --base-url."
+    )
 }
 
 fn resolve_permission_mode(
@@ -822,10 +905,28 @@ pub fn resolve_config_with_home(
             spec.provider,
         ));
     }
-    let api_key = match provider_key {
-        Some(k) => Some(k),
-        None => resolve_api_key(merged.api_key_env.as_deref()),
+    // The provider named by base_url wins over ZEN_API_KEY (issue
+    // #668). `provider_key` above already covers the model-named
+    // provider; this covers the base_url-named provider (a catalog
+    // model, or a model string that names no provider). A generic key
+    // whose prefix cannot belong to that provider is a configuration
+    // error, not a 401 to discover at the first prompt.
+    let model_key_env = spec.api_key_env.clone();
+    let (api_key, api_key_source): (Option<String>, Option<String>) = match provider_key {
+        Some(k) => (Some(k), model_key_env.clone()),
+        None => resolve_api_key_for_route(&base_url, merged.api_key_env.as_deref())
+            .map(|(k, s)| (Some(k), Some(s)))
+            .unwrap_or((None, None)),
     };
+    if let (Some(key), Some(source)) = (&api_key, &api_key_source) {
+        check_api_key_prefix(
+            &base_url,
+            key,
+            source,
+            model_key_env.as_deref(),
+            is_catalog_id,
+        )?;
+    }
 
     // Issue #284: --provider used to accept only "ollama" and reject the
     // provider the binary actually uses by default. Validate against the
@@ -2524,6 +2625,157 @@ mod tests {
         cli.provider = Some("openrouter".into());
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
         assert_eq!(cfg.api_key.as_deref(), Some("sk-test-key"));
+    }
+
+    #[test]
+    fn provider_key_env_wins_over_zen_api_key_for_base_url() {
+        // Issue #668: base_url is OpenRouter, OPENROUTER_API_KEY is set,
+        // and ZEN_API_KEY holds another provider's key. The provider's
+        // own key must win; ZEN_API_KEY is a fallback, not an override.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _zen_key = EnvGuard::set("ZEN_API_KEY", "sk-usF-fake-tokenrouter-key");
+        let _or_key = EnvGuard::set("OPENROUTER_API_KEY", "sk-or-fake-openrouter-key");
+        let _base = EnvGuard::set("ZEN_BASE_URL", "https://openrouter.ai/api/v1");
+        let _model = EnvGuard::set("ZEN_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free");
+        let cli = base_cli();
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(
+            cfg.api_key.as_deref(),
+            Some("sk-or-fake-openrouter-key"),
+            "provider key must win over ZEN_API_KEY (issue #668)"
+        );
+    }
+
+    #[test]
+    fn generic_key_with_wrong_prefix_for_provider_is_an_error() {
+        // Issue #668: ZEN_API_KEY holds another provider's key, base_url
+        // is OpenRouter, and OPENROUTER_API_KEY is unset. Resolving must
+        // fail with a clear error naming ZEN_API_KEY and
+        // OPENROUTER_API_KEY, instead of succeeding and dying with a
+        // bare 401 at the first prompt.
+        let _env = env_lock();
+        let _ollama_env = clear_ollama_env();
+        let _zen_key = EnvGuard::set("ZEN_API_KEY", "sk-usF-fake-tokenrouter-key");
+        let _or_key = EnvGuard::remove("OPENROUTER_API_KEY");
+        let _base = EnvGuard::set("ZEN_BASE_URL", "https://openrouter.ai/api/v1");
+        let _model = EnvGuard::set("ZEN_MODEL", "nvidia/nemotron-3-ultra-550b-a55b:free");
+        let cli = base_cli();
+        let err = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ZEN_API_KEY"), "{msg}");
+        assert!(msg.contains("OPENROUTER_API_KEY"), "{msg}");
+        assert!(msg.contains("openrouter"), "{msg}");
+    }
+
+    #[test]
+    fn expected_key_prefix_covers_anthropic_and_openrouter() {
+        // Issue #668: only providers with a stable key prefix are
+        // checked. The anthropic case kills the mutant that deletes
+        // its match arm (it would fall through to `None` and skip
+        // the check).
+        assert_eq!(expected_key_prefix("openrouter"), Some("sk-or-"));
+        assert_eq!(expected_key_prefix("anthropic"), Some("sk-ant-"));
+        assert_eq!(expected_key_prefix("openai"), None);
+        assert_eq!(expected_key_prefix("unknown-provider"), None);
+    }
+
+    #[test]
+    fn anthropic_generic_key_with_wrong_prefix_is_an_error() {
+        // Issue #668: a generic ZEN_API_KEY that cannot be an
+        // Anthropic key must fail fast for an Anthropic base_url,
+        // naming the variable to set instead.
+        let err = check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-or-test",
+            "ZEN_API_KEY",
+            None,
+            false,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ZEN_API_KEY"), "{msg}");
+        assert!(msg.contains("anthropic"), "{msg}");
+        assert!(msg.contains("sk-ant-"), "{msg}");
+        assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+
+        // A key with the Anthropic prefix passes from any source.
+        check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-ant-test",
+            "ZEN_API_KEY",
+            None,
+            false,
+        )
+        .unwrap();
+
+        // The provider's own env var is trusted as explicit.
+        check_api_key_prefix(
+            "https://api.anthropic.com",
+            "proxy-key",
+            "ANTHROPIC_API_KEY",
+            None,
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn model_env_key_for_another_provider_is_not_trusted() {
+        // Issue #668 review note: a key from the model-named
+        // provider's env var must not be trusted when base_url names
+        // a different provider. Sending an Anthropic key to
+        // OpenRouter is the bare-401 failure this check prevents.
+        let err = check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ANTHROPIC_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            false,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ANTHROPIC_API_KEY"), "{msg}");
+        assert!(msg.contains("sk-or-"), "{msg}");
+    }
+
+    #[test]
+    fn model_env_key_is_trusted_when_catalog_routing_applies() {
+        // The trusted case: a catalog entry on the default base URL
+        // is re-routed to its own provider before any request, so
+        // its provider key passes even though the default base URL
+        // names OpenRouter. The trust needs every half: with the
+        // same key from a generic source it is still rejected, and
+        // a catalog entry on an explicit base URL for another
+        // provider is rejected too, because catalog routing does
+        // not switch an explicit base URL.
+        check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ANTHROPIC_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            true,
+        )
+        .unwrap();
+        let err = check_api_key_prefix(
+            "https://openrouter.ai/api/v1",
+            "sk-ant-test",
+            "ZEN_API_KEY",
+            Some("ANTHROPIC_API_KEY"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sk-or-"), "{err}");
+        let err = check_api_key_prefix(
+            "https://api.anthropic.com",
+            "sk-or-test",
+            "OPENROUTER_API_KEY",
+            Some("OPENROUTER_API_KEY"),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sk-ant-"), "{err}");
     }
 
     #[test]
