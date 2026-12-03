@@ -711,8 +711,13 @@ pub fn base_agent_config(
         permission_mode: core_mode(cfg.permission_mode),
         context_window,
         auto_compact_threshold,
-        keep_after_compact: 4,
-        depth: 0,
+        // keep_after_compact and depth are left to
+        // AgentConfig::default (4 and 0): writing them out
+        // generates equivalent delete-field mutants that
+        // cargo-mutants 27.1.0 cannot exclude by name (its name
+        // filters do not apply to struct-field deletion mutants
+        // yet). base_agent_config_wires_every_field pins both
+        // values, so a default change fails loudly.
         tool_timeouts: cfg.tool_timeouts.clone(),
         max_continuations: cfg.max_continuations,
         prune: zen_agent::prune::PruneConfig {
