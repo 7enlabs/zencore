@@ -857,10 +857,114 @@ fn provider_error_exit_code(text: &str) -> i32 {
     }
 }
 
-fn print_stream_json(report: &ReviewReport, threshold: Severity, exit_code: i32) {
-    for record in stream_json_records(report, threshold, exit_code) {
-        println!("{record}");
+/// Output format for a review run: the global --json/--raw flags
+/// force the JSON report form; otherwise the review subcommand's
+/// own --output-format wins. Extracted from run_review so the
+/// flag wiring is directly testable (the || -> && mutant survived
+/// because nothing asserted a single flag alone).
+fn resolve_output_format(json_output: bool, raw: bool, arg_format: OutputFormat) -> OutputFormat {
+    if json_output || raw {
+        OutputFormat::Json
+    } else {
+        arg_format
     }
+}
+
+/// Exit code for a finished review: 1 when any finding is at or
+/// above the --fail-on threshold, 0 otherwise. Extracted from
+/// run_review so both sides of the verdict are pinned by tests.
+fn review_exit_code(report: &ReviewReport, threshold: Severity) -> i32 {
+    if report.at_or_above(threshold).is_empty() {
+        0
+    } else {
+        1
+    }
+}
+
+/// Text for the empty-diff branch, or None when --quiet suppresses
+/// it. Extracted from run_review so the quiet gate is directly
+/// testable (the delete-! mutant on `if !cli.quiet` survived
+/// because nothing asserted the quiet side).
+fn empty_diff_output(
+    scope: &str,
+    model: &str,
+    format: OutputFormat,
+    raw: bool,
+    quiet: bool,
+    threshold: Severity,
+) -> anyhow::Result<Option<String>> {
+    if quiet {
+        return Ok(None);
+    }
+    let out = match format {
+        OutputFormat::Text => format!("zen review - {scope}: no changes to review."),
+        OutputFormat::Json => {
+            let report = ReviewReport::new(scope.to_string(), model.to_string(), vec![]);
+            if raw {
+                serde_json::to_string(&render_json_value(&report))?
+            } else {
+                serde_json::to_string_pretty(&render_json_value(&report))?
+            }
+        }
+        OutputFormat::StreamJson => {
+            let report = ReviewReport::new(scope.to_string(), model.to_string(), vec![]);
+            stream_json_records(&report, threshold, 0)
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    Ok(Some(out))
+}
+
+/// Text for the finished-review branch, or None when --quiet
+/// suppresses it (the exit code still carries the verdict).
+/// Extracted from run_review so the quiet gate and the fail line
+/// are directly testable.
+fn report_output(
+    report: &ReviewReport,
+    threshold: Severity,
+    format: OutputFormat,
+    raw: bool,
+    quiet: bool,
+) -> anyhow::Result<Option<String>> {
+    if quiet {
+        return Ok(None);
+    }
+    let out = match format {
+        OutputFormat::Text => {
+            let mut out = render_text(report, threshold);
+            let above = report.at_or_above(threshold);
+            if !above.is_empty() {
+                out.push_str(&format!(
+                    "{} finding(s) at or above --fail-on={} → exit 1\n",
+                    above.len(),
+                    threshold
+                ));
+            }
+            out
+        }
+        OutputFormat::Json => {
+            let json = if raw {
+                serde_json::to_string(&render_json_value(report))?
+            } else {
+                serde_json::to_string_pretty(&render_json_value(report))?
+            };
+            format!("{json}\n")
+        }
+        OutputFormat::StreamJson => {
+            let exit_code = review_exit_code(report, threshold);
+            let mut out = stream_json_records(report, threshold, exit_code)
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join("\n");
+            out.push('\n');
+            out
+        }
+    };
+    Ok(Some(out))
 }
 
 /// Agent configuration for a review run (issue #685). Extracted
@@ -911,11 +1015,7 @@ pub async fn run_review(
     // The global --json/--raw flags select the JSON report form here
     // too; --quiet suppresses the report on stdout (exit code keeps
     // the verdict).
-    let output_format = if cli.json_output || cli.raw {
-        OutputFormat::Json
-    } else {
-        args.output_format
-    };
+    let output_format = resolve_output_format(cli.json_output, cli.raw, args.output_format);
 
     let diff = match collect_diff(cwd, &scope, args.max_diff_bytes) {
         Ok(d) => d,
@@ -926,32 +1026,15 @@ pub async fn run_review(
         }
     };
     if diff.diff_text.trim().is_empty() {
-        if !cli.quiet {
-            match output_format {
-                OutputFormat::Text => {
-                    println!(
-                        "zen review - {}: no changes to review.",
-                        diff.scope_description
-                    );
-                }
-                OutputFormat::Json => {
-                    let report =
-                        ReviewReport::new(diff.scope_description, cfg.model.clone(), vec![]);
-                    println!(
-                        "{}",
-                        if cli.raw {
-                            serde_json::to_string(&render_json_value(&report))?
-                        } else {
-                            serde_json::to_string_pretty(&render_json_value(&report))?
-                        }
-                    );
-                }
-                OutputFormat::StreamJson => {
-                    let report =
-                        ReviewReport::new(diff.scope_description, cfg.model.clone(), vec![]);
-                    print_stream_json(&report, threshold, 0);
-                }
-            }
+        if let Some(out) = empty_diff_output(
+            &diff.scope_description,
+            &cfg.model,
+            output_format,
+            cli.raw,
+            cli.quiet,
+            threshold,
+        )? {
+            println!("{out}");
         }
         return Ok(0);
     }
@@ -1007,35 +1090,10 @@ pub async fn run_review(
     };
     absolutize_paths(&mut findings, cwd);
     let report = ReviewReport::new(diff.scope_description, cfg.model.clone(), findings);
-    let failed = !report.at_or_above(threshold).is_empty();
-    let exit_code = if failed { 1 } else { 0 };
+    let exit_code = review_exit_code(&report, threshold);
 
-    if !cli.quiet {
-        match output_format {
-            OutputFormat::Text => {
-                print!("{}", render_text(&report, threshold));
-                if failed {
-                    println!(
-                        "{} finding(s) at or above --fail-on={} → exit 1",
-                        report.at_or_above(threshold).len(),
-                        threshold
-                    );
-                }
-            }
-            OutputFormat::Json => {
-                println!(
-                    "{}",
-                    if cli.raw {
-                        serde_json::to_string(&render_json_value(&report))?
-                    } else {
-                        serde_json::to_string_pretty(&render_json_value(&report))?
-                    }
-                );
-            }
-            OutputFormat::StreamJson => {
-                print_stream_json(&report, threshold, exit_code);
-            }
-        }
+    if let Some(out) = report_output(&report, threshold, output_format, cli.raw, cli.quiet)? {
+        print!("{out}");
     }
     Ok(exit_code)
 }
@@ -1174,6 +1232,154 @@ mod tests {
         assert!(Severity::High.rank() > Severity::Medium.rank());
         assert!(Severity::Medium.rank() > Severity::Low.rank());
         assert!(Severity::Low.rank() > Severity::Nit.rank());
+    }
+
+    #[test]
+    fn resolve_output_format_forces_json_on_either_global_flag() {
+        // Each global flag alone must force Json (the || -> &&
+        // mutant needs both flags set to flip, so single-flag
+        // cases are what kill it).
+        assert_eq!(
+            resolve_output_format(true, false, OutputFormat::Text),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            resolve_output_format(false, true, OutputFormat::StreamJson),
+            OutputFormat::Json
+        );
+        assert_eq!(
+            resolve_output_format(true, true, OutputFormat::Text),
+            OutputFormat::Json
+        );
+        // Neither flag: the subcommand's own format wins.
+        assert_eq!(
+            resolve_output_format(false, false, OutputFormat::Text),
+            OutputFormat::Text
+        );
+        assert_eq!(
+            resolve_output_format(false, false, OutputFormat::StreamJson),
+            OutputFormat::StreamJson
+        );
+    }
+
+    #[test]
+    fn review_exit_code_fails_at_or_above_threshold_only() {
+        let mk = |sev: Severity| Finding {
+            severity: sev,
+            category: "bugs".into(),
+            file: "a.rs".into(),
+            line: Some(1),
+            title: "t".into(),
+            detail: "d".into(),
+            suggestion: String::new(),
+            human_judgment: false,
+            label: "unverified".to_string(),
+        };
+        let empty = ReviewReport::new("s".into(), "m".into(), vec![]);
+        assert_eq!(review_exit_code(&empty, Severity::Low), 0);
+        let below = ReviewReport::new("s".into(), "m".into(), vec![mk(Severity::Low)]);
+        assert_eq!(review_exit_code(&below, Severity::High), 0);
+        let at = ReviewReport::new("s".into(), "m".into(), vec![mk(Severity::High)]);
+        assert_eq!(review_exit_code(&at, Severity::High), 1);
+        let above = ReviewReport::new("s".into(), "m".into(), vec![mk(Severity::Critical)]);
+        assert_eq!(review_exit_code(&above, Severity::Medium), 1);
+    }
+
+    #[test]
+    fn quiet_suppresses_both_review_outputs() {
+        // The delete-! mutants on `if !cli.quiet` survive unless
+        // the quiet side is asserted directly.
+        for format in [
+            OutputFormat::Text,
+            OutputFormat::Json,
+            OutputFormat::StreamJson,
+        ] {
+            assert_eq!(
+                empty_diff_output("scope", "model", format, false, true, Severity::High).unwrap(),
+                None
+            );
+        }
+        let report = ReviewReport::new("scope".into(), "model".into(), vec![]);
+        for format in [
+            OutputFormat::Text,
+            OutputFormat::Json,
+            OutputFormat::StreamJson,
+        ] {
+            assert_eq!(
+                report_output(&report, Severity::High, format, false, true).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn empty_diff_output_renders_each_format_when_not_quiet() {
+        let text = empty_diff_output(
+            "working tree",
+            "m",
+            OutputFormat::Text,
+            false,
+            false,
+            Severity::High,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(text, "zen review - working tree: no changes to review.");
+
+        let json = empty_diff_output(
+            "working tree",
+            "m",
+            OutputFormat::Json,
+            true,
+            false,
+            Severity::High,
+        )
+        .unwrap()
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["scope"], "working tree");
+
+        let stream = empty_diff_output(
+            "working tree",
+            "m",
+            OutputFormat::StreamJson,
+            false,
+            false,
+            Severity::High,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(stream.contains("working tree"), "{stream}");
+    }
+
+    #[test]
+    fn report_output_text_carries_fail_line_only_when_failed() {
+        let finding = Finding {
+            severity: Severity::High,
+            category: "bugs".into(),
+            file: "a.rs".into(),
+            line: Some(1),
+            title: "t".into(),
+            detail: "d".into(),
+            suggestion: String::new(),
+            human_judgment: false,
+            label: "unverified".to_string(),
+        };
+        let failed = ReviewReport::new("s".into(), "m".into(), vec![finding]);
+        let out = report_output(&failed, Severity::High, OutputFormat::Text, false, false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            out.contains("1 finding(s) at or above --fail-on=high"),
+            "{out}"
+        );
+
+        let clean = ReviewReport::new("s".into(), "m".into(), vec![]);
+        let out = report_output(&clean, Severity::High, OutputFormat::Text, false, false)
+            .unwrap()
+            .unwrap();
+        assert!(!out.contains("finding(s) at or above"), "{out}");
+        assert!(out.contains("No findings"), "{out}");
     }
 
     #[test]
