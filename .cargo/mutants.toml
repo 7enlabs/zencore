@@ -935,23 +935,4 @@ exclude_re = [
   # stops being equivalent: remove this exclusion and kill it
   # with the wiring test updated to the new value.
   "delete field depth from struct zen_agent::AgentConfig expression in base_agent_config",
-  # Issue #685, review.rs review_agent_config: delete field
-  # permission_mode from the AgentConfig expression.
-  # EQUIVALENT (evidence in the PR for #685; Leader merge is the
-  # waiver): review_agent_config assigns
-  # permission_mode: PermissionMode::Default, and
-  # AgentConfig::default() sets permission_mode:
-  # PermissionMode::Default (crates/zen-agent/src/agent.rs:278).
-  # The struct literal fills the rest with ..Default::default(),
-  # so deleting the field leaves the mode at Default and no
-  # observable behaviour changes; no test can kill this mutant.
-  # The wiring test review_agent_config_wires_every_field (#685)
-  # pins permission_mode == Default so a default change fails
-  # loudly.
-  # EXPIRY: if AgentConfig::default() changes permission_mode
-  # away from Default, or review_agent_config assigns a
-  # different mode, this mutant stops being equivalent: remove
-  # this exclusion and kill it with the wiring test updated to
-  # the new value.
-  "delete field permission_mode from struct zen_agent::AgentConfig expression in review_agent_config",
 ]
