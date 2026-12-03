@@ -2230,7 +2230,7 @@ fn audit_line(tool: &str, detail: &str, focused: Option<&WindowInfo>, shot: &Sho
     format!(
         "computer input: tool={tool} {detail} window={} shot={}",
         focused
-            .map(window_label)
+            .map(window_audit_label)
             .unwrap_or_else(|| "unknown".to_string()),
         shot.path.display()
     )
@@ -2239,6 +2239,13 @@ fn audit_line(tool: &str, detail: &str, focused: Option<&WindowInfo>, shot: &Sho
 fn window_label(w: &WindowInfo) -> String {
     let title = w.title.replace(['\n', '\r'], " ");
     format!("\"{title}\" ({})", w.app)
+}
+
+/// The audit-log label for one window (issue #667): window id and
+/// app only. The title never enters the durable audit log because
+/// titles can carry document names, page titles, and chat subjects.
+fn window_audit_label(w: &WindowInfo) -> String {
+    format!("id={} ({})", w.id, w.app)
 }
 
 /// The audit line for one performed Phase 3 window call (plan
@@ -3233,7 +3240,7 @@ impl ComputerSession {
         self.audit_window(
             COMPUTER_LAUNCH,
             &format!("{detail} window_id={}", window.id),
-            &window_label(&window),
+            &window_audit_label(&window),
         );
         Ok(format!(
             "launched {}; window {}",
@@ -3247,7 +3254,7 @@ impl ComputerSession {
     /// launched app focused).
     pub fn focus_window(&mut self, window_id: u32) -> Result<String, String> {
         let target = self.find_window(window_id)?;
-        let label = window_label(&target);
+        let label = window_audit_label(&target);
         let runtime = flags_for_window(&target);
         check_window_gate_mark(&self.session_key, COMPUTER_FOCUS, window_id, runtime)?;
         if let Err(e) = self.window_backend.focus(window_id) {
@@ -3272,7 +3279,7 @@ impl ComputerSession {
         self.audit_window(
             COMPUTER_FOCUS,
             &format!("window_id={window_id}"),
-            &window_label(focused),
+            &window_audit_label(focused),
         );
         Ok(format!("focused window {}", window_line(focused)))
     }
@@ -3284,7 +3291,7 @@ impl ComputerSession {
     /// showing a save prompt) is reported, never force-killed.
     pub fn close_window(&mut self, window_id: u32) -> Result<String, String> {
         let target = self.find_window(window_id)?;
-        let label = window_label(&target);
+        let label = window_audit_label(&target);
         let unsaved = self.window_backend.unsaved_state(window_id);
         let mut runtime = flags_for_window(&target);
         runtime.unsaved = unsaved.may_hold_unsaved();
@@ -5264,7 +5271,7 @@ mod tests {
                 Some(&win),
                 &shot,
             ),
-            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=\"Terminal\" (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=id=5 (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
         );
         assert_eq!(
             s.audit_input("computer_type", "chars=5", None, &shot),
@@ -5302,7 +5309,7 @@ mod tests {
                 Some(&win),
                 &shot,
             ),
-            "computer input: tool=computer_click x=10 y=20 button=left count=2 outcome=error window=\"Terminal\" (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 outcome=error window=id=5 (gnome-terminal) shot=/tmp/s/computer-screenshot-3.png"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5335,12 +5342,44 @@ mod tests {
                 Some(&win),
                 &shot
             ),
-            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=\"Term inal X\" (gnome-terminal) shot=/tmp/s/computer-screenshot-2.png"
+            "computer input: tool=computer_click x=10 y=20 button=left count=2 window=id=11 (gnome-terminal) shot=/tmp/s/computer-screenshot-2.png"
         );
         assert_eq!(
             audit_line("computer_type", "chars=5", None, &shot),
             "computer input: tool=computer_type chars=5 window=unknown shot=/tmp/s/computer-screenshot-2.png"
         );
+    }
+
+    #[test]
+    fn audit_lines_never_carry_the_window_title() {
+        // Issue #667: window titles can hold document names, page
+        // titles, and chat subjects, so the durable audit log keeps
+        // only the window id and app.
+        let win = WindowInfo {
+            id: 42,
+            title: "Q3 layoff plan - confidential".to_string(),
+            app: "gedit".to_string(),
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+            focused: true,
+        };
+        let shot = ShotInfo {
+            path: PathBuf::from("/tmp/s/computer-screenshot-1.png"),
+            width: 1280,
+            height: 800,
+            captured_width: 1280,
+            captured_height: 800,
+            n: 1,
+            captured_at: std::time::Instant::now(),
+        };
+        let input = audit_line("computer_click", "x=1 y=2", Some(&win), &shot);
+        assert!(!input.contains("layoff"), "{input}");
+        assert!(input.contains("window=id=42 (gedit)"), "{input}");
+        let window = window_audit_line("computer_close", "window_id=42", &window_audit_label(&win));
+        assert!(!window.contains("layoff"), "{window}");
+        assert!(window.contains("window=id=42 (gedit)"), "{window}");
     }
 
     #[test]
@@ -6848,13 +6887,13 @@ mod tests {
             s.audit_window(
                 COMPUTER_CLOSE,
                 "window_id=22 unsaved=unknown",
-                "\"Notes - draft\" (gedit)"
+                "id=22 (gedit)"
             ),
-            "computer window: tool=computer_close window_id=22 unsaved=unknown window=\"Notes - draft\" (gedit)"
+            "computer window: tool=computer_close window_id=22 unsaved=unknown window=id=22 (gedit)"
         );
         assert_eq!(
-            s.audit_window_error(COMPUTER_FOCUS, "window_id=22", "\"Notes - draft\" (gedit)"),
-            "computer window: tool=computer_focus window_id=22 outcome=error window=\"Notes - draft\" (gedit)"
+            s.audit_window_error(COMPUTER_FOCUS, "window_id=22", "id=22 (gedit)"),
+            "computer window: tool=computer_focus window_id=22 outcome=error window=id=22 (gedit)"
         );
         assert_eq!(s.find_window(22).map(|w| w.id), Ok(22));
         assert_eq!(
@@ -8125,9 +8164,9 @@ mod tests {
             window_audit_line(
                 COMPUTER_CLOSE,
                 "window_id=22 unsaved=unknown",
-                "\"Notes - draft\" (gedit)"
+                "id=22 (gedit)"
             ),
-            "computer window: tool=computer_close window_id=22 unsaved=unknown window=\"Notes - draft\" (gedit)"
+            "computer window: tool=computer_close window_id=22 unsaved=unknown window=id=22 (gedit)"
         );
         assert_eq!(
             window_line(&calc_window()),
