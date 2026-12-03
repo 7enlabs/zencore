@@ -904,4 +904,35 @@ exclude_re = [
   "replace mac_window -> Result<\\(u32, String\\), String> with",
   "replace run_osascript -> Result<\\(\\), String> with Ok\\(\\(\\)\\)",
   "replace <impl WindowBackend for MacWindowBackend>::(launch|launch_url|focus|close|unsaved_state|window_for_pid) ->",
+  # Issue #684, agent_run.rs base_agent_config (line 714, col 9):
+  # delete field keep_after_compact from the AgentConfig expression.
+  # EQUIVALENT (waived by ZC Leader, Telegram tin 29421, 2026-12-03):
+  # base_agent_config assigns keep_after_compact: 4, and
+  # AgentConfig::default() sets keep_after_compact: 4
+  # (crates/zen-agent/src/agent.rs:281). The struct literal fills
+  # the rest with ..Default::default(), so deleting the field
+  # leaves the value at 4 and no observable behaviour changes; no
+  # test can kill this mutant. The wiring test
+  # base_agent_config_wires_every_field (#684) pins
+  # keep_after_compact == 4 so a default change fails loudly.
+  # EXPIRY: if AgentConfig::default() changes keep_after_compact
+  # away from 4, or base_agent_config assigns a different value,
+  # this mutant stops being equivalent: remove this exclusion and
+  # kill it with the wiring test updated to the new value.
+  "agent_run\\.rs:714:9: delete field keep_after_compact from struct zen_agent::AgentConfig expression in base_agent_config",
+  # Issue #684, agent_run.rs base_agent_config (line 715, col 9):
+  # delete field depth from the AgentConfig expression.
+  # EQUIVALENT (waived by ZC Leader, Telegram tin 29421, 2026-12-03):
+  # base_agent_config assigns depth: 0, and AgentConfig::default()
+  # sets depth: 0 (crates/zen-agent/src/agent.rs:282). The struct
+  # literal fills the rest with ..Default::default(), so deleting
+  # the field leaves the value at 0 and no observable behaviour
+  # changes; no test can kill this mutant. The wiring test
+  # base_agent_config_wires_every_field (#684) pins depth == 0 so
+  # a default change fails loudly.
+  # EXPIRY: if AgentConfig::default() changes depth away from 0,
+  # or base_agent_config assigns a different value, this mutant
+  # stops being equivalent: remove this exclusion and kill it
+  # with the wiring test updated to the new value.
+  "agent_run\\.rs:715:9: delete field depth from struct zen_agent::AgentConfig expression in base_agent_config",
 ]

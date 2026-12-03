@@ -2898,3 +2898,149 @@ mod memory_type_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod base_agent_config_tests {
+    use super::*;
+    use crate::settings::{ENV_LOCK, EnvGuard};
+    use clap::Parser;
+
+    fn test_cfg() -> ResolvedConfig {
+        // Caller holds ENV_LOCK; isolate from ambient model/base-url/key
+        // and tool-bundle env so the resolved config is the plain
+        // default one (same contract as the repl test_cfg helpers).
+        let _env_guards = EnvGuard::remove_many(&[
+            "ZEN_MODEL",
+            "ZEN_BASE_URL",
+            "ZEN_API_KEY",
+            "OPENAI_API_KEY",
+            "ZEN_TOOL_BUNDLE",
+            "ZEN_MAX_BUDGET_USD",
+            "ZEN_BUDGET_WARN_AT",
+        ]);
+        let cli = Cli::parse_from(["zen"]);
+        let dir = std::env::temp_dir().join(format!("zen_684_cfg_{}", uuid::Uuid::new_v4()));
+        let home = std::env::temp_dir().join(format!("zen_684_home_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let cfg = crate::settings::resolve_config_with_home(&cli, &dir, Some(&home)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&home).ok();
+        cfg
+    }
+
+    #[test]
+    fn base_agent_config_wires_every_field() {
+        // Issue #684: 13 delete-field mutants in base_agent_config
+        // survived because no test asserted the wired values. Every
+        // sentinel below differs from AgentConfig::default (and
+        // PruneConfig::default for the prune fields), so deleting
+        // any wired field falls back to the default and fails here.
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = test_cfg();
+        cfg.model = "model-684".into();
+        cfg.fallback_models = vec!["fb-one-684".into(), "fb-two-684".into()];
+        cfg.max_turns = 7;
+        cfg.context_window = Some(64_000);
+        cfg.tool_timeouts = std::collections::HashMap::from([("bash".to_string(), 42)]);
+        cfg.max_parallel_tool_calls = 9;
+        cfg.loop_stuck_k = 3;
+        cfg.max_continuations = 6;
+        cfg.permission_mode = crate::cli::PermissionMode::AcceptEdits;
+
+        let mut cli = Cli::parse_from(["zen"]);
+        cli.max_output_tokens = Some(1234);
+        cli.no_prune = true;
+        cli.prune_after = Some(11);
+        cli.max_result_tokens = Some(2222);
+        cli.tool_bundle = Some(zen_agent::ToolBundle::Core);
+        cli.autocompact = Some("51234".into());
+        cli.max_budget_usd = Some(20.0);
+        cli.budget_warn_at = Some(0.5);
+
+        let config = base_agent_config(&cfg, &cli, "base prompt 684");
+
+        assert_eq!(config.model, "model-684");
+        assert_eq!(
+            config.fallback_models,
+            vec!["fb-one-684".to_string(), "fb-two-684".to_string()]
+        );
+        assert_eq!(config.system_prompt, "base prompt 684");
+        assert_eq!(config.max_turns, 7);
+        assert_eq!(config.max_output_tokens, Some(1234));
+        assert_eq!(config.context_window, 64_000);
+        assert_eq!(config.tool_timeouts, cfg.tool_timeouts);
+        assert!(!config.prune.enabled, "no_prune must disable prune");
+        assert_eq!(config.prune.prune_after, 11);
+        assert_eq!(config.prune.max_result_tokens, 2222);
+        assert!(
+            matches!(config.tool_bundle, zen_agent::ToolBundle::Core),
+            "tool bundle must come from the CLI flag, got {:?}",
+            config.tool_bundle
+        );
+        assert_eq!(config.max_parallel_tool_calls, 9);
+        // Fields whose delete-field mutants were already caught
+        // stay pinned so the wiring cannot silently regress, plus
+        // the two assignments made after the struct literal.
+        assert_eq!(config.loop_stuck_k, 3);
+        assert!(
+            matches!(
+                config.permission_mode,
+                zen_core::PermissionMode::AcceptEdits
+            ),
+            "permission mode must come from the resolved config, got {:?}",
+            config.permission_mode
+        );
+        assert_eq!(config.auto_compact_threshold, Some(51234));
+        assert_eq!(config.max_continuations, 6);
+        let budget = config.budget.expect("budget must be resolved");
+        assert_eq!(budget.max_budget_usd, 20.0);
+        assert_eq!(budget.warn_at, 0.5);
+        assert!(config.env_context_deltas);
+        // Intended constants. Their delete-field mutants are
+        // equivalent (both values equal AgentConfig::default) and
+        // are excluded in .cargo/mutants.toml (#684). Pinning them
+        // here makes a default change fail loudly instead of
+        // silently flipping the exclusion's premise.
+        assert_eq!(config.keep_after_compact, 4);
+        assert_eq!(config.depth, 0);
+    }
+
+    #[test]
+    fn base_agent_config_clamps_and_defaults() {
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cfg = test_cfg();
+        cfg.max_turns = 0;
+
+        let mut cli = Cli::parse_from(["zen"]);
+        cli.max_result_tokens = Some(0);
+
+        let config = base_agent_config(&cfg, &cli, "base prompt 684");
+
+        // Zero max_turns clamps to 1 instead of running no turns.
+        assert_eq!(config.max_turns, 1);
+        // Prune stays on with the prune defaults when the CLI does
+        // not override them; a zero max_result_tokens clamps to 1.
+        assert!(config.prune.enabled);
+        assert_eq!(
+            config.prune.prune_after,
+            zen_agent::prune::DEFAULT_PRUNE_AFTER
+        );
+        assert_eq!(config.prune.max_result_tokens, 1);
+
+        // Plan mode appends the plan instruction to the base prompt
+        // instead of passing it through unchanged.
+        cfg.permission_mode = crate::cli::PermissionMode::Plan;
+        let config = base_agent_config(&cfg, &cli, "base prompt 684");
+        assert!(
+            config.system_prompt.starts_with("base prompt 684"),
+            "{}",
+            config.system_prompt
+        );
+        assert!(
+            config.system_prompt.contains("Plan mode"),
+            "{}",
+            config.system_prompt
+        );
+    }
+}
