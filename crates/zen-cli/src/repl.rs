@@ -4715,6 +4715,55 @@ mod model_picker_tests {
     }
 
     #[test]
+    fn build_repl_config_wires_every_field() {
+        // Issue #685: seven delete-field mutants in
+        // build_repl_config survived (model, max_turns,
+        // permission_mode, tool_timeouts, max_continuations,
+        // tool_bundle, max_parallel_tool_calls) because the older
+        // tests only asserted context_window, fallback_models,
+        // system_prompt and loop_stuck_k. Every sentinel below
+        // differs from AgentConfig::default, so deleting any
+        // wired field falls back to the default and fails here.
+        use clap::Parser;
+        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _bundle_guard = EnvGuard::remove_many(&["ZEN_TOOL_BUNDLE"]);
+        let cli = crate::cli::Cli::parse_from(["zen"]);
+        let mut cfg = test_cfg();
+        cfg.model = "model-685".into();
+        cfg.max_turns = 7;
+        cfg.permission_mode = crate::cli::PermissionMode::AcceptEdits;
+        cfg.tool_timeouts = std::collections::HashMap::from([("Bash".to_string(), 42)]);
+        cfg.max_continuations = 9;
+        cfg.tool_bundle = zen_agent::ToolBundle::Core;
+        cfg.max_parallel_tool_calls = 11;
+
+        let config = build_repl_config(&cli, &cfg, &std::env::temp_dir());
+        assert_eq!(config.model, "model-685");
+        assert_eq!(config.max_turns, 7);
+        assert!(
+            matches!(
+                config.permission_mode,
+                zen_core::PermissionMode::AcceptEdits
+            ),
+            "permission mode must come from the resolved config, got {:?}",
+            config.permission_mode
+        );
+        assert_eq!(config.tool_timeouts, cfg.tool_timeouts);
+        assert_eq!(config.max_continuations, 9);
+        assert!(
+            matches!(config.tool_bundle, zen_agent::ToolBundle::Core),
+            "tool bundle must come from the resolved config, got {:?}",
+            config.tool_bundle
+        );
+        assert_eq!(config.max_parallel_tool_calls, 11);
+
+        // max_turns clamps at 1 instead of running zero turns.
+        cfg.max_turns = 0;
+        let config = build_repl_config(&cli, &cfg, &std::env::temp_dir());
+        assert_eq!(config.max_turns, 1);
+    }
+
+    #[test]
     fn loop_stuck_k_flows_into_agent_config() {
         use clap::Parser;
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());

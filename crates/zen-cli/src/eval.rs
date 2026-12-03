@@ -1159,6 +1159,22 @@ Complete the user's task using the available tools (Read, Write, Edit, MultiEdit
 Work only inside the current directory. When the task is done, reply with a brief summary. \
 Be concise; do not ask questions.";
 
+/// Agent configuration for one eval task (issue #685). Extracted
+/// from run_one_task so the wiring is directly testable: the
+/// delete-field mutants on system_prompt, max_turns,
+/// permission_mode and auto_compact_threshold survived because
+/// nothing asserted the values the eval agent runs with.
+fn eval_agent_config(model: &str, max_turns: usize) -> AgentConfig {
+    AgentConfig {
+        model: model.to_string(),
+        system_prompt: EVAL_SYSTEM_PROMPT.into(),
+        max_turns,
+        permission_mode: PermissionMode::BypassPermissions,
+        auto_compact_threshold: None,
+        ..Default::default()
+    }
+}
+
 async fn run_one_task(
     task: &EvalTask,
     backend: Arc<dyn LlmBackend>,
@@ -1204,14 +1220,7 @@ async fn run_one_task(
     registry.register(Arc::new(MultiEditTool));
     registry.register(Arc::new(BashTool));
 
-    let cfg = AgentConfig {
-        model: model.to_string(),
-        system_prompt: EVAL_SYSTEM_PROMPT.into(),
-        max_turns,
-        permission_mode: PermissionMode::BypassPermissions,
-        auto_compact_threshold: None,
-        ..Default::default()
-    };
+    let cfg = eval_agent_config(model, max_turns);
     let agent_sink: Arc<dyn EventSink> = sink.clone();
     let mut agent = Agent::new(
         backend,
@@ -1893,6 +1902,63 @@ mod tests {
         assert_eq!(v["heldout_total"], 1);
         assert_eq!(v["gate_verdict"], "fail");
         assert_eq!(v["tasks"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn eval_agent_config_wires_every_field() {
+        // Issue #685: the delete-field mutants on system_prompt,
+        // max_turns, permission_mode and auto_compact_threshold in
+        // run_one_task survived because nothing asserted the config
+        // the eval agent runs with. Every sentinel differs from
+        // AgentConfig::default, so deleting any wired field falls
+        // back to the default and fails here.
+        let config = eval_agent_config("eval-model-685:free", 7);
+        assert_eq!(config.model, "eval-model-685:free");
+        assert_eq!(config.system_prompt, EVAL_SYSTEM_PROMPT);
+        assert_eq!(config.max_turns, 7);
+        assert!(
+            matches!(config.permission_mode, PermissionMode::BypassPermissions),
+            "eval runs unattended, got {:?}",
+            config.permission_mode
+        );
+        assert_eq!(config.auto_compact_threshold, None);
+    }
+
+    #[tokio::test]
+    async fn mock_solver_reports_fixed_usage_on_every_branch() {
+        // Issue #685: MockSolver's Usage fields were never asserted,
+        // so deleting any of them (falling back to 0) stayed green.
+        // Both reply branches must report 10/5/15.
+        let req = || ChatRequest {
+            model: "mock".into(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: None,
+        };
+        let solver = MockSolver {
+            solution: Some("echo hi"),
+            calls: AtomicUsize::new(0),
+        };
+        let first = solver.chat(req()).await.unwrap();
+        assert_eq!(first.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(first.usage.prompt_tokens, 10);
+        assert_eq!(first.usage.completion_tokens, 5);
+        assert_eq!(first.usage.total_tokens, 15);
+        let second = solver.chat(req()).await.unwrap();
+        assert_eq!(second.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(second.usage.prompt_tokens, 10);
+        assert_eq!(second.usage.completion_tokens, 5);
+        assert_eq!(second.usage.total_tokens, 15);
+
+        let no_solution = MockSolver {
+            solution: None,
+            calls: AtomicUsize::new(0),
+        };
+        let only = no_solution.chat(req()).await.unwrap();
+        assert_eq!(only.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(only.usage.prompt_tokens, 10);
+        assert_eq!(only.usage.completion_tokens, 5);
+        assert_eq!(only.usage.total_tokens, 15);
     }
 
     #[tokio::test]

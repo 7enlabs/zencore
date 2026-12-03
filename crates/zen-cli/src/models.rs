@@ -1441,6 +1441,88 @@ mod tests {
         assert_eq!(r.score, 0.0);
     }
 
+    #[tokio::test]
+    async fn probe_client_carries_usage_from_response() {
+        // Issue #685: ProbeClient mapped the provider usage into
+        // Usage without any test asserting the three fields, so
+        // deleting any of them (falling back to 0) stayed green. A
+        // one-shot local HTTP server returns sentinel usage
+        // 7/3/10; the chat response must carry all three.
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_server = seen.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = stream.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                seen_server
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&request).to_lowercase());
+                let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+        let req = || ChatRequest {
+            model: "probe-model".into(),
+            messages: vec![],
+            tools: vec![],
+            max_tokens: Some(16),
+        };
+        let client = ProbeClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: None,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let resp = client.chat(req()).await.unwrap();
+        assert_eq!(resp.usage.prompt_tokens, 7);
+        assert_eq!(resp.usage.completion_tokens, 3);
+        assert_eq!(resp.usage.total_tokens, 10);
+
+        // A non-empty key must ride as a bearer header; the
+        // delete-! mutant on the key filter would drop it.
+        let authed = ProbeClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: Some("probe-key-685".into()),
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+        };
+        let resp = authed.chat(req()).await.unwrap();
+        assert_eq!(resp.usage.prompt_tokens, 7);
+        assert_eq!(resp.usage.completion_tokens, 3);
+        assert_eq!(resp.usage.total_tokens, 10);
+        server.join().unwrap();
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            !seen[0].contains("authorization:"),
+            "keyless probe must not send an auth header: {}",
+            seen[0]
+        );
+        assert!(
+            seen[1].contains("authorization: bearer probe-key-685"),
+            "keyed probe must send its bearer header: {}",
+            seen[1]
+        );
+    }
+
     #[test]
     fn is_auth_probe_error_matches_each_auth_shape_alone() {
         // Issue #668 fail-fast: each auth shape on its own must match.

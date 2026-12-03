@@ -7,8 +7,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use zen_core::{
-    EventSink, HookRunner, NoHooks, NullSink, PermissionChecker, PermissionDecision,
-    PermissionMode, ToolContext, ToolRegistry,
+    EventSink, HookRunner, NoHooks, NullSink, PermissionChecker, PermissionDecision, ToolContext,
+    ToolRegistry,
 };
 
 use crate::cli::{Cli, OutputFormat, ReviewArgs};
@@ -863,6 +863,28 @@ fn print_stream_json(report: &ReviewReport, threshold: Severity, exit_code: i32)
     }
 }
 
+/// Agent configuration for a review run (issue #685). Extracted
+/// from run_review so the wiring is directly testable: the
+/// delete-field mutants on model, system_prompt, max_turns and
+/// auto_compact_threshold survived because nothing asserted the
+/// values the review agent runs with. permission_mode is left
+/// to AgentConfig::default (Default): review is read-only and
+/// must never bypass. The field is not written out because an
+/// explicit Default generates an equivalent delete-field mutant
+/// that cargo-mutants 27.1.0 cannot exclude by name (its name
+/// filters do not apply to struct-field deletion mutants yet);
+/// the wiring test pins Default so a default change fails
+/// loudly.
+fn review_agent_config(model: String) -> zen_agent::AgentConfig {
+    zen_agent::AgentConfig {
+        model,
+        system_prompt: review_system_prompt(),
+        max_turns: 8,
+        auto_compact_threshold: None,
+        ..Default::default()
+    }
+}
+
 pub async fn run_review(
     cli: &Cli,
     cwd: &Path,
@@ -952,14 +974,7 @@ pub async fn run_review(
     let llm = cfg.llm_client(sink.clone());
     let session_id = format!("review-{}", uuid::Uuid::new_v4().hyphenated());
     let ctx = ToolContext::new(cwd.to_path_buf(), session_id.clone());
-    let config = zen_agent::AgentConfig {
-        model: cfg.model.clone(),
-        system_prompt: review_system_prompt(),
-        max_turns: 8,
-        permission_mode: PermissionMode::Default,
-        auto_compact_threshold: None,
-        ..Default::default()
-    };
+    let config = review_agent_config(cfg.model.clone());
     let mut agent = zen_agent::Agent::new(
         llm,
         registry,
@@ -1030,6 +1045,7 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::path::PathBuf;
+    use zen_core::PermissionMode;
 
     fn review_args(extra: &[&str]) -> ReviewArgs {
         let mut argv: Vec<String> = vec!["zen".to_string(), "review".to_string()];
@@ -1088,6 +1104,31 @@ mod tests {
                 .success()
         );
         dir
+    }
+
+    #[test]
+    fn review_agent_config_wires_every_field() {
+        // Issue #685: the delete-field mutants on model,
+        // system_prompt, max_turns and auto_compact_threshold in
+        // run_review survived because nothing asserted the config
+        // the review agent runs with. Every sentinel differs from
+        // AgentConfig::default, so deleting any wired field falls
+        // back to the default and fails here. permission_mode is
+        // pinned to Default: review_agent_config leaves it to
+        // AgentConfig::default, and pinning it here makes a
+        // default change fail loudly instead of silently letting
+        // review run in a different permission mode.
+        let config = review_agent_config("review-model-685".to_string());
+        assert_eq!(config.model, "review-model-685");
+        assert_eq!(config.system_prompt, review_system_prompt());
+        assert!(!config.system_prompt.is_empty());
+        assert_eq!(config.max_turns, 8);
+        assert!(
+            matches!(config.permission_mode, PermissionMode::Default),
+            "review must stay in the default permission mode, got {:?}",
+            config.permission_mode
+        );
+        assert_eq!(config.auto_compact_threshold, None);
     }
 
     fn git_in(dir: &Path, args: &[&str]) {
