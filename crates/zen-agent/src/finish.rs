@@ -1,4 +1,3 @@
-use std::path::Path;
 use std::time::Duration;
 
 pub const MAX_VERIFY_ROUNDS: usize = 2;
@@ -50,8 +49,7 @@ impl FinishGate {
         reminder: bool,
         verify_command: Option<&str>,
         timeout: Duration,
-        cwd: &Path,
-        env: &std::collections::HashMap<String, String>,
+        ctx: &zen_core::ToolContext,
     ) -> Decision {
         if let Some(cmd) = verify_command {
             if self.changed_since_verify.is_empty() {
@@ -64,7 +62,7 @@ impl FinishGate {
                 ));
             }
             self.verify_rounds += 1;
-            let (passed, status, tail) = run_command(cmd, cwd, env, timeout).await;
+            let (passed, status, tail) = run_command(cmd, ctx, timeout).await;
             if passed {
                 // Only a passing run clears the pending changes: on failure
                 // the changes stay pending, so a later finish attempt with
@@ -94,16 +92,26 @@ impl FinishGate {
 
 pub(crate) async fn run_command(
     cmd: &str,
-    cwd: &Path,
-    env: &std::collections::HashMap<String, String>,
+    ctx: &zen_core::ToolContext,
     timeout: Duration,
 ) -> (bool, String, String) {
     let shell = zen_core::resolve_shell("sh");
     let mut c = tokio::process::Command::new(&shell.program);
     c.args(shell.args(cmd))
-        .current_dir(cwd)
-        .envs(env)
+        .current_dir(ctx.cwd())
+        .envs(&ctx.env)
         .kill_on_drop(true);
+    // Issue #694: the verify command runs project code the model may
+    // have edited, so it gets the Bash treatment: provider keys
+    // stripped from the child env (the explicit map and the inherited
+    // process env alike) and the OS sandbox applied, failing closed.
+    for name in zen_core::all_api_key_env_names(ctx.api_key_env.as_deref()) {
+        c.env_remove(name);
+    }
+    let sandbox = zen_core::sandbox::SandboxConfig::from_tool_context(ctx);
+    if let Err(e) = zen_core::sandbox::apply_to_command(&mut c, &sandbox) {
+        return (false, format!("sandbox: {e}"), String::new());
+    }
     c.stdin(std::process::Stdio::null());
     match tokio::time::timeout(timeout, c.output()).await {
         Err(_) => (
@@ -139,17 +147,32 @@ pub(crate) async fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     async fn decide(g: &mut FinishGate, reminder: bool, cmd: Option<&str>) -> Decision {
-        g.decide(
-            reminder,
-            cmd,
+        let ctx = zen_core::ToolContext::new(std::env::temp_dir(), "finish-test");
+        g.decide(reminder, cmd, Duration::from_secs(10), &ctx).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_strips_provider_keys() {
+        // Issue #694: the automatic finish-gate verify runs project
+        // code; provider keys must not reach the child.
+        let mut ctx = zen_core::ToolContext::new(std::env::temp_dir(), "finish-test");
+        ctx.env
+            .insert("ZEN_API_KEY".to_string(), "sk-secret".to_string());
+        ctx.env
+            .insert("PLAIN_VAR".to_string(), "visible".to_string());
+        let (passed, _status, tail) = run_command(
+            "echo A=[$ZEN_API_KEY] D=[$PLAIN_VAR]",
+            &ctx,
             Duration::from_secs(10),
-            &std::env::temp_dir(),
-            &HashMap::new(),
         )
-        .await
+        .await;
+        assert!(passed, "{tail}");
+        assert!(tail.contains("A=[]"), "{tail}");
+        assert!(tail.contains("D=[visible]"), "{tail}");
+        assert!(!tail.contains("sk-secret"), "{tail}");
     }
 
     #[tokio::test]

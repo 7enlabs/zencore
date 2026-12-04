@@ -267,14 +267,20 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
 /// `GIT_CONFIG_VALUE_0` and fail with "missing config value
 /// GIT_CONFIG_VALUE_0" (the issue_456 baseline flake on PR #679).
 fn run_git_with_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
-    let mut child = Command::new("git")
-        .arg("-C")
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
         .arg(cwd)
         .args(args)
         .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    // Issue #694: git aliases and hooks from repo config execute
+    // shell code; keep provider keys out of the git child env.
+    for name in zen_core::all_api_key_env_names(None) {
+        cmd.env_remove(name);
+    }
+    let mut child = cmd
         .spawn()
         .context("failed to spawn git (is git installed?)")?;
     // Issue #456: drain stdout/stderr on reader threads while the
@@ -1644,6 +1650,26 @@ mod tests {
             err.to_string().contains("failed"),
             "expected a fast git failure without the alias, got {err}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_694_run_git_strips_provider_keys() {
+        // Issue #694: a git alias runs shell code; provider keys set
+        // on the git child must be scrubbed before spawn.
+        let dir = git_repo();
+        let envs: &[(&str, &str)] = &[
+            ("GIT_CONFIG_COUNT", "1"),
+            ("GIT_CONFIG_KEY_0", "alias.echo-key"),
+            (
+                "GIT_CONFIG_VALUE_0",
+                "!sh -c 'echo K=${ZEN_API_KEY:-absent}'",
+            ),
+            ("ZEN_API_KEY", "leak-me"),
+        ];
+        let out = run_git_with_env(&dir, &["echo-key"], envs)
+            .expect("alias must answer on the git child");
+        assert!(out.contains("K=absent"), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

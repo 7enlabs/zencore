@@ -22,7 +22,7 @@
 //! has no consequence.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Open `path` and return the file only when the file descriptor that was
 /// actually opened is a regular file inside `root` and is not ignored by
@@ -467,6 +467,72 @@ fn normalize_verbatim_prefix(path: PathBuf) -> PathBuf {
     }
 }
 
+/// Strip a Windows verbatim `\\?\` prefix so canonicalized paths compare
+/// equal to the plain DOS paths callers hold (`std::fs::canonicalize`
+/// returns verbatim paths on Windows, which breaks cwd comparisons).
+/// UNC paths keep their leading `\\`: `\\?\UNC\server\share` -> `\\server\share`.
+fn strip_verbatim_prefix_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// Canonicalize a path that may not exist yet: canonicalize the
+/// deepest existing ancestor, re-append the missing tail, and
+/// normalize lexically. Moved from `zen-tools` so the sandbox in
+/// this crate can share it (arch-lint A1).
+pub fn canonicalize_lenient(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return strip_verbatim_prefix_path(&c);
+    }
+
+    let mut existing: &Path = p;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.as_os_str().is_empty() && !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                rest.push(name.to_os_string());
+                existing = existing.parent().unwrap_or(Path::new(""));
+            }
+            None => break,
+        }
+    }
+    let base = if existing.as_os_str().is_empty() {
+        return lexical_normalize(p);
+    } else {
+        match std::fs::canonicalize(existing) {
+            Ok(c) => strip_verbatim_prefix_path(&c),
+            Err(_) => return lexical_normalize(p),
+        }
+    };
+    let mut out = base;
+    for comp in rest.iter().rev() {
+        out.push(comp);
+    }
+    lexical_normalize(&out)
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,6 +552,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_lenient_resolves_symlinked_ancestor_for_missing_tail() {
+        // The ancestor walk must stop at the deepest existing
+        // ancestor and canonicalize it, so a missing tail under a
+        // symlinked directory resolves through the link instead of
+        // keeping the alias spelling.
+        let base = tmp("lenient-symlink");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let got = canonicalize_lenient(&alias.join("nope/deeper"));
+        let want = std::fs::canonicalize(&real).unwrap().join("nope/deeper");
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn lexical_normalize_collapses_parent_and_drops_curdir() {
+        // Parent components pop the previous component instead of
+        // surviving as a kept parent reference, and a leading
+        // parent reference with nothing to pop is kept. Asserted
+        // on lexical_normalize directly: through
+        // canonicalize_lenient the same relative spellings resolve
+        // against the working directory on Windows, where a
+        // parent reference exists even when its prefix does not.
+        assert_eq!(lexical_normalize(Path::new("x/../y")), PathBuf::from("y"));
+        assert_eq!(
+            lexical_normalize(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+        assert_eq!(lexical_normalize(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(lexical_normalize(Path::new("a/./b")), PathBuf::from("a/b"));
+    }
+
+    #[test]
+    fn canonicalize_lenient_keeps_relative_missing_path_lexical() {
+        assert_eq!(
+            canonicalize_lenient(Path::new("zen-no-such-dir-696/missing")),
+            PathBuf::from("zen-no-such-dir-696/missing")
+        );
     }
 
     #[test]

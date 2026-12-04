@@ -98,9 +98,26 @@ pub const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
 const TAIL_LINES: usize = 30;
 const TAIL_CHARS: usize = 3000;
 
-pub async fn run_check_command(label: &str, argv: &[String], cwd: &Path) -> (bool, String) {
+pub async fn run_check_command(
+    label: &str,
+    argv: &[String],
+    cwd: &Path,
+    env: &std::collections::HashMap<String, String>,
+    api_key_env: Option<&str>,
+    sandbox: &zen_tools::sandbox::SandboxConfig,
+) -> (bool, String) {
     let mut c = tokio::process::Command::new(&argv[0]);
-    c.args(&argv[1..]).current_dir(cwd);
+    c.args(&argv[1..]).current_dir(cwd).envs(env.iter());
+    // Issue #694: /done runs project test commands the model may have
+    // edited; strip provider keys (the agent env map and the
+    // inherited process env alike) and apply the OS sandbox, the
+    // same treatment as Bash, so a test file cannot exfiltrate them.
+    for name in zen_core::all_api_key_env_names(api_key_env) {
+        c.env_remove(name);
+    }
+    if let Err(e) = zen_tools::sandbox::apply_to_command(&mut c, sandbox) {
+        return (false, format!("{label}: sandbox refused: {e}"));
+    }
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -157,20 +174,29 @@ fn check(name: &'static str, status: CheckStatus, detail: impl Into<String>) -> 
     }
 }
 
-pub async fn run_done_checks(cwd: &Path, todos: &[TodoItem]) -> Vec<DoneCheck> {
+pub async fn run_done_checks(
+    cwd: &Path,
+    todos: &[TodoItem],
+    env: &std::collections::HashMap<String, String>,
+    api_key_env: Option<&str>,
+    sandbox: &zen_tools::sandbox::SandboxConfig,
+) -> Vec<DoneCheck> {
     let cmds = check_commands_for(detect_project(cwd), cwd);
-    run_done_checks_with(cwd, todos, &cmds).await
+    run_done_checks_with(cwd, todos, &cmds, env, api_key_env, sandbox).await
 }
 
 pub async fn run_done_checks_with(
     cwd: &Path,
     todos: &[TodoItem],
     cmds: &CheckCommands,
+    env: &std::collections::HashMap<String, String>,
+    api_key_env: Option<&str>,
+    sandbox: &zen_tools::sandbox::SandboxConfig,
 ) -> Vec<DoneCheck> {
     let mut out = Vec::new();
     match &cmds.test {
         Some((label, argv)) => {
-            let (ok, detail) = run_check_command(label, argv, cwd).await;
+            let (ok, detail) = run_check_command(label, argv, cwd, env, api_key_env, sandbox).await;
             out.push(check(
                 "tests",
                 if ok {
@@ -189,7 +215,7 @@ pub async fn run_done_checks_with(
     }
     match &cmds.lint {
         Some((label, argv)) => {
-            let (ok, detail) = run_check_command(label, argv, cwd).await;
+            let (ok, detail) = run_check_command(label, argv, cwd, env, api_key_env, sandbox).await;
             out.push(check(
                 "lint",
                 if ok {
@@ -605,6 +631,20 @@ mod tests {
         assert_eq!(detect_project(&d4), ProjectKind::Go);
     }
 
+    #[tokio::test]
+    async fn run_done_checks_reports_every_check_for_an_unknown_project() {
+        let d = tmpdir("done-unknown");
+        let env = std::collections::HashMap::new();
+        let checks = run_done_checks(&d, &[], &env, None, &off_sandbox(&d)).await;
+        let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["tests", "lint", "acceptance criteria"]);
+        let statuses: Vec<CheckStatus> = checks.iter().map(|c| c.status).collect();
+        assert_eq!(
+            statuses,
+            [CheckStatus::Skip, CheckStatus::Skip, CheckStatus::Skip]
+        );
+    }
+
     #[test]
     fn check_commands_have_expected_shape() {
         let d = tmpdir("cmds");
@@ -828,9 +868,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_done_checks_reports_standard_checks_for_plain_dir() {
+        // Issue #694: the public entry point must run the detected
+        // checks, not return an empty report. A plain directory has
+        // no known test/lint commands, so both report Skip.
+        let d = tmpdir("donechecks");
+        let env = std::collections::HashMap::new();
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            d.clone(),
+            Vec::new(),
+            d.clone(),
+        );
+        let checks = run_done_checks(&d, &[], &env, None, &sandbox).await;
+        let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
+        assert!(names.contains(&"tests"), "{names:?}");
+        assert!(names.contains(&"lint"), "{names:?}");
+        assert!(
+            checks
+                .iter()
+                .filter(|c| c.name == "tests" || c.name == "lint")
+                .all(|c| c.status == CheckStatus::Skip),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn run_check_command_pass_fail() {
         let d = tmpdir("checkcmd");
-        let (ok, detail) = run_check_command("t", &sh("exit 0"), &d).await;
+        let env = std::collections::HashMap::new();
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            d.clone(),
+            Vec::new(),
+            d.clone(),
+        );
+        let (ok, detail) = run_check_command("t", &sh("exit 0"), &d, &env, None, &sandbox).await;
         assert!(ok, "{detail}");
         // cmd does not understand `;` as a separator: it would echo the
         // whole `boom; exit 3` literally and exit 0.
@@ -838,13 +912,52 @@ mod tests {
         let fail_script = "echo boom & exit 3";
         #[cfg(not(windows))]
         let fail_script = "echo boom; exit 3";
-        let (ok, detail) = run_check_command("t", &sh(fail_script), &d).await;
+        let (ok, detail) = run_check_command("t", &sh(fail_script), &d, &env, None, &sandbox).await;
         assert!(
             !ok && detail.contains("exit 3") && detail.contains("boom"),
             "{detail}"
         );
-        let (ok, detail) = run_check_command("t", &sh("no-such-command-xyz"), &d).await;
+        let (ok, detail) =
+            run_check_command("t", &sh("no-such-command-xyz"), &d, &env, None, &sandbox).await;
         assert!(!ok, "{detail}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn run_check_command_strips_provider_keys() {
+        // Issue #694: /done runs project test commands; provider
+        // keys in the inherited env must not reach them.
+        let mut lock = Some(crate::settings::env_lock());
+        let _guard = crate::settings::EnvGuard::set("ZEN_API_KEY", "sk-secret");
+        // Release the lock across the await (clippy::await_holding_lock);
+        // the EnvGuard keeps the var set while the command runs.
+        drop(lock.take());
+        let d = tmpdir("checkscrub");
+        let mut env = std::collections::HashMap::new();
+        env.insert("MY694_KEY".to_string(), "sk-custom".to_string());
+        env.insert("PLAIN694".to_string(), "kept".to_string());
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            d.clone(),
+            Vec::new(),
+            d.clone(),
+        );
+        let (ok, detail) = run_check_command(
+            "t",
+            &sh("echo A=[$ZEN_API_KEY] C=${MY694_KEY:-absent} P=${PLAIN694:-absent}"),
+            &d,
+            &env,
+            Some("MY694_KEY"),
+            &sandbox,
+        )
+        .await;
+        let _lock = crate::settings::env_lock();
+        assert!(ok, "{detail}");
+        assert!(detail.contains("A=[]"), "{detail}");
+        assert!(detail.contains("C=absent"), "{detail}");
+        assert!(detail.contains("P=kept"), "{detail}");
+        assert!(!detail.contains("sk-secret"), "{detail}");
+        assert!(!detail.contains("sk-custom"), "{detail}");
     }
 
     #[tokio::test]
@@ -860,6 +973,15 @@ mod tests {
             .await
             .is_err();
         assert!(timed_out, "test harness sanity: sleep must exceed 200ms");
+    }
+
+    fn off_sandbox(d: &Path) -> zen_tools::sandbox::SandboxConfig {
+        zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            d.to_path_buf(),
+            Vec::new(),
+            d.to_path_buf(),
+        )
     }
 
     fn todo(content: &str, status: &str) -> TodoItem {
@@ -881,7 +1003,15 @@ mod tests {
     async fn done_checks_todos_gate_acceptance() {
         let d = tmpdir("todos");
 
-        let checks = run_done_checks_with(&d, &[], &no_cmds()).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[],
+            &no_cmds(),
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         assert!(checks.iter().all(|c| c.status == CheckStatus::Skip));
 
         let checks = run_done_checks_with(
@@ -891,6 +1021,9 @@ mod tests {
                 todo("write tests", "in_progress"),
             ],
             &no_cmds(),
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
         )
         .await;
         let acc = checks
@@ -900,7 +1033,15 @@ mod tests {
         assert_eq!(acc.status, CheckStatus::Fail);
         assert!(acc.detail.contains("write tests"), "{}", acc.detail);
 
-        let checks = run_done_checks_with(&d, &[todo("write code", "completed")], &no_cmds()).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[todo("write code", "completed")],
+            &no_cmds(),
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         let acc = checks
             .iter()
             .find(|c| c.name == "acceptance criteria")
@@ -915,7 +1056,15 @@ mod tests {
             test: Some(("t".into(), sh("exit 0"))),
             lint: Some(("l".into(), sh("exit 2"))),
         };
-        let checks = run_done_checks_with(&d, &[], &cmds).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[],
+            &cmds,
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         assert_eq!(checks[0].status, CheckStatus::Pass);
         assert_eq!(checks[1].status, CheckStatus::Fail);
     }

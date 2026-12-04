@@ -1182,7 +1182,14 @@ pub(crate) async fn run_agent_with_result(args: AgentRunArgs<'_>) -> Result<(i32
                 agent.last_prompt_tokens,
             )),
             "done" => {
-                let checks = crate::doneguard::run_done_checks(cwd, &[]).await;
+                let checks = crate::doneguard::run_done_checks(
+                    cwd,
+                    &[],
+                    &agent.ctx.env,
+                    agent.ctx.api_key_env.as_deref(),
+                    &zen_tools::sandbox::SandboxConfig::from_tool_context(&agent.ctx),
+                )
+                .await;
                 let changed = crate::doneguard::changed_files(cwd);
                 let yagni = crate::doneguard::yagni_scan(cwd);
                 if checks
@@ -1385,7 +1392,14 @@ pub(crate) async fn run_agent_with_result(args: AgentRunArgs<'_>) -> Result<(i32
         if turn_result.is_error {
             break turn_result;
         }
-        let vo = run_verify_command(&v.command, cwd, &agent.ctx.env).await;
+        let vo = run_verify_command(
+            &v.command,
+            cwd,
+            &agent.ctx.env,
+            agent.ctx.api_key_env.as_deref(),
+            &zen_tools::sandbox::SandboxConfig::from_tool_context(&agent.ctx),
+        )
+        .await;
         let attempt_no = verify_attempt + 1;
         let total = v.max_retries + 1;
         let status = if vo.success() {
@@ -2023,6 +2037,8 @@ pub async fn run_verify_command(
     command: &str,
     cwd: &Path,
     env: &std::collections::HashMap<String, String>,
+    api_key_env: Option<&str>,
+    sandbox: &zen_tools::sandbox::SandboxConfig,
 ) -> VerifyOutcome {
     let shell = zen_core::pick_shell(
         "sh",
@@ -2038,6 +2054,20 @@ pub async fn run_verify_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    // Issue #694: same treatment as the Bash tool - provider keys
+    // stripped from the child env and the OS sandbox applied, failing
+    // closed instead of running project code unsandboxed.
+    for name in zen_core::all_api_key_env_names(api_key_env) {
+        cmd.env_remove(name);
+    }
+    if let Err(e) = zen_tools::sandbox::apply_to_command(&mut cmd, sandbox) {
+        return VerifyOutcome {
+            exit_code: -1,
+            stdout: String::new(),
+            stderr: format!("sandbox: {e}"),
+            timed_out: false,
+        };
+    }
     let timeout_secs: u64 = std::env::var("VERIFY_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -2241,13 +2271,30 @@ mod verify_tests {
     }
 
     #[cfg(unix)]
+    fn off_sandbox(dir: &Path) -> zen_tools::sandbox::SandboxConfig {
+        zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            dir.to_path_buf(),
+            Vec::new(),
+            dir.to_path_buf(),
+        )
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn run_verify_command_captures_exit_and_streams() {
         let env = std::collections::HashMap::new();
         let dir = std::env::temp_dir();
-        let ok = run_verify_command("exit 0", &dir, &env).await;
+        let ok = run_verify_command("exit 0", &dir, &env, None, &off_sandbox(&dir)).await;
         assert!(ok.success());
-        let f = run_verify_command("echo hello-out; echo hello-err >&2; exit 3", &dir, &env).await;
+        let f = run_verify_command(
+            "echo hello-out; echo hello-err >&2; exit 3",
+            &dir,
+            &env,
+            None,
+            &off_sandbox(&dir),
+        )
+        .await;
         assert_eq!(f.exit_code, 3);
         assert!(!f.success());
         assert!(f.stdout.contains("hello-out"), "{:?}", f.stdout);
@@ -2261,7 +2308,7 @@ mod verify_tests {
         let env = std::collections::HashMap::new();
         let dir = std::env::temp_dir().join("zen-verify-cwd-test");
         std::fs::create_dir_all(&dir).unwrap();
-        let o = run_verify_command("pwd", &dir, &env).await;
+        let o = run_verify_command("pwd", &dir, &env, None, &off_sandbox(&dir)).await;
         assert!(o.success());
         assert!(
             o.stdout.trim_end().ends_with("zen-verify-cwd-test"),
@@ -2284,10 +2331,70 @@ mod verify_tests {
 
         let _env_guard = crate::settings::EnvGuard::set("VERIFY_TIMEOUT_SECS", "1");
         drop(env_lock.take());
-        let o = run_verify_command("sleep 30", &std::env::temp_dir(), &env).await;
+        let o = run_verify_command(
+            "sleep 30",
+            &std::env::temp_dir(),
+            &env,
+            None,
+            &off_sandbox(&std::env::temp_dir()),
+        )
+        .await;
         let _env_lock = crate::settings::env_lock();
         assert!(o.timed_out);
         assert!(!o.success());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_verify_command_strips_provider_keys() {
+        // Issue #694: a verify command is project code the model may
+        // have edited; provider keys in the agent env must not reach
+        // it, while ordinary variables still pass.
+        let mut env = std::collections::HashMap::new();
+        env.insert("ZEN_API_KEY".to_string(), "sk-secret".to_string());
+        env.insert("OPENROUTER_API_KEY".to_string(), "sk-or".to_string());
+        env.insert("MY_CUSTOM_KEY".to_string(), "sk-custom".to_string());
+        env.insert("PLAIN_VAR".to_string(), "visible".to_string());
+        let dir = std::env::temp_dir();
+        let o = run_verify_command(
+            "echo A=[$ZEN_API_KEY] B=[$OPENROUTER_API_KEY] C=[$MY_CUSTOM_KEY] D=[$PLAIN_VAR]",
+            &dir,
+            &env,
+            Some("MY_CUSTOM_KEY"),
+            &off_sandbox(&dir),
+        )
+        .await;
+        assert!(o.success(), "{:?}", o.stderr);
+        assert!(o.stdout.contains("A=[]"), "{:?}", o.stdout);
+        assert!(o.stdout.contains("B=[]"), "{:?}", o.stdout);
+        assert!(o.stdout.contains("C=[]"), "{:?}", o.stdout);
+        assert!(o.stdout.contains("D=[visible]"), "{:?}", o.stdout);
+        assert!(!o.stdout.contains("sk-"), "{:?}", o.stdout);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_verify_command_fails_closed_when_sandbox_cannot_apply() {
+        // Issue #694: when the sandbox cannot be applied the verify
+        // command must not run at all. A scratch path under a regular
+        // file makes the sandbox setup fail deterministically.
+        let dir = std::env::temp_dir().join(format!("zen-verify-sbx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::WorkspaceWrite,
+            dir.clone(),
+            Vec::new(),
+            blocker.join("sub"),
+        );
+        let env = std::collections::HashMap::new();
+        let o = run_verify_command("echo should-not-run", &dir, &env, None, &sandbox).await;
+        assert_eq!(o.exit_code, -1, "{o:?}");
+        assert!(!o.success());
+        assert!(o.stderr.contains("sandbox:"), "{:?}", o.stderr);
+        assert!(!o.stdout.contains("should-not-run"), "{:?}", o.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

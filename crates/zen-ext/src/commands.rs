@@ -498,7 +498,8 @@ fn collect_drain(rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>) -> (String, boo
 /// exit on their own (same as hooks).
 fn run_shell_block(cmd: &str, ctx: &ExpandContext<'_>, timeout: std::time::Duration) -> String {
     use std::process::{Command, Stdio};
-    let mut child = match Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(&ctx.project_dir)
@@ -506,9 +507,13 @@ fn run_shell_block(cmd: &str, ctx: &ExpandContext<'_>, timeout: std::time::Durat
         .env("ZEN_SESSION_ID", &ctx.session_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    // Issue #694: shell blocks run command text from project files;
+    // strip provider keys from the inherited env, like hooks (#390).
+    for name in zen_core::all_api_key_env_names(None) {
+        command.env_remove(name);
+    }
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return format!("(failed to run `{cmd}`: {e})"),
     };
@@ -669,6 +674,25 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
     use std::fs;
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_block_strips_provider_keys() {
+        // Issue #694: shell blocks run command text from project
+        // files; provider keys must not reach them.
+        let dir = std::env::temp_dir();
+        // SAFETY: tests in this module do not read ZEN_API_KEY; the
+        // var is removed again before the test ends.
+        unsafe { std::env::set_var("ZEN_API_KEY", "sk-secret") };
+        let out = run_shell_block(
+            "echo A=[$ZEN_API_KEY]",
+            &ctx(&dir),
+            std::time::Duration::from_secs(10),
+        );
+        unsafe { std::env::remove_var("ZEN_API_KEY") };
+        assert!(out.contains("A=[]"), "{out}");
+        assert!(!out.contains("sk-secret"), "{out}");
+    }
 
     fn ctx(dir: &Path) -> ExpandContext<'static> {
         ExpandContext {

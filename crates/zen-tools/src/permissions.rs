@@ -1,9 +1,10 @@
-use crate::builtin::{canonicalize_lenient, resolve_path};
+use crate::builtin::resolve_path;
 use globset::GlobBuilder;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use zen_core::fs::canonicalize_lenient;
 use zen_core::lock_recovery::lock_or_recover;
 use zen_core::{
     GateBucket, GateInfo, PermissionChecker, PermissionDecision, PermissionMode,

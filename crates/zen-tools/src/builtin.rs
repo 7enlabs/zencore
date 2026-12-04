@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -154,53 +154,6 @@ fn native_shell_path(pwd: &str) -> PathBuf {
     PathBuf::from(pwd)
 }
 
-pub fn canonicalize_lenient(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return strip_verbatim_prefix(&c);
-    }
-
-    let mut existing: &Path = p;
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    while !existing.as_os_str().is_empty() && !existing.exists() {
-        match existing.file_name() {
-            Some(name) => {
-                rest.push(name.to_os_string());
-                existing = existing.parent().unwrap_or(Path::new(""));
-            }
-            None => break,
-        }
-    }
-    let base = if existing.as_os_str().is_empty() {
-        return lexical_normalize(p);
-    } else {
-        match std::fs::canonicalize(existing) {
-            Ok(c) => strip_verbatim_prefix(&c),
-            Err(_) => return lexical_normalize(p),
-        }
-    };
-    let mut out = base;
-    for comp in rest.iter().rev() {
-        out.push(comp);
-    }
-    lexical_normalize(&out)
-}
-
-fn lexical_normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push("..");
-                }
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
 fn arg_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)
         .and_then(|v| v.as_str())
@@ -341,7 +294,7 @@ impl Tool for ReadTool {
             .map(|n| n as usize)
             .unwrap_or(READ_DEFAULT_LIMIT);
 
-        let path = canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
+        let path = zen_core::fs::canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
         if path.is_dir() {
             return ToolOutput::err(format!(
                 "Error: {} is a directory, not a file",
@@ -430,7 +383,7 @@ impl Tool for WriteTool {
             return missing("file_path");
         };
         let content = args.get("content").and_then(|v| v.as_str()).unwrap_or("");
-        let path = canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
+        let path = zen_core::fs::canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
 
         let mut old_text: Option<String> = None;
         if path.exists() {
@@ -575,7 +528,7 @@ fn check_fresh(ctx: &ToolContext, path: &Path, current: &[u8]) -> Result<(), Too
 }
 
 async fn load_for_edit(ctx: &ToolContext, fp: &str) -> Result<(PathBuf, String), ToolOutput> {
-    let path = canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
+    let path = zen_core::fs::canonicalize_lenient(&resolve_path(&ctx.cwd(), fp));
     if path.is_dir() {
         return Err(ToolOutput::err(format!(
             "Error: {} is a directory",
@@ -935,8 +888,8 @@ impl Tool for BashTool {
                             // Issue #321: the persistent shell cwd must
                             // never leave the workspace root, or the
                             // Landlock write set would follow it outside.
-                            let canon = canonicalize_lenient(&p);
-                            let root = canonicalize_lenient(&ctx.workspace_root());
+                            let canon = zen_core::fs::canonicalize_lenient(&p);
+                            let root = zen_core::fs::canonicalize_lenient(&ctx.workspace_root());
                             if canon == root || canon.starts_with(&root) {
                                 *lock_or_recover(&ctx.cwd, "cwd") = canon;
                             }
@@ -2365,7 +2318,7 @@ mod tests {
         assert!(!out.content.contains("alpha"));
         assert!(!out.content.contains("delta"));
 
-        let canonical = canonicalize_lenient(&file);
+        let canonical = zen_core::fs::canonicalize_lenient(&file);
         assert!(ctx.read_files.lock().unwrap().contains_key(&canonical));
 
         let err = ReadTool
@@ -2544,7 +2497,10 @@ mod tests {
         .await
         .expect("no hang");
         assert!(!first.is_error, "{}", first.content);
-        assert_eq!(ctx.cwd(), canonicalize_lenient(&dir.join("deeper")));
+        assert_eq!(
+            ctx.cwd(),
+            zen_core::fs::canonicalize_lenient(&dir.join("deeper"))
+        );
 
         let second = tokio::time::timeout(
             Duration::from_secs(10),

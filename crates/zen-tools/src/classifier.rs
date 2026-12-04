@@ -13,10 +13,11 @@
 //! (`bash_parts`: compound parts plus substitution bodies), so a
 //! dangerous fragment cannot hide inside `$(...)` or after `&&`.
 
-use crate::builtin::{canonicalize_lenient, resolve_path};
+use crate::builtin::resolve_path;
 use crate::permissions::{bash_parts, is_edit_tool, tool_is_read_only};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use zen_core::fs::canonicalize_lenient;
 
 /// Risk class of a tool call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
