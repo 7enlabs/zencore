@@ -573,18 +573,32 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_lenient_normalizes_parent_components_lexically() {
-        // A fully missing relative path falls back to lexical
-        // normalization: parent components pop the previous
-        // component, never survive as a kept `..` or collapse the
-        // whole path away.
+    fn lexical_normalize_collapses_parent_and_drops_curdir() {
+        // Parent components pop the previous component instead of
+        // surviving as a kept parent reference, and a leading
+        // parent reference with nothing to pop is kept. Asserted
+        // on lexical_normalize directly: through
+        // canonicalize_lenient the same relative spellings resolve
+        // against the working directory on Windows, where a
+        // parent reference exists even when its prefix does not.
+        assert_eq!(lexical_normalize(Path::new("x/../y")), PathBuf::from("y"));
         assert_eq!(
-            canonicalize_lenient(Path::new("x/../y")),
-            PathBuf::from("y")
-        );
-        assert_eq!(
-            canonicalize_lenient(Path::new("a/b/../../c")),
+            lexical_normalize(Path::new("a/b/../../c")),
             PathBuf::from("c")
+        );
+        assert_eq!(lexical_normalize(Path::new("../a")), PathBuf::from("../a"));
+        assert_eq!(
+            lexical_normalize(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(lexical_normalize(Path::new("a/./b")), PathBuf::from("a/b"));
+    }
+
+    #[test]
+    fn canonicalize_lenient_keeps_relative_missing_path_lexical() {
+        assert_eq!(
+            canonicalize_lenient(Path::new("zen-no-such-dir-696/missing")),
+            PathBuf::from("zen-no-such-dir-696/missing")
         );
     }
 
