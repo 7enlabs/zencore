@@ -3491,10 +3491,7 @@ mod tests {
         let pidfile = dir.join("grandchild.pid");
         let ctx = ctx_for(&dir);
         let abort = ctx.abort.clone();
-        let cmd = format!(
-            "sleep 60 & echo $! > {}; wait",
-            pidfile.display()
-        );
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
         let run = tokio::spawn(async move {
             BashTool
                 .call(json!({"command": cmd, "timeout_ms": 60000}), &ctx)
@@ -3503,11 +3500,11 @@ mod tests {
         // Wait for the grandchild to exist and record its pid.
         let mut pid: Option<u32> = None;
         for _ in 0..50 {
-            if let Ok(text) = std::fs::read_to_string(&pidfile) {
-                if let Ok(n) = text.trim().parse::<u32>() {
-                    pid = Some(n);
-                    break;
-                }
+            if let Ok(text) = std::fs::read_to_string(&pidfile)
+                && let Ok(n) = text.trim().parse::<u32>()
+            {
+                pid = Some(n);
+                break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
@@ -3545,10 +3542,7 @@ mod tests {
         let dir = tmpdir("bash-timeout-tree");
         let pidfile = dir.join("grandchild.pid");
         let ctx = ctx_for(&dir);
-        let cmd = format!(
-            "sleep 60 & echo $! > {}; wait",
-            pidfile.display()
-        );
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
         let out = BashTool
             .call(json!({"command": cmd, "timeout_ms": 800}), &ctx)
             .await;
@@ -3574,7 +3568,10 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
-        assert!(dead, "grandchild sleep (pid {pid}) must be killed by timeout");
+        assert!(
+            dead,
+            "grandchild sleep (pid {pid}) must be killed by timeout"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

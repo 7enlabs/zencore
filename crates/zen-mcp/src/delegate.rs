@@ -862,7 +862,8 @@ mod tests {
             def: &AgentDefinition,
             prompt: &str,
             _parent_tool_use_id: &str,
-            _parent_depth: usize, _abort: &AbortHandle
+            _parent_depth: usize,
+            _abort: &AbortHandle,
         ) -> anyhow::Result<String> {
             self.prompts
                 .lock()

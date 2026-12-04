@@ -16,9 +16,8 @@ use serde_json::{Value, json};
 use zen_agent::{AgentConfig, SubAgentExecutor};
 use zen_core::{
     AbortHandle, AgentDefinition, AgentEvent, ChatMessage, ChatRequest, ChatResponse, EventSink,
-    FunctionCall,
-    LlmBackend, NoHooks, PermissionChecker, PermissionDecision, SubAgentRunner, Tool, ToolContext,
-    ToolOutput, ToolRegistry, Usage,
+    FunctionCall, LlmBackend, NoHooks, PermissionChecker, PermissionDecision, SubAgentRunner, Tool,
+    ToolContext, ToolOutput, ToolRegistry, Usage,
 };
 use zen_flightdeck::{FlightdeckSink, FlightdeckState};
 

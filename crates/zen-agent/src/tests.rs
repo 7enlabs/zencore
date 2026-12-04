@@ -1302,7 +1302,10 @@ async fn c6_subagent_fresh_context_tool_filter_and_parent_id() {
         max_turns: Some(5),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "find it", "task-1", 0, &AbortHandle::new()).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "find it", "task-1", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "sub result");
     let req = &llm.requests()[0];
     let names: Vec<String> = req.tools.iter().map(|t| t.function.name.clone()).collect();
@@ -1357,7 +1360,10 @@ async fn c6_subagent_stop_block_continues_subagent() {
         description: "d".into(),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "do", "t", 0, &AbortHandle::new()).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "do", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "final");
     assert_eq!(
         llm.requests()[1].messages.last().unwrap().text_ref(),
@@ -1423,13 +1429,19 @@ async fn c6_depth_limit_enforced_across_reused_executor() {
             .collect::<Vec<String>>()
     };
     // Depth-0 spawner: child is depth 1, keeps Task/delegate.
-    let out = ex.run_subagent(&def, "go", "t", 0, &AbortHandle::new()).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "go", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "done");
     let names = tool_names(0);
     assert!(names.contains(&"Task".to_string()), "{names:?}");
     assert!(names.contains(&"delegate".to_string()), "{names:?}");
     // Depth-1 spawner: child is depth 2, Task/delegate are stripped.
-    let out = ex.run_subagent(&def, "go", "t", 1, &AbortHandle::new()).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "go", "t", 1, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "done");
     let names = tool_names(1);
     assert!(!names.contains(&"Task".to_string()), "{names:?}");
@@ -1469,7 +1481,12 @@ async fn c6_1_preloads_skills_into_subagent_system_prompt() {
         skills: vec!["style".into(), "known".into(), "ghost".into()],
         ..Default::default()
     };
-    assert_eq!(ex.run_subagent(&def, "go", "t", 0, &AbortHandle::new()).await.unwrap(), "done");
+    assert_eq!(
+        ex.run_subagent(&def, "go", "t", 0, &AbortHandle::new())
+            .await
+            .unwrap(),
+        "done"
+    );
     let sys = llm.requests()[0].messages[0].text();
     assert!(sys.starts_with("Base."));
 
@@ -1525,7 +1542,9 @@ async fn c6_3_builtin_read_only_agent_and_no_nested_task_by_default() {
         description: "d".into(),
         ..Default::default()
     };
-    ex2.run_subagent(&gp, "x", "t", 0, &AbortHandle::new()).await.unwrap();
+    ex2.run_subagent(&gp, "x", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     let names2: Vec<String> = llm2.requests()[0]
         .tools
         .iter()
@@ -3532,7 +3551,11 @@ impl Tool for SpawnTaskTool {
             description: "test child".into(),
             ..Default::default()
         };
-        match self.runner.run_subagent(&def, &prompt, "test-1", 0, &AbortHandle::new()).await {
+        match self
+            .runner
+            .run_subagent(&def, &prompt, "test-1", 0, &AbortHandle::new())
+            .await
+        {
             Ok(text) => ToolOutput::ok(text),
             Err(e) => ToolOutput::err(e.to_string()),
         }
@@ -3664,7 +3687,10 @@ async fn c349_executor_reports_child_spend_once() {
         description: "d".into(),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "do", "t", 0, &AbortHandle::new()).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "do", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "sub result");
     let spend = ex.take_child_spend();
     assert_eq!(spend.usage.input_tokens, 10);
@@ -3835,9 +3861,8 @@ async fn abort_cascades_into_subagent() {
     };
     let abort = AbortHandle::new();
     let abort2 = abort.clone();
-    let run = tokio::spawn(async move {
-        ex.run_subagent(&def, "do it", "task-1", 0, &abort2).await
-    });
+    let run =
+        tokio::spawn(async move { ex.run_subagent(&def, "do it", "task-1", 0, &abort2).await });
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     abort.abort();
     let out = tokio::time::timeout(std::time::Duration::from_secs(5), run)
