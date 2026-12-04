@@ -631,6 +631,20 @@ mod tests {
         assert_eq!(detect_project(&d4), ProjectKind::Go);
     }
 
+    #[tokio::test]
+    async fn run_done_checks_reports_every_check_for_an_unknown_project() {
+        let d = tmpdir("done-unknown");
+        let env = std::collections::HashMap::new();
+        let checks = run_done_checks(&d, &[], &env, None, &off_sandbox(&d)).await;
+        let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
+        assert_eq!(names, ["tests", "lint", "acceptance criteria"]);
+        let statuses: Vec<CheckStatus> = checks.iter().map(|c| c.status).collect();
+        assert_eq!(
+            statuses,
+            [CheckStatus::Skip, CheckStatus::Skip, CheckStatus::Skip]
+        );
+    }
+
     #[test]
     fn check_commands_have_expected_shape() {
         let d = tmpdir("cmds");

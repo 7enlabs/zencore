@@ -1810,6 +1810,30 @@ mod tests {
         assert_eq!(with_known.len(), names.len());
     }
     #[test]
+    fn is_api_key_env_name_matches_the_strip_set() {
+        // Defaults and registry names are key-bearing.
+        assert!(is_api_key_env_name("ZEN_API_KEY", None));
+        assert!(is_api_key_env_name("OPENAI_API_KEY", None));
+        for registry in PROVIDER_API_KEY_ENV_NAMES {
+            assert!(is_api_key_env_name(registry, None), "{registry}");
+        }
+        // Ordinary variables are not, and neither are near misses.
+        assert!(!is_api_key_env_name("PATH", None));
+        assert!(!is_api_key_env_name("ZEN_API_KEY_BACKUP", None));
+        assert!(!is_api_key_env_name("zen_api_key", None));
+        assert!(!is_api_key_env_name("", None));
+        // The configured name counts only when configured.
+        assert!(!is_api_key_env_name("MY_CUSTOM_KEY_ENV", None));
+        assert!(is_api_key_env_name(
+            "MY_CUSTOM_KEY_ENV",
+            Some("MY_CUSTOM_KEY_ENV")
+        ));
+        assert!(!is_api_key_env_name(
+            "OTHER_KEY_ENV",
+            Some("MY_CUSTOM_KEY_ENV")
+        ));
+    }
+    #[test]
     fn absolutize_shell_program_uses_found_path() {
         let find = |_: &str| Some(PathBuf::from("/opt/shells/bash"));
         let exists = |_: &Path| false;

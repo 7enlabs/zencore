@@ -714,6 +714,66 @@ mod tests {
         assert_eq!(crate::exit_code_for_error(&err), exit_code::VALIDATION);
     }
 
+    /// Issue #695: `secret verify` exits forbidden when any recorded
+    /// decision signature does not verify, and 0 when all do.
+    #[test]
+    fn secret_verify_refuses_tampered_decisions() {
+        let home = temp_home("verify-tamper");
+        seed_registry(&home);
+        let until =
+            (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        run_secret(
+            &request_args(&until),
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        let store = Store::new(home.join(".zen"));
+        let id = load_requests(&store).unwrap()[0].request_id.clone();
+        as_seat(&home, "zc-leader");
+        let approve = SecretArgs {
+            command: SecretSubcommand::Approve {
+                request: id.clone(),
+                by: "zc-leader".to_string(),
+                evidence: "tin 8071".to_string(),
+                dry_run: false,
+            },
+        };
+        run_secret(&approve, &OutputFormat::Text, true, false, Some(&home)).unwrap();
+
+        let verify = SecretArgs {
+            command: SecretSubcommand::Verify,
+        };
+        assert_eq!(
+            run_secret(&verify, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
+            0
+        );
+
+        // Tamper with decided_by after signing: verification must
+        // refuse, however the record reached this state.
+        let path = store.requests_path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let tampered = text
+            .lines()
+            .map(|line| {
+                if line.contains(&id) && line.contains("decided_by") {
+                    line.replacen("\"decided_by\":\"zc-leader\"", "\"decided_by\":\"zen\"", 1)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(text, tampered);
+        std::fs::write(&path, tampered).unwrap();
+
+        let err = run_secret(&verify, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
+        assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
+        assert!(err.to_string().contains("do not verify"), "{err}");
+    }
+
     #[test]
     fn secret_request_needs_a_seat() {
         // Hold the shared env lock: this test clears ZEN_SEAT

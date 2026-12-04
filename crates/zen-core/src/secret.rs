@@ -2987,6 +2987,428 @@ mod tests {
         );
     }
 
+    fn finding_for<'a>(
+        findings: &'a [SignatureFinding],
+        subject: &str,
+        act: &str,
+    ) -> &'a SignatureFinding {
+        findings
+            .iter()
+            .find(|f| f.subject == subject && f.act == act)
+            .unwrap_or_else(|| panic!("no {act} finding for {subject}: {findings:?}"))
+    }
+
+    fn register_seat_key(store: &SecretStore, seat: &str) {
+        let leader = test_identity(LEADER_APPROVER);
+        register_approver(store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        register_approver(store, &leader, seat, &test_identity(seat).public_key_hex()).unwrap();
+    }
+
+    /// Issue #695: the canonical act string binds act, subject, actor,
+    /// timestamp and content hash in one exact spelling; signing and
+    /// verification share it, so only a known-answer check pins it.
+    #[test]
+    fn canonical_act_binds_every_field() {
+        assert_eq!(
+            canonical_act(
+                "approve",
+                "sr-20261108-001",
+                "zc-leader",
+                "2026-11-08T15:30:00+00:00",
+                "abc123"
+            ),
+            "ds7/v1|approve|sr-20261108-001|zc-leader|2026-11-08T15:30:00+00:00|abc123"
+        );
+    }
+
+    /// Issue #695: registry hashes are real sha256 digests over the
+    /// covered fields, not placeholders: every covered field moves
+    /// the hash, and the same record always hashes the same.
+    #[test]
+    fn registry_hashes_cover_their_fields() {
+        let (_dir, store) = temp_store("registry-hashes");
+        let entry = register_model_key(&store, fixed_now());
+        let hash = registry_content_hash(&entry);
+        assert_eq!(hash.len(), 64, "{hash}");
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+        assert_eq!(hash, registry_content_hash(&entry));
+        let mut other_owner = entry.clone();
+        other_owner.owner = "zen".to_string();
+        assert_ne!(hash, registry_content_hash(&other_owner));
+        let mut paid = entry.clone();
+        paid.paid = true;
+        assert_ne!(hash, registry_content_hash(&paid));
+
+        let dereg = deregister_content_hash(&entry, LEADER_APPROVER, "rotated out");
+        assert_eq!(dereg.len(), 64, "{dereg}");
+        assert_ne!(
+            dereg,
+            deregister_content_hash(&entry, LEADER_APPROVER, "compromised")
+        );
+        assert_ne!(
+            dereg,
+            deregister_content_hash(&entry, ZEN_APPROVER, "rotated out")
+        );
+        assert_ne!(dereg, hash);
+    }
+
+    /// Issue #695: Debug output for an identity names the seat and
+    /// the public key, and never leaks the secret seed.
+    #[test]
+    fn seat_identity_debug_never_shows_the_seed() {
+        use sha2::{Digest, Sha256};
+        let identity = test_identity(LEADER_APPROVER);
+        let dbg = format!("{identity:?}");
+        assert!(dbg.contains(LEADER_APPROVER), "{dbg}");
+        assert!(dbg.contains(&identity.public_key_hex()), "{dbg}");
+        let seed: [u8; 32] =
+            Sha256::digest(format!("zen-test-seed-{LEADER_APPROVER}").as_bytes()).into();
+        assert!(!dbg.contains(&hex_encode(&seed)), "{dbg}");
+    }
+
+    /// Issue #695: a missing identity/approver file means "not
+    /// provisioned yet"; any other read failure is an error, never
+    /// silently treated as missing.
+    #[test]
+    fn load_identity_and_approvers_distinguish_missing_from_broken() {
+        let (_dir, store) = temp_store("load-missing");
+        assert!(load_identity(&store).unwrap().is_none());
+        assert!(load_approvers(&store).unwrap().is_empty());
+
+        std::fs::create_dir_all(store.identity_path()).unwrap();
+        assert!(load_identity(&store).is_err());
+
+        std::fs::create_dir_all(store.approvers_path()).unwrap();
+        assert!(load_approvers(&store).is_err());
+    }
+
+    /// Issue #695: a signed registration binds registered_by to the
+    /// signing identity, and the register signature verifies.
+    #[test]
+    fn register_secret_signed_binds_the_signing_identity() {
+        let (_dir, store) = temp_store("register-signed");
+        let now = fixed_now();
+        let leader = test_identity(LEADER_APPROVER);
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        let input = |name: &str| RegisterInput {
+            name: name.to_string(),
+            class: SecretClass::Seat,
+            service: "model-service".to_string(),
+            owner: "zc-leader".to_string(),
+            registered_by: LEADER_APPROVER.to_string(),
+            default_until_days: 7,
+            rotation_days: 90,
+            paid: false,
+            reason: "provider key for verification runs".to_string(),
+            force: false,
+        };
+        let entry = register_secret_signed(&store, input("MODEL_API_KEY"), &leader, now).unwrap();
+        assert_eq!(entry.signatures.len(), 1);
+        assert_eq!(entry.signatures[0].act, "register");
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, "MODEL_API_KEY", "register").status,
+            SignatureStatus::Valid
+        );
+        assert!(
+            !findings
+                .iter()
+                .any(|f| f.act == "register" && f.status == SignatureStatus::Unsigned),
+            "{findings:?}"
+        );
+
+        let err = register_secret_signed(
+            &store,
+            input("OTHER_KEY"),
+            &test_identity("zd-developer"),
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), exit_code::FORBIDDEN);
+    }
+
+    /// Issue #695: a signed deregistration verifies against the
+    /// deregister content hash.
+    #[test]
+    fn signed_deregister_verifies() {
+        let (_dir, store) = temp_store("deregister-signed");
+        let now = fixed_now();
+        let leader = test_identity(LEADER_APPROVER);
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        register_secret_signed(
+            &store,
+            RegisterInput {
+                name: "MODEL_API_KEY".to_string(),
+                class: SecretClass::Seat,
+                service: "model-service".to_string(),
+                owner: "zc-leader".to_string(),
+                registered_by: LEADER_APPROVER.to_string(),
+                default_until_days: 7,
+                rotation_days: 90,
+                paid: false,
+                reason: "provider key for verification runs".to_string(),
+                force: false,
+            },
+            &leader,
+            now,
+        )
+        .unwrap();
+        deregister_secret_signed(&store, "MODEL_API_KEY", &leader, "rotated out", now).unwrap();
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, "MODEL_API_KEY", "deregister").status,
+            SignatureStatus::Valid
+        );
+    }
+
+    /// Issue #695: an unsigned decision is reported under its own
+    /// act name (deny/withdraw), and a signed decision is never also
+    /// reported unsigned.
+    #[test]
+    fn unsigned_decisions_name_their_act_and_signed_ones_are_not_unsigned() {
+        let (_dir, store) = temp_store("unsigned-acts");
+        let now = fixed_now();
+        register_model_key(&store, now);
+
+        let denied = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        deny_secret(
+            &store,
+            &denied.request_id,
+            LEADER_APPROVER,
+            "not needed",
+            now,
+        )
+        .unwrap();
+
+        let withdrawn = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        let mut w = withdrawn.clone();
+        w.state = RequestState::Withdrawn;
+        w.decided_by = Some("zd-developer".to_string());
+        w.deny_reason = Some("changed my mind".to_string());
+        append_request(&store, &w).unwrap();
+
+        let approved = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(&store, &approved.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        issue_signed(&store, &approved.request_id, OPERATOR_ISSUER, now).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &denied.request_id, "deny").status,
+            SignatureStatus::Unsigned
+        );
+        assert_eq!(
+            finding_for(&findings, &withdrawn.request_id, "withdraw").status,
+            SignatureStatus::Unsigned
+        );
+        assert_eq!(
+            finding_for(&findings, &approved.request_id, "approve").status,
+            SignatureStatus::Valid
+        );
+        assert_eq!(
+            finding_for(&findings, &approved.request_id, "issue").status,
+            SignatureStatus::Valid
+        );
+        assert!(
+            !findings.iter().any(|f| {
+                f.subject == approved.request_id && f.status == SignatureStatus::Unsigned
+            }),
+            "{findings:?}"
+        );
+    }
+
+    /// Issue #695: a signed deny verifies over the deny reason, and
+    /// a signed withdraw verifies only for the filing seat.
+    #[test]
+    fn signed_deny_and_withdraw_verify_against_their_fields() {
+        let (_dir, store) = temp_store("deny-withdraw-signed");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        register_seat_key(&store, "zd-developer");
+        register_seat_key(&store, "zc-developer");
+
+        let denied = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        deny_secret_signed(
+            &store,
+            &denied.request_id,
+            &test_identity(LEADER_APPROVER),
+            "budget frozen",
+            now,
+        )
+        .unwrap();
+
+        let withdrawn = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        withdraw_secret_signed(
+            &store,
+            &withdrawn.request_id,
+            &test_identity("zd-developer"),
+            "no longer needed",
+            now,
+        )
+        .unwrap();
+
+        // A withdraw signature from another seat, cryptographically
+        // valid over the right hash, still disagrees with the record.
+        let forged = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        let mut w = forged.clone();
+        w.state = RequestState::Withdrawn;
+        w.deny_reason = Some("no longer needed".to_string());
+        let hash = request_content_hash(&w, "no longer needed");
+        w.signatures.push(test_identity("zc-developer").sign_act(
+            "withdraw",
+            &forged.request_id,
+            &rfc3339(now),
+            &hash,
+        ));
+        append_request(&store, &w).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &denied.request_id, "deny").status,
+            SignatureStatus::Valid
+        );
+        assert_eq!(
+            finding_for(&findings, &withdrawn.request_id, "withdraw").status,
+            SignatureStatus::Valid
+        );
+        assert_eq!(
+            finding_for(&findings, &forged.request_id, "withdraw").status,
+            SignatureStatus::Invalid
+        );
+    }
+
+    /// Issue #695: an issue signature must match both the recorded
+    /// issuer and the recorded issue time.
+    #[test]
+    fn issue_signature_must_match_issuer_and_time() {
+        let (_dir, store) = temp_store("issue-fields");
+        let now = fixed_now();
+        register_model_key(&store, now);
+
+        let wrong_issuer =
+            request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(
+            &store,
+            &wrong_issuer.request_id,
+            LEADER_APPROVER,
+            "tin 1",
+            now,
+        )
+        .unwrap();
+        let issued = issue_signed(&store, &wrong_issuer.request_id, OPERATOR_ISSUER, now).unwrap();
+        let mut t = issued.clone();
+        let hash = request_content_hash(&t, "");
+        t.signatures.retain(|s| s.act != "issue");
+        t.signatures.push(test_identity(LEADER_APPROVER).sign_act(
+            "issue",
+            &wrong_issuer.request_id,
+            t.issued_at.as_deref().unwrap(),
+            &hash,
+        ));
+        append_request(&store, &t).unwrap();
+
+        let wrong_time = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(
+            &store,
+            &wrong_time.request_id,
+            LEADER_APPROVER,
+            "tin 1",
+            now,
+        )
+        .unwrap();
+        let issued = issue_signed(&store, &wrong_time.request_id, OPERATOR_ISSUER, now).unwrap();
+        let mut t = issued.clone();
+        let hash = request_content_hash(&t, "");
+        t.signatures.retain(|s| s.act != "issue");
+        t.signatures.push(test_identity(OPERATOR_ISSUER).sign_act(
+            "issue",
+            &wrong_time.request_id,
+            &rfc3339(now + Duration::hours(1)),
+            &hash,
+        ));
+        append_request(&store, &t).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &wrong_issuer.request_id, "issue").status,
+            SignatureStatus::Invalid
+        );
+        assert_eq!(
+            finding_for(&findings, &wrong_time.request_id, "issue").status,
+            SignatureStatus::Invalid
+        );
+    }
+
+    /// Issue #695: revoke and rotate signatures verify only while
+    /// the record still shows the state they decided on (revoked,
+    /// grace running), and the rotate hash binds the replacement.
+    #[test]
+    fn revoke_and_rotate_signatures_verify_against_record_state() {
+        let (_dir, store) = temp_store("revoke-rotate-signed");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let leader = test_identity(LEADER_APPROVER);
+
+        let to_revoke = request_model_key(&store, "zd-developer", now + Duration::days(7), false);
+        approve_signed(&store, &to_revoke.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        issue_signed(&store, &to_revoke.request_id, OPERATOR_ISSUER, now).unwrap();
+        let revoked =
+            revoke_secret_signed(&store, &to_revoke.request_id, &leader, "compromised", now)
+                .unwrap();
+
+        let to_rotate = request_model_key(&store, "zd-developer", now + Duration::days(7), false);
+        approve_signed(&store, &to_rotate.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        let issued = issue_signed(&store, &to_rotate.request_id, OPERATOR_ISSUER, now).unwrap();
+        rotate_secret_signed(&store, "MODEL_API_KEY", &leader, "routine", now).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &to_revoke.request_id, "revoke").status,
+            SignatureStatus::Valid
+        );
+        assert_eq!(
+            finding_for(&findings, &issued.request_id, "rotate").status,
+            SignatureStatus::Valid
+        );
+
+        // The same signatures over records edited back to a live
+        // state no longer match what they decided on.
+        let mut t = revoked.clone();
+        t.state = RequestState::Active;
+        append_request(&store, &t).unwrap();
+        let mut old = load_request(&store, &issued.request_id).unwrap();
+        old.grace_until = None;
+        append_request(&store, &old).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &to_revoke.request_id, "revoke").status,
+            SignatureStatus::Invalid
+        );
+        assert_eq!(
+            finding_for(&findings, &issued.request_id, "rotate").status,
+            SignatureStatus::Invalid
+        );
+    }
+
+    /// The issuance gate allows at the `until` instant itself and
+    /// refuses one second past it.
+    #[test]
+    fn check_issue_allows_at_until_and_refuses_after() {
+        let (_dir, store) = temp_store("check-issue-boundary");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let until = now + Duration::days(1);
+        let req = request_model_key(&store, "zd-developer", until, false);
+        let approved =
+            approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+
+        let at = check_issue(&store, &approved, until).unwrap();
+        assert!(at.allowed, "{at:?}");
+        let after = check_issue(&store, &approved, until + Duration::seconds(1)).unwrap();
+        assert!(!after.allowed, "{after:?}");
+        assert!(after.reason.contains("expired"), "{after:?}");
+    }
+
     /// Issue #695: the issuance gate refuses an approval with no
     /// signature, however the record reached the approved state.
     #[test]
