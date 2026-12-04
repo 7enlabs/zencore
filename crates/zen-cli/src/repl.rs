@@ -4392,14 +4392,18 @@ mod model_picker_tests {
         };
         let started2 = started.clone();
         let sender = tokio::spawn(async move {
-            while !started2.load(Ordering::SeqCst) {
+            // Bounded: if the turn never starts (e.g. a mutant makes
+            // run_turn_interruptible return at once), this task must
+            // not hang the test.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !started2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
             let _ = tx.send(());
         });
         let t0 = std::time::Instant::now();
         let out = run_turn_interruptible(&mut agent, "hi", Some(&mut intr)).await;
-        sender.await.unwrap();
+        sender.abort();
         assert!(out.is_none(), "interrupted turn returns None");
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(3),
