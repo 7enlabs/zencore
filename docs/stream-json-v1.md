@@ -202,7 +202,7 @@ Always the last line.
 | field | type | notes |
 |---|---|---|
 | `type` | `"result"` | |
-| `subtype` | string | `success`, `error_max_turns`, `error_max_tokens`, `error_refusal`, `error_during_execution` |
+| `subtype` | string | `success`, `error_max_turns`, `error_max_tokens`, `error_refusal`, `error_during_execution`, `error_aborted` (the host cancelled the turn through the core abort handle; `is_error` is true and `result` is `Aborted by user`) |
 | `is_error` | bool | |
 | `duration_ms` | number | wall time of the turn |
 | `duration_api_ms` | number | time spent in model requests |
