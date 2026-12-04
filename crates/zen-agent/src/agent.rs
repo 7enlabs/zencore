@@ -165,6 +165,9 @@ async fn run_tool(
     let mut attempt: u32 = 0;
     loop {
         let out = run_tool_once(tool.clone(), args.clone(), &ctx, timeout).await;
+        if ctx.abort.is_aborted() {
+            return out;
+        }
         if !out.is_error {
             return out;
         }
@@ -187,29 +190,60 @@ async fn run_tool(
     }
 }
 
+/// Tool output recorded for a call cut short by the run's abort signal
+/// (embed-seam step 4). The model sees this as the tool result when the
+/// transcript is resumed after an aborted turn.
+pub(crate) const ABORTED_TOOL_MSG: &str = "[tool call aborted by user]";
+
+/// How long a tool gets to finish its own cancellation after the abort
+/// signal fires before its future is dropped. Bash uses the window to
+/// kill its process tree; tools that ignore the signal are dropped.
+const ABORT_GRACE_MS: u64 = 1000;
+
 async fn run_tool_once(
     tool: Arc<dyn Tool>,
     args: Value,
     ctx: &ToolContext,
     timeout: (Option<u64>, TimeoutSource),
 ) -> ToolOutput {
+    if ctx.abort.is_aborted() {
+        return ToolOutput::err(ABORTED_TOOL_MSG);
+    }
     let (timeout_ms, source) = timeout;
-    let Some(ms) = timeout_ms else {
-        return tool.call(args, ctx).await;
-    };
-
     let src = match source {
         TimeoutSource::PerTool => format!("settings toolTimeouts.{}", tool.name()),
         TimeoutSource::Default => "settings toolTimeouts.default".to_string(),
         TimeoutSource::BuiltIn => "the built-in default timeout".to_string(),
         TimeoutSource::None => "a timeout that was then disabled".to_string(),
     };
-    match tokio::time::timeout(std::time::Duration::from_millis(ms), tool.call(args, ctx)).await {
-        Ok(out) => out,
-        Err(_) => ToolOutput::err(format!(
+    let fut = tool.call(args, ctx);
+    tokio::pin!(fut);
+    let aborted = ctx.abort.aborted();
+    tokio::pin!(aborted);
+    let deadline = async {
+        match timeout_ms {
+            Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(deadline);
+    tokio::select! {
+        out = &mut fut => out,
+        _ = &mut aborted => {
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(ABORT_GRACE_MS),
+                &mut fut,
+            )
+            .await
+            {
+                Ok(out) => out,
+                Err(_) => ToolOutput::err(ABORTED_TOOL_MSG),
+            }
+        }
+        _ = &mut deadline => ToolOutput::err(format!(
             "Error: {} timed out after {} ms and was stopped ({})",
             tool.name(),
-            ms,
+            timeout_ms.unwrap_or_default(),
             src
         )),
     }
@@ -540,6 +574,38 @@ impl Agent {
         }
     }
 
+    /// A clone of this run's cancellation signal (embed-seam step 4).
+    /// The embedding host keeps the clone and calls `abort()` to stop
+    /// the current turn; the turn ends with subtype `error_aborted`.
+    /// Sub-agents share the same signal through their inherited
+    /// `ToolContext`, so one abort stops the whole tree.
+    pub fn abort_handle(&self) -> zen_core::AbortHandle {
+        self.ctx.abort.clone()
+    }
+
+    /// End the turn because the host aborted it. Emits one `Aborted`
+    /// system message so stream consumers can tell an abort apart from
+    /// a model or provider failure.
+    fn aborted_result(
+        &self,
+        started: Instant,
+        duration_api_ms: u64,
+        num_turns: usize,
+    ) -> RunResult {
+        self.sink.emit(AgentEvent::SystemMessage {
+            event: "Aborted".to_string(),
+            text: "Run aborted by user".to_string(),
+        });
+        self.run_result(
+            "error_aborted",
+            true,
+            "Aborted by user".to_string(),
+            started.elapsed().as_millis() as u64,
+            duration_api_ms,
+            num_turns,
+        )
+    }
+
     /// Combined token usage: this agent's own calls plus every finished
     /// sub-agent's (issue #349). What `/cost` and `RunResult` report.
     pub fn total_usage(&self) -> UsageStats {
@@ -858,6 +924,12 @@ impl Agent {
     pub async fn run_turn(&mut self, prompt: &str) -> RunResult {
         let started = Instant::now();
         let mut duration_api_ms: u64 = 0;
+        // Fresh abort generation for this turn (embed-seam step 4). Only
+        // the depth-0 agent resets: a sub-agent must keep seeing an abort
+        // the host signalled against its parent turn.
+        if self.config.depth == 0 {
+            self.ctx.abort.reset();
+        }
 
         let ups = self
             .hooks
@@ -920,6 +992,9 @@ impl Agent {
         let mut stitched = String::new();
 
         loop {
+            if self.ctx.abort.is_aborted() {
+                return self.aborted_result(started, duration_api_ms, num_turns);
+            }
             if num_turns >= self.config.max_turns {
                 let stop_text = format!(
                     "Reached maximum number of turns ({})",
@@ -945,11 +1020,22 @@ impl Agent {
                     // context (compaction retries on the next turn); the
                     // failure is surfaced as an event so it is visible in
                     // the CLI output and the stream-json event stream.
-                    if let Err(err) = compaction::compact_impl(self, None, "auto").await {
-                        self.sink.emit(AgentEvent::SystemMessage {
-                            event: "AutoCompact".to_string(),
-                            text: format!("auto-compact failed: {err:#}"),
-                        });
+                    let abort = self.ctx.abort.clone();
+                    let compacted = tokio::select! {
+                        r = compaction::compact_impl(self, None, "auto") => Some(r),
+                        _ = abort.aborted() => None,
+                    };
+                    match compacted {
+                        None => {
+                            return self.aborted_result(started, duration_api_ms, num_turns);
+                        }
+                        Some(Err(err)) => {
+                            self.sink.emit(AgentEvent::SystemMessage {
+                                event: "AutoCompact".to_string(),
+                                text: format!("auto-compact failed: {err:#}"),
+                            });
+                        }
+                        Some(Ok(())) => {}
                     }
                 }
             }
@@ -1011,16 +1097,22 @@ impl Agent {
                 }
             }
 
-            let (resp, api_ms, _model) = match crate::client::chat_with_fallback(
-                &self.llm,
-                &self.config.model,
-                &self.config.fallback_models,
-                messages,
-                tools,
-                self.config.max_output_tokens,
-            )
-            .await
-            {
+            let abort = self.ctx.abort.clone();
+            let chat_res = tokio::select! {
+                r = crate::client::chat_with_fallback(
+                    &self.llm,
+                    &self.config.model,
+                    &self.config.fallback_models,
+                    messages,
+                    tools,
+                    self.config.max_output_tokens,
+                ) => Some(r),
+                _ = abort.aborted() => None,
+            };
+            let Some(chat_res) = chat_res else {
+                return self.aborted_result(started, duration_api_ms, num_turns);
+            };
+            let (resp, api_ms, _model) = match chat_res {
                 Ok(v) => v,
                 Err(e)
                     if is_unparsed_sample(&e.to_string())
@@ -1893,8 +1985,13 @@ impl Agent {
                     self.messages.push(ChatMessage::tool(id, content));
                 }
                 Slot::Run(mut p) => {
-                    if skip {
-                        let content = "[tool call skipped: run stopping]".to_string();
+                    if skip || self.ctx.abort.is_aborted() {
+                        skip = true;
+                        let content = if self.ctx.abort.is_aborted() {
+                            ABORTED_TOOL_MSG.to_string()
+                        } else {
+                            "[tool call skipped: run stopping]".to_string()
+                        };
                         self.journal_result(&p.tool_use_id, &content, false, true);
                         self.emit_tool_result(&p.tool_use_id, &content, false, false);
                         self.messages

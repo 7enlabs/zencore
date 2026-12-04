@@ -121,6 +121,7 @@ impl SubAgentRunner for SubAgentExecutor {
         prompt: &str,
         parent_tool_use_id: &str,
         parent_depth: usize,
+        abort: &AbortHandle,
     ) -> anyhow::Result<String> {
         // Issue #327: the child's depth comes from the agent that is
         // actually spawning, not from this executor's immutable snapshot
@@ -227,6 +228,12 @@ impl SubAgentRunner for SubAgentExecutor {
             done_scope: self.base_config.done_scope.clone(),
         };
 
+        // The child inherits the spawning agent's abort signal
+        // (embed-seam step 4), not this executor's snapshot ctx: the
+        // executor ctx is built separately in production and would
+        // otherwise carry a different, never-signalled handle.
+        let mut child_ctx = self.ctx.clone();
+        child_ctx.abort = abort.clone();
         let mut agent = Agent::new(
             self.llm.clone(),
             tools,
@@ -234,7 +241,7 @@ impl SubAgentRunner for SubAgentExecutor {
             None,
             self.hooks.clone(),
             self.sink.clone(),
-            self.ctx.clone(),
+            child_ctx,
             config,
         );
         agent.parent_tool_use_id = Some(parent_tool_use_id.to_string());

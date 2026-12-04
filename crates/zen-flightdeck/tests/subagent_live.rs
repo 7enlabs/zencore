@@ -15,7 +15,8 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use zen_agent::{AgentConfig, SubAgentExecutor};
 use zen_core::{
-    AgentDefinition, AgentEvent, ChatMessage, ChatRequest, ChatResponse, EventSink, FunctionCall,
+    AbortHandle, AgentDefinition, AgentEvent, ChatMessage, ChatRequest, ChatResponse, EventSink,
+    FunctionCall,
     LlmBackend, NoHooks, PermissionChecker, PermissionDecision, SubAgentRunner, Tool, ToolContext,
     ToolOutput, ToolRegistry, Usage,
 };
@@ -194,10 +195,11 @@ async fn three_parallel_subagents_show_live_then_done() {
 
     // Run all three in parallel, exactly like a parent delegating one
     // task split into three parts.
+    let abort = AbortHandle::new();
     let (r_alpha, r_beta, r_gamma) = tokio::join!(
-        executors[0].run_subagent(&def_alpha, "do part alpha", "demo-alpha", 0),
-        executors[1].run_subagent(&def_beta, "do part beta", "demo-beta", 0),
-        executors[2].run_subagent(&def_gamma, "do part gamma", "demo-gamma", 0),
+        executors[0].run_subagent(&def_alpha, "do part alpha", "demo-alpha", 0, &abort),
+        executors[1].run_subagent(&def_beta, "do part beta", "demo-beta", 0, &abort),
+        executors[2].run_subagent(&def_gamma, "do part gamma", "demo-gamma", 0, &abort),
     );
     let results = [
         ("demo-alpha", r_alpha),

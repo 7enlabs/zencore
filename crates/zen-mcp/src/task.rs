@@ -96,7 +96,7 @@ impl Tool for TaskTool {
 
         match self
             .runner
-            .run_subagent(&def, &prompt, &parent_id, ctx.agent_depth)
+            .run_subagent(&def, &prompt, &parent_id, ctx.agent_depth, &ctx.abort)
             .await
         {
             Ok(text) => ToolOutput::ok(text),

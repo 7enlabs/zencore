@@ -1453,12 +1453,16 @@ pub struct AgentDefinition {
 
 #[async_trait]
 pub trait SubAgentRunner: Send + Sync {
+    /// Run one sub-agent. `abort` is the spawning agent's cancellation
+    /// signal (embed-seam step 4): the child must inherit it so a host
+    /// abort stops the whole agent tree, not just the parent turn.
     async fn run_subagent(
         &self,
         def: &AgentDefinition,
         prompt: &str,
         parent_tool_use_id: &str,
         parent_depth: usize,
+        abort: &AbortHandle,
     ) -> anyhow::Result<String>;
 
     /// Spend of children this runner has finished since the last drain

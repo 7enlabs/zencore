@@ -858,6 +858,10 @@ impl Tool for BashTool {
         for name in zen_core::all_api_key_env_names(ctx.api_key_env.as_deref()) {
             command.env_remove(name);
         }
+        // Own process group so abort/timeout can kill the whole tree
+        // (embed-seam step 4); kill_on_drop alone only reaches the shell.
+        #[cfg(unix)]
+        command.process_group(0);
 
         // Phase 2 #12: the OS-level sandbox is the single enforcement
         // point for child processes. A failure to apply it refuses the
@@ -874,6 +878,7 @@ impl Tool for BashTool {
             Err(e) => return ToolOutput::err(format!("Error: failed to start bash: {}", e)),
         };
 
+        let pid = child.id();
         let fut = async {
             let mut child = child;
             let mut stdout_pipe = child.stdout.take();
@@ -888,12 +893,29 @@ impl Tool for BashTool {
             (out_bytes, status)
         };
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
-            Err(_) => ToolOutput::err(format!(
-                "Error: command timed out after {} ms and was killed",
-                timeout_ms
-            )),
-            Ok((out_bytes, status)) => {
+        enum BashEnd {
+            Done(Vec<u8>, std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Aborted,
+        }
+        let end = tokio::select! {
+            (out_bytes, status) = fut => BashEnd::Done(out_bytes, status),
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => BashEnd::TimedOut,
+            _ = ctx.abort.aborted() => BashEnd::Aborted,
+        };
+        match end {
+            BashEnd::TimedOut => {
+                crate::jobs::kill_tree(pid);
+                ToolOutput::err(format!(
+                    "Error: command timed out after {} ms and was killed",
+                    timeout_ms
+                ))
+            }
+            BashEnd::Aborted => {
+                crate::jobs::kill_tree(pid);
+                ToolOutput::err("[tool call aborted by user]")
+            }
+            BashEnd::Done(out_bytes, status) => {
                 let status = match status {
                     Ok(s) => s,
                     Err(e) => return ToolOutput::err(format!("Error waiting for bash: {}", e)),

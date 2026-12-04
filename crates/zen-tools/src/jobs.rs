@@ -128,7 +128,7 @@ pub fn start_job(
     Ok(Started { id, pid, log })
 }
 
-fn kill_tree(pid: Option<u32>) {
+pub(crate) fn kill_tree(pid: Option<u32>) {
     let Some(pid) = pid else { return };
     #[cfg(unix)]
     {
