@@ -2987,6 +2987,57 @@ mod tests {
         );
     }
 
+    /// Issue #695: a decided request whose only signature is the
+    /// matching decision act is signed, not Unsigned. Pins the
+    /// `sg.act == act` comparison in the decided-by check.
+    #[test]
+    fn signed_decision_is_not_reported_unsigned() {
+        let (_dir, store) = temp_store("signed-decision-not-unsigned");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let leader = init_identity(&store, LEADER_APPROVER).unwrap();
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_secret_signed(&store, &req.request_id, &leader, "tin 8071", now).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        let approve: Vec<_> = findings
+            .iter()
+            .filter(|f| f.subject == req.request_id && f.act == "approve")
+            .collect();
+        assert_eq!(approve.len(), 1, "{findings:?}");
+        assert_eq!(approve[0].status, SignatureStatus::Valid);
+    }
+
+    /// Issue #695: an issued record whose signatures hold no issue
+    /// act is Unsigned for issue, even when other acts are signed.
+    /// Pins the `sg.act == "issue"` comparison in the issued-by
+    /// check.
+    #[test]
+    fn issued_without_issue_signature_is_unsigned() {
+        let (_dir, store) = temp_store("issued-no-issue-sig");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let leader = init_identity(&store, LEADER_APPROVER).unwrap();
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        let approved =
+            approve_secret_signed(&store, &req.request_id, &leader, "tin 8071", now).unwrap();
+
+        // Legacy shape: issued_by recorded without an issue
+        // signature ever being appended.
+        let mut issued = approved.clone();
+        issued.issued_by = Some(LEADER_APPROVER.to_string());
+        issued.issued_at = Some(rfc3339(now));
+        append_request(&store, &issued).unwrap();
+
+        let findings = verify_signatures(&store).unwrap();
+        assert_eq!(
+            finding_for(&findings, &req.request_id, "issue").status,
+            SignatureStatus::Unsigned
+        );
+    }
+
     fn finding_for<'a>(
         findings: &'a [SignatureFinding],
         subject: &str,

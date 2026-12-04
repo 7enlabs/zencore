@@ -554,6 +554,40 @@ mod tests {
         dir
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_lenient_resolves_symlinked_ancestor_for_missing_tail() {
+        // The ancestor walk must stop at the deepest existing
+        // ancestor and canonicalize it, so a missing tail under a
+        // symlinked directory resolves through the link instead of
+        // keeping the alias spelling.
+        let base = tmp("lenient-symlink");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let got = canonicalize_lenient(&alias.join("nope/deeper"));
+        let want = std::fs::canonicalize(&real).unwrap().join("nope/deeper");
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonicalize_lenient_normalizes_parent_components_lexically() {
+        // A fully missing relative path falls back to lexical
+        // normalization: parent components pop the previous
+        // component, never survive as a kept `..` or collapse the
+        // whole path away.
+        assert_eq!(
+            canonicalize_lenient(Path::new("x/../y")),
+            PathBuf::from("y")
+        );
+        assert_eq!(
+            canonicalize_lenient(Path::new("a/b/../../c")),
+            PathBuf::from("c")
+        );
+    }
+
     #[test]
     fn opens_regular_file_inside_project() {
         let dir = tmp("inside");
