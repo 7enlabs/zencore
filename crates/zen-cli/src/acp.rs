@@ -202,6 +202,12 @@ struct AcpSink {
     /// reports these as `cancelled` before answering the prompt.
     pending_tools: Arc<Mutex<HashSet<String>>>,
 
+    /// The session's cancel flag (M3, shared with `AcpSession`): a tool
+    /// result that lands after a cancel is reported `cancelled`, not
+    /// `failed`/`completed`, so a gracefully aborted turn (embed-seam
+    /// step 4) still meets the ACP v1 cancel contract.
+    cancelled: Arc<AtomicBool>,
+
     /// Client-advertised session capabilities, snapshotted when the
     /// session was built (AgentEvent module, Phase 2 #9): `notices`
     /// gates `notice` updates, `compaction` gates `compaction_update`.
@@ -268,7 +274,13 @@ impl EventSink for AcpSink {
                     let mut pending = lock_or_recover(&self.pending_tools, "acp pending tools");
                     pending.remove(&tool_use_id);
                 }
-                let status = if is_error { "failed" } else { "completed" };
+                let status = if self.cancelled.load(Ordering::SeqCst) {
+                    "cancelled"
+                } else if is_error {
+                    "failed"
+                } else {
+                    "completed"
+                };
                 self.notify(SessionUpdate::ToolCallUpdate(ToolCallResult {
                     tool_call_id: tool_use_id,
                     status,
@@ -415,8 +427,8 @@ impl AcpSession {
     ) -> Self {
         Self {
             agent: tokio::sync::Mutex::new(agent),
+            cancelled: sink.cancelled.clone(),
             sink,
-            cancelled: Arc::new(AtomicBool::new(false)),
             prompt_running: AtomicBool::new(false),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
             prompt_request_id: Mutex::new(None),
@@ -1935,6 +1947,7 @@ async fn build_acp_session(
         session_id: session_id.to_string(),
         tools: Arc::new(Mutex::new(HashMap::new())),
         pending_tools: Arc::new(Mutex::new(HashSet::new())),
+        cancelled: Arc::new(AtomicBool::new(false)),
         notices: state.client_notices.load(Ordering::SeqCst),
         compaction: state.client_compaction.load(Ordering::SeqCst),
     });
@@ -2150,12 +2163,29 @@ async fn run_prompt_turn(
     let before = agent.messages().to_vec();
     let usage_before = agent.usage.clone();
     let pre = agent_run::descendants_of(std::process::id());
-    // The select drops the losing future: when the cancel wins, the
-    // in-flight LLM request (and any in-flight tool call) is aborted
-    // right there, not run to completion.
-    let result = tokio::select! {
-        r = agent.run_turn(&prompt.text) => Some(r),
-        () = notified.as_mut() => None,
+    // Embed-seam step 4: on cancel, signal the agent's abort handle
+    // and give the turn a bounded window to end itself (tools kill
+    // their process trees, sub-agents stop, the transcript stays
+    // paired). If it does not finish in time, the future is dropped
+    // exactly as the old select did. Either way the None arm below
+    // restores history and reports the cancel, so the client-visible
+    // behaviour is unchanged.
+    let abort = agent.abort_handle();
+    let result = {
+        let turn = agent.run_turn(&prompt.text);
+        tokio::pin!(turn);
+        tokio::select! {
+            r = &mut turn => Some(r),
+            () = notified.as_mut() => {
+                abort.abort();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    &mut turn,
+                )
+                .await;
+                None
+            }
+        }
     };
     let size = agent.config.context_window;
     match result {
@@ -2194,10 +2224,11 @@ async fn run_prompt_turn(
             }
         }
         None => {
-            // Cancelled mid-turn: the turn future is already dropped
-            // (the select did it), so the LLM call and the tool call
-            // are aborted. Close what the turn started - new child
-            // processes - then restore history, and report the
+            // Cancelled mid-turn: the abort handle ended the turn
+            // (or the bounded wait dropped it), so the LLM call and
+            // tool calls are stopped. Close what the turn started -
+            // new child processes, as a backstop behind the tools' own
+            // tree kill - then restore history, and report the
             // in-flight tool calls cancelled, all before the prompt
             // response, as ACP v1 requires.
             agent_run::kill_new_descendants(&pre);
@@ -3577,6 +3608,7 @@ mod tests {
                 session_id: "s1".into(),
                 tools: Arc::new(Mutex::new(HashMap::new())),
                 pending_tools: Arc::new(Mutex::new(HashSet::new())),
+                cancelled: Arc::new(AtomicBool::new(false)),
                 notices: advertised,
                 compaction: false,
             });
@@ -3610,6 +3642,7 @@ mod tests {
                 session_id: "s1".into(),
                 tools: Arc::new(Mutex::new(HashMap::new())),
                 pending_tools: Arc::new(Mutex::new(HashSet::new())),
+                cancelled: Arc::new(AtomicBool::new(false)),
                 notices: false,
                 compaction: advertised,
             });
@@ -3823,6 +3856,7 @@ mod tests {
             session_id: "probe".into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         };
@@ -3863,6 +3897,7 @@ mod tests {
             session_id: "probe".into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         };
@@ -4501,6 +4536,7 @@ mod tests {
             session_id: session_id.into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         });
@@ -4544,6 +4580,7 @@ mod tests {
             session_id: session_id.into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         });
@@ -6318,6 +6355,10 @@ mod tests {
             agent.messages().is_empty(),
             "cancelled turn must not leave history"
         );
+        assert!(
+            agent.abort_handle().is_aborted(),
+            "ACP cancel must signal the agent abort handle (embed-seam step 4)"
+        );
         run.await.unwrap().unwrap();
     }
 
@@ -6460,6 +6501,7 @@ mod tests {
             session_id: "s1".into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         });
@@ -7677,6 +7719,7 @@ mod viec_a_tests {
             session_id: "probe".into(),
             tools: Arc::new(Mutex::new(HashMap::new())),
             pending_tools: Arc::new(Mutex::new(HashSet::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
             notices: false,
             compaction: false,
         };

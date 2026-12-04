@@ -1302,7 +1302,10 @@ async fn c6_subagent_fresh_context_tool_filter_and_parent_id() {
         max_turns: Some(5),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "find it", "task-1", 0).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "find it", "task-1", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "sub result");
     let req = &llm.requests()[0];
     let names: Vec<String> = req.tools.iter().map(|t| t.function.name.clone()).collect();
@@ -1357,7 +1360,10 @@ async fn c6_subagent_stop_block_continues_subagent() {
         description: "d".into(),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "do", "t", 0).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "do", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "final");
     assert_eq!(
         llm.requests()[1].messages.last().unwrap().text_ref(),
@@ -1389,7 +1395,7 @@ async fn c6_depth_limit_refuses_nested_spawn() {
         ..Default::default()
     };
     let err = ex
-        .run_subagent(&def, "x", "t", 1)
+        .run_subagent(&def, "x", "t", 1, &AbortHandle::new())
         .await
         .unwrap_err()
         .to_string();
@@ -1423,20 +1429,26 @@ async fn c6_depth_limit_enforced_across_reused_executor() {
             .collect::<Vec<String>>()
     };
     // Depth-0 spawner: child is depth 1, keeps Task/delegate.
-    let out = ex.run_subagent(&def, "go", "t", 0).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "go", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "done");
     let names = tool_names(0);
     assert!(names.contains(&"Task".to_string()), "{names:?}");
     assert!(names.contains(&"delegate".to_string()), "{names:?}");
     // Depth-1 spawner: child is depth 2, Task/delegate are stripped.
-    let out = ex.run_subagent(&def, "go", "t", 1).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "go", "t", 1, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "done");
     let names = tool_names(1);
     assert!(!names.contains(&"Task".to_string()), "{names:?}");
     assert!(!names.contains(&"delegate".to_string()), "{names:?}");
     // Depth-2 spawner: a third level is refused.
     let err = ex
-        .run_subagent(&def, "go", "t", 2)
+        .run_subagent(&def, "go", "t", 2, &AbortHandle::new())
         .await
         .unwrap_err()
         .to_string();
@@ -1469,7 +1481,12 @@ async fn c6_1_preloads_skills_into_subagent_system_prompt() {
         skills: vec!["style".into(), "known".into(), "ghost".into()],
         ..Default::default()
     };
-    assert_eq!(ex.run_subagent(&def, "go", "t", 0).await.unwrap(), "done");
+    assert_eq!(
+        ex.run_subagent(&def, "go", "t", 0, &AbortHandle::new())
+            .await
+            .unwrap(),
+        "done"
+    );
     let sys = llm.requests()[0].messages[0].text();
     assert!(sys.starts_with("Base."));
 
@@ -1501,7 +1518,7 @@ async fn c6_3_builtin_read_only_agent_and_no_nested_task_by_default() {
         ..Default::default()
     };
     let out = ex
-        .run_subagent(&def, "investigate", "task-9", 0)
+        .run_subagent(&def, "investigate", "task-9", 0, &AbortHandle::new())
         .await
         .unwrap();
     assert_eq!(
@@ -1525,7 +1542,9 @@ async fn c6_3_builtin_read_only_agent_and_no_nested_task_by_default() {
         description: "d".into(),
         ..Default::default()
     };
-    ex2.run_subagent(&gp, "x", "t", 0).await.unwrap();
+    ex2.run_subagent(&gp, "x", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     let names2: Vec<String> = llm2.requests()[0]
         .tools
         .iter()
@@ -3532,7 +3551,11 @@ impl Tool for SpawnTaskTool {
             description: "test child".into(),
             ..Default::default()
         };
-        match self.runner.run_subagent(&def, &prompt, "test-1", 0).await {
+        match self
+            .runner
+            .run_subagent(&def, &prompt, "test-1", 0, &AbortHandle::new())
+            .await
+        {
             Ok(text) => ToolOutput::ok(text),
             Err(e) => ToolOutput::err(e.to_string()),
         }
@@ -3664,7 +3687,10 @@ async fn c349_executor_reports_child_spend_once() {
         description: "d".into(),
         ..Default::default()
     };
-    let out = ex.run_subagent(&def, "do", "t", 0).await.unwrap();
+    let out = ex
+        .run_subagent(&def, "do", "t", 0, &AbortHandle::new())
+        .await
+        .unwrap();
     assert_eq!(out, "sub result");
     let spend = ex.take_child_spend();
     assert_eq!(spend.usage.input_tokens, 10);
@@ -3674,5 +3700,178 @@ async fn c349_executor_reports_child_spend_once() {
     assert!(
         ex.take_child_spend().is_empty(),
         "drain takes the balance exactly once"
+    );
+}
+
+// ---- embed-seam step 4: abort handle ----
+
+#[tokio::test]
+async fn abort_during_model_call_ends_turn_with_error_aborted() {
+    let llm = MockLlm::with_delay(vec![resp("late")], 60_000);
+    let (mut agent, sink, _h) = build_agent(llm, ToolRegistry::new(), allow(), base_cfg());
+    let abort = agent.abort_handle();
+    let run = tokio::spawn(async move {
+        let r = agent.run_turn("go").await;
+        (agent, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    abort.abort();
+    let (_agent, r) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("run_turn must return promptly after abort")
+        .unwrap();
+    assert_eq!(r.subtype, "error_aborted");
+    assert!(r.is_error);
+    let aborted_events = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::SystemMessage { event, .. } if event == "Aborted"))
+        .count();
+    assert_eq!(aborted_events, 1, "exactly one Aborted system message");
+}
+
+#[tokio::test]
+async fn abort_during_tool_call_returns_fast_and_pairs_tool_result() {
+    let llm = MockLlm::new(vec![
+        resp_tool("Read", "{}", "call-1"),
+        resp("should not be reached"),
+    ]);
+    let (tool, _max) = ConcurrencyTool::read(60_000);
+    let tools = registry_with(vec![tool as Arc<dyn Tool>]);
+    let (mut agent, _sink, _h) = build_agent(llm, tools, allow(), base_cfg());
+    let abort = agent.abort_handle();
+    let run = tokio::spawn(async move {
+        let r = agent.run_turn("go").await;
+        (agent, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    abort.abort();
+    let (agent, r) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("run_turn must return promptly after abort during a tool")
+        .unwrap();
+    assert_eq!(r.subtype, "error_aborted");
+    assert_paired(agent.messages());
+    let tool_result = agent
+        .messages()
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("aborted tool call still records a tool result");
+    assert!(
+        tool_result
+            .content
+            .as_ref()
+            .map(|c| c.text().contains("aborted"))
+            .unwrap_or(false),
+        "tool result must say the call was aborted: {:?}",
+        tool_result.content
+    );
+}
+
+#[tokio::test]
+async fn abort_during_parallel_tools_pairs_every_result() {
+    let llm = MockLlm::new(vec![
+        resp_multi_tool(vec![
+            ("Read", "{}", "call-1"),
+            ("Read", "{}", "call-2"),
+            ("Read", "{}", "call-3"),
+        ]),
+        resp("should not be reached"),
+    ]);
+    let (tool, _max) = ConcurrencyTool::read(60_000);
+    let tools = registry_with(vec![tool as Arc<dyn Tool>]);
+    let (mut agent, _sink, _h) = build_agent(llm, tools, allow(), base_cfg());
+    let abort = agent.abort_handle();
+    let run = tokio::spawn(async move {
+        let r = agent.run_turn("go").await;
+        (agent, r)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    abort.abort();
+    let (agent, r) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("run_turn must return promptly after abort during parallel tools")
+        .unwrap();
+    assert_eq!(r.subtype, "error_aborted");
+    assert_paired(agent.messages());
+}
+
+#[tokio::test]
+async fn turn_after_abort_runs_normally_on_same_agent() {
+    let llm = MockLlm::with_delay(vec![resp("late"), resp("second turn ok")], 60_000);
+    let (mut agent, _sink, _h) = build_agent(llm.clone(), ToolRegistry::new(), allow(), base_cfg());
+    let abort = agent.abort_handle();
+    let run = tokio::spawn(async move {
+        let r1 = agent.run_turn("first").await;
+        (agent, r1)
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    abort.abort();
+    let (mut agent, r1) = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("first turn must abort promptly")
+        .unwrap();
+    assert_eq!(r1.subtype, "error_aborted");
+    // The mock still delays 60s per response; swap in a fast backend by
+    // draining the delay is not possible, so assert the reset semantics
+    // directly: a new turn must not see the old abort at its loop top.
+    assert!(
+        agent.ctx.abort.is_aborted(),
+        "abort flag stays set until the next depth-0 turn resets it"
+    );
+    agent.llm = MockLlm::new(vec![resp("second turn ok")]);
+    let r2 = tokio::time::timeout(std::time::Duration::from_secs(5), agent.run_turn("second"))
+        .await
+        .expect("second turn must complete");
+    assert_eq!(r2.subtype, "success");
+    assert_eq!(r2.result, "second turn ok");
+}
+
+#[tokio::test]
+async fn abort_before_turn_starts_does_not_poison_the_turn() {
+    let llm = MockLlm::new(vec![resp("ok")]);
+    let (mut agent, _sink, _h) = build_agent(llm, ToolRegistry::new(), allow(), base_cfg());
+    agent.abort_handle().abort();
+    let r = agent.run_turn("go").await;
+    assert_eq!(r.subtype, "success");
+    assert_eq!(r.result, "ok");
+}
+
+#[tokio::test]
+async fn abort_cascades_into_subagent() {
+    // Child backend delays 60s; aborting the parent's handle must stop
+    // the child turn and surface as an error to the parent.
+    let child_llm = MockLlm::with_delay(vec![resp("child late")], 60_000);
+    let sink = Arc::new(CollectSink::default());
+    let hooks = FakeHooks::new();
+    let ex = SubAgentExecutor::new(
+        child_llm,
+        ToolRegistry::new(),
+        allow(),
+        hooks,
+        sink,
+        temp_ctx(),
+        base_cfg(),
+    );
+    let def = AgentDefinition {
+        name: "worker".into(),
+        ..Default::default()
+    };
+    let abort = AbortHandle::new();
+    let abort2 = abort.clone();
+    let run =
+        tokio::spawn(async move { ex.run_subagent(&def, "do it", "task-1", 0, &abort2).await });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    abort.abort();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+        .await
+        .expect("sub-agent must stop promptly after parent abort")
+        .unwrap();
+    let err = out.expect_err("aborted child must surface as an error");
+    assert!(
+        err.to_string().contains("Aborted by user"),
+        "child error must be the abort result: {err}"
     );
 }

@@ -858,6 +858,10 @@ impl Tool for BashTool {
         for name in zen_core::all_api_key_env_names(ctx.api_key_env.as_deref()) {
             command.env_remove(name);
         }
+        // Own process group so abort/timeout can kill the whole tree
+        // (embed-seam step 4); kill_on_drop alone only reaches the shell.
+        #[cfg(unix)]
+        command.process_group(0);
 
         // Phase 2 #12: the OS-level sandbox is the single enforcement
         // point for child processes. A failure to apply it refuses the
@@ -874,6 +878,7 @@ impl Tool for BashTool {
             Err(e) => return ToolOutput::err(format!("Error: failed to start bash: {}", e)),
         };
 
+        let pid = child.id();
         let fut = async {
             let mut child = child;
             let mut stdout_pipe = child.stdout.take();
@@ -888,12 +893,29 @@ impl Tool for BashTool {
             (out_bytes, status)
         };
 
-        match tokio::time::timeout(Duration::from_millis(timeout_ms), fut).await {
-            Err(_) => ToolOutput::err(format!(
-                "Error: command timed out after {} ms and was killed",
-                timeout_ms
-            )),
-            Ok((out_bytes, status)) => {
+        enum BashEnd {
+            Done(Vec<u8>, std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Aborted,
+        }
+        let end = tokio::select! {
+            (out_bytes, status) = fut => BashEnd::Done(out_bytes, status),
+            _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => BashEnd::TimedOut,
+            _ = ctx.abort.aborted() => BashEnd::Aborted,
+        };
+        match end {
+            BashEnd::TimedOut => {
+                crate::jobs::kill_tree(pid);
+                ToolOutput::err(format!(
+                    "Error: command timed out after {} ms and was killed",
+                    timeout_ms
+                ))
+            }
+            BashEnd::Aborted => {
+                crate::jobs::kill_tree(pid);
+                ToolOutput::err("[tool call aborted by user]")
+            }
+            BashEnd::Done(out_bytes, status) => {
                 let status = match status {
                     Ok(s) => s,
                     Err(e) => return ToolOutput::err(format!("Error waiting for bash: {}", e)),
@@ -3438,6 +3460,118 @@ mod tests {
             )
             .await;
         assert!(w.is_error && !dir.join("h.py").exists(), "{}", w.content);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bash_abort_returns_fast_with_aborted_message() {
+        let dir = tmpdir("bash-abort");
+        let ctx = ctx_for(&dir);
+        let abort = ctx.abort.clone();
+        let run = tokio::spawn(async move {
+            BashTool
+                .call(json!({"command": "sleep 60", "timeout_ms": 60000}), &ctx)
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        abort.abort();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("Bash must return promptly after abort")
+            .unwrap();
+        assert!(out.is_error);
+        assert_eq!(out.content, "[tool call aborted by user]");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_abort_kills_grandchild_processes() {
+        let dir = tmpdir("bash-abort-tree");
+        let pidfile = dir.join("grandchild.pid");
+        let ctx = ctx_for(&dir);
+        let abort = ctx.abort.clone();
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+        let run = tokio::spawn(async move {
+            BashTool
+                .call(json!({"command": cmd, "timeout_ms": 60000}), &ctx)
+                .await
+        });
+        // Wait for the grandchild to exist and record its pid.
+        let mut pid: Option<u32> = None;
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&pidfile)
+                && let Ok(n) = text.trim().parse::<u32>()
+            {
+                pid = Some(n);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let pid = pid.expect("grandchild pid file must appear");
+        abort.abort();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), run)
+            .await
+            .expect("Bash must return promptly after abort")
+            .unwrap();
+        assert!(out.is_error);
+        // The grandchild must be dead: kill -0 fails once the process is
+        // gone (allow a short reap window).
+        let mut dead = false;
+        for _ in 0..30 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(dead, "grandchild sleep (pid {pid}) must be killed by abort");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bash_timeout_kills_grandchild_processes() {
+        let dir = tmpdir("bash-timeout-tree");
+        let pidfile = dir.join("grandchild.pid");
+        let ctx = ctx_for(&dir);
+        let cmd = format!("sleep 60 & echo $! > {}; wait", pidfile.display());
+        let out = BashTool
+            .call(json!({"command": cmd, "timeout_ms": 800}), &ctx)
+            .await;
+        assert!(out.is_error);
+        assert!(out.content.contains("timed out"), "{}", out.content);
+        let pid: u32 = std::fs::read_to_string(&pidfile)
+            .expect("grandchild pid file must exist")
+            .trim()
+            .parse()
+            .expect("pid file holds a number");
+        let mut dead = false;
+        for _ in 0..30 {
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            dead,
+            "grandchild sleep (pid {pid}) must be killed by timeout"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

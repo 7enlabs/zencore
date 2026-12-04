@@ -733,18 +733,29 @@ async fn run_turn_interruptible(
     let before = agent.messages().to_vec();
     let pre = crate::agent_run::descendants_of(std::process::id());
     intr.in_turn.store(true, Ordering::SeqCst);
+    let abort = agent.abort_handle();
     let out = {
         let turn = agent.run_turn(prompt);
         tokio::pin!(turn);
         tokio::select! {
             r = &mut turn => Some(r),
             _ = intr.rx.recv() => {
-
+                // Embed-seam step 4: end the turn through the abort
+                // handle so tools kill their process trees and
+                // sub-agents stop cleanly. A second Ctrl-C (or a 5 s
+                // overrun) drops the future as before.
+                abort.abort();
+                tokio::select! {
+                    _ = &mut turn => {}
+                    _ = intr.rx.recv() => {}
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                }
                 crate::agent_run::kill_new_descendants(&pre);
                 None
             }
         }
     };
+
     intr.in_turn.store(false, Ordering::SeqCst);
     if out.is_none() {
         agent.set_messages(before);
@@ -4315,6 +4326,102 @@ mod model_picker_tests {
             ctx,
             config,
         )
+    }
+
+    struct SlowBackend {
+        started: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl zen_core::LlmBackend for SlowBackend {
+        async fn chat(
+            &self,
+            _req: zen_core::ChatRequest,
+        ) -> anyhow::Result<zen_core::ChatResponse> {
+            self.started.store(true, Ordering::SeqCst);
+            let _flag = DropFlag(self.dropped.clone());
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            Ok(zen_core::ChatResponse {
+                message: zen_core::ChatMessage::assistant(Some("late".into()), None),
+                usage: zen_core::Usage::default(),
+                finish_reason: None,
+            })
+        }
+    }
+
+    /// Embed-seam step 4: a REPL interrupt ends the turn through the
+    /// agent abort handle (tools kill their trees, sub-agents stop),
+    /// not by dropping the turn future after the 5 s fallback.
+    #[tokio::test]
+    async fn interrupt_ends_turn_through_abort_handle() {
+        let started = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dir = std::env::temp_dir().join(format!("zen_interrupt_ctx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = zen_core::ToolContext::new(dir, "test-session");
+        let config = zen_agent::AgentConfig {
+            model: "google/gemini-4-argon:free".to_string(),
+            ..Default::default()
+        };
+        let mut agent = zen_agent::Agent::new(
+            Arc::new(SlowBackend {
+                started: started.clone(),
+                dropped: dropped.clone(),
+            }),
+            zen_core::ToolRegistry::new(),
+            Arc::new(AllowAll),
+            None,
+            Arc::new(zen_core::NoHooks),
+            Arc::new(zen_core::NullSink),
+            ctx,
+            config,
+        );
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let mut intr = ReplInterrupts {
+            rx,
+            in_turn: Arc::new(AtomicBool::new(false)),
+        };
+        let started2 = started.clone();
+        let sender = tokio::spawn(async move {
+            // Bounded: if the turn never starts (e.g. a mutant makes
+            // run_turn_interruptible return at once), this task must
+            // not hang the test.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !started2.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            let _ = tx.send(());
+        });
+        let t0 = std::time::Instant::now();
+        let out = run_turn_interruptible(&mut agent, "hi", Some(&mut intr)).await;
+        sender.abort();
+        assert!(out.is_none(), "interrupted turn returns None");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "interrupt must end the turn through the abort handle, not the 5 s fallback; took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            agent.abort_handle().is_aborted(),
+            "REPL interrupt must signal the agent abort handle"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the in-flight LLM call must be dropped"
+        );
+        assert!(
+            agent.messages().is_empty(),
+            "interrupted turn rolls history back"
+        );
     }
 
     #[tokio::test]

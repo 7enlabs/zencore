@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use zen_core::{AgentDefinition, SubAgentRunner, Tool, ToolContext, ToolOutput};
+use zen_core::{AbortHandle, AgentDefinition, SubAgentRunner, Tool, ToolContext, ToolOutput};
 
 /// Max bytes of one sub-agent's summary returned to the parent (design §4.4,
 /// a reference agent's 50 KB cap). The full output stays in the child transcript.
@@ -523,6 +523,7 @@ impl DelegateTool {
         top_timeout: Option<u64>,
         parent_id: &str,
         parent_depth: usize,
+        abort: &AbortHandle,
     ) -> Result<HandoffEnvelope, String> {
         let def = self.resolve(task)?;
         let timeout_secs = self.timeout_for(task, top_timeout)?;
@@ -530,7 +531,7 @@ impl DelegateTool {
         match tokio::time::timeout(
             std::time::Duration::from_secs(timeout_secs),
             self.runner
-                .run_subagent(&def, &prompt, parent_id, parent_depth),
+                .run_subagent(&def, &prompt, parent_id, parent_depth, abort),
         )
         .await
         {
@@ -691,7 +692,7 @@ impl Tool for DelegateTool {
                 _ => task,
             };
             return match self
-                .run_one(&task, top_timeout, &parent_id, parent_depth)
+                .run_one(&task, top_timeout, &parent_id, parent_depth, &ctx.abort)
                 .await
             {
                 Ok(env) => {
@@ -723,7 +724,7 @@ impl Tool for DelegateTool {
                 let parent_id = parent_id.clone();
                 async move {
                     match self
-                        .run_one(&task, top_timeout, &parent_id, parent_depth)
+                        .run_one(&task, top_timeout, &parent_id, parent_depth, &ctx.abort)
                         .await
                     {
                         Ok(env) => env,
@@ -767,7 +768,7 @@ impl Tool for DelegateTool {
                 None => step,
             };
             match self
-                .run_one(&task, top_timeout, &parent_id, parent_depth)
+                .run_one(&task, top_timeout, &parent_id, parent_depth, &ctx.abort)
                 .await
             {
                 Ok(env) => {
@@ -862,6 +863,7 @@ mod tests {
             prompt: &str,
             _parent_tool_use_id: &str,
             _parent_depth: usize,
+            _abort: &AbortHandle,
         ) -> anyhow::Result<String> {
             self.prompts
                 .lock()

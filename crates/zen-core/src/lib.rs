@@ -1,3 +1,6 @@
+pub mod abort;
+
+pub use abort::AbortHandle;
 pub mod fs;
 pub mod gitignore;
 pub mod lock_recovery;
@@ -517,6 +520,13 @@ pub struct ToolContext {
     pub tool_timeout_ms: Option<u64>,
 
     pub checkpoints: Option<Arc<dyn FileCheckpoints>>,
+
+    /// Cancellation signal for the current agent run (embed-seam step 4).
+    /// The host keeps a clone and calls `abort()` to stop the turn; the
+    /// agent loop and long-running tools (Bash) race their awaits against
+    /// it. Cloned contexts share the same signal, so sub-agents inherit
+    /// the parent's abort.
+    pub abort: AbortHandle,
 }
 
 pub trait FileCheckpoints: Send + Sync {
@@ -651,6 +661,7 @@ impl ToolContext {
             session_dir: None,
             tool_timeout_ms: None,
             checkpoints: None,
+            abort: AbortHandle::new(),
         }
     }
     pub fn cwd(&self) -> PathBuf {
@@ -1442,12 +1453,16 @@ pub struct AgentDefinition {
 
 #[async_trait]
 pub trait SubAgentRunner: Send + Sync {
+    /// Run one sub-agent. `abort` is the spawning agent's cancellation
+    /// signal (embed-seam step 4): the child must inherit it so a host
+    /// abort stops the whole agent tree, not just the parent turn.
     async fn run_subagent(
         &self,
         def: &AgentDefinition,
         prompt: &str,
         parent_tool_use_id: &str,
         parent_depth: usize,
+        abort: &AbortHandle,
     ) -> anyhow::Result<String>;
 
     /// Spend of children this runner has finished since the last drain

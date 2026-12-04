@@ -1278,6 +1278,7 @@ impl SubAgentRunner for RecordingRunner {
         prompt: &str,
         parent_tool_use_id: &str,
         _parent_depth: usize,
+        _abort: &AbortHandle,
     ) -> anyhow::Result<String> {
         self.calls.lock().unwrap().push((
             def.name.clone(),

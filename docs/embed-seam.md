@@ -148,7 +148,7 @@ the turn cap is hit, or an error aborts it. `RunResult`:
 
 | Field | Meaning |
 | --- | --- |
-| `subtype` | `"success"` on a completed turn; `"error_max_turns"`, `"loop_stuck"`, `"error_during_execution"` and others on failure paths. |
+| `subtype` | `"success"` on a completed turn; `"error_max_turns"`, `"loop_stuck"`, `"error_during_execution"`, `"error_aborted"` (host cancelled the turn, see Cancellation) and others on failure paths. |
 | `is_error` | Whether the turn failed. |
 | `result` | Final answer text (or the error/stop text). |
 | `num_turns` | Loop iterations the turn took. |
@@ -160,8 +160,46 @@ the turn cap is hit, or an error aborts it. `RunResult`:
 Other `Agent` methods a host may need: `compact(&mut self, focus,
 trigger)` (manual compaction; `run_turn` also compacts automatically at
 `auto_compact_threshold`), `set_async_prompter`, `total_usage()`,
-`total_cost_usd()`. Public fields the host reads after a turn:
-`messages`, `usage`, `subagent_usage`, `denials`.
+`total_cost_usd()`, `abort_handle()` (see Cancellation). Public fields
+the host reads after a turn: `messages`, `usage`, `subagent_usage`,
+`denials`.
+
+## Cancellation
+
+Step 4 of the embed plan. The host stops a running turn through
+`zen_core::AbortHandle`:
+
+```rust
+let abort = agent.abort_handle(); // keep the clone before spawning
+let run = tokio::spawn(async move { agent.run_turn(prompt).await });
+// Stop button / timeout:
+abort.abort();
+let result = run.await; // subtype "error_aborted", is_error true
+```
+
+Semantics:
+
+- `abort()` ends the current turn promptly. The loop races the model
+  call, auto-compaction, and tool execution against the signal. A tool
+  gets a 1 s grace window to finish its own cancellation (the Bash tool
+  kills its whole process tree), then its future is dropped.
+- Tool calls cut short still record a tool result
+  (`[tool call aborted by user]`), so the transcript stays valid and a
+  later turn can resume from it. One `SystemMessage` event with
+  `event: "Aborted"` is emitted when the abort lands.
+- Generations: a depth-0 `run_turn` resets the signal when the turn
+  starts, so an abort pressed between turns cannot poison the next
+  turn, and the same `Agent` can run further turns after an abort.
+- Sub-agents inherit the spawning agent's signal:
+  `SubAgentRunner::run_subagent` takes `abort: &AbortHandle` and the
+  child runs with it, so one abort stops the whole agent tree.
+  Background jobs started with the Bash tool's `background` flag are
+  not killed by an abort; they end through `JobKill` as before.
+- Limits: a tool blocked in synchronous code that never yields (for
+  example a long native call inside computer-use) cannot be preempted;
+  the turn ends when the call returns. Dropping an MCP tool future
+  cancels the client request; work already running on the MCP server
+  is the server's to finish.
 
 ## `EventSink` and `AgentEvent`
 
@@ -256,10 +294,10 @@ scripted implementation.
 - **No session store in the core.** Phase 1 keeps each Desktop's own
   session metadata store; the CLI's session files
   (`~/.zen/projects/<encoded>/<id>.jsonl`) stay CLI-only.
-- **No cancellation handle on `Agent` yet.** Abort/timeout parity with
-  the subprocess path (Sen: turn timeout 120 s, abort SIGINT, wait 5 s,
-  then SIGKILL, backstop kill at 180 s) is step 4 of the plan and is
-  implemented before either Desktop flips its default to embedded.
+- **Turn timeouts stay a host policy.** The core provides the abort
+  signal (see Cancellation); deciding when to fire it (Sen's subprocess
+  parity numbers: turn timeout 120 s, backstop at 180 s) is the host's
+  job, as is mapping `error_aborted` to its own stop reason.
 - **The sandbox is not a desktop boundary.** On Linux the sandbox
   (Landlock + seccomp) confines child processes of the Bash tool; it does
   not block the agent from driving the desktop through other tools. Hosts
