@@ -117,6 +117,8 @@ use serde::{Deserialize, Serialize};
 pub const REGISTRY_FILE: &str = "secrets-registry.jsonl";
 pub const REQUESTS_FILE: &str = "secret-requests.jsonl";
 pub const AUDIT_FILE: &str = "secret-audit.jsonl";
+const IDENTITY_FILE: &str = "seat-identity.json";
+const APPROVERS_FILE: &str = "approvers.json";
 
 /// The file an exclusive store lock is held on (issue #319). It is
 /// never renamed or read as data, so a `flock` on it stays valid
@@ -312,6 +314,10 @@ pub struct RegistryEntry {
     /// issuances under it are revoked.
     #[serde(default)]
     pub deregistered: bool,
+    /// Issue #695: signatures over register/deregister acts on this
+    /// entry. Empty on entries written before signed decisions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<RecordSignature>,
 }
 
 /// One snapshot of a secret request (design section 4.4). The record
@@ -374,6 +380,32 @@ pub struct SecretRequest {
     pub grace_until: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consumed_at: Option<String>,
+    /// Issue #695: ed25519 signatures over the decisions on this
+    /// request, one per act. Empty on records written before signed
+    /// decisions existed; `verify_signatures` reports those as
+    /// unsigned instead of trusting `decided_by` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<RecordSignature>,
+}
+
+/// One signed act on a request or registry entry (issue #695). The
+/// signature covers `ds7/v1|<act>|<subject>|<by>|<at>|<content_hash>`,
+/// where the subject is the request id (or the secret name for
+/// registry acts) and the content hash binds the record fields the
+/// act decided on, so editing `until`, `scope` or the evidence after
+/// signing invalidates the signature instead of riding on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordSignature {
+    pub act: String,
+    pub by: String,
+    pub at: String,
+    /// Lowercase hex ed25519 signature (64 bytes).
+    pub signature: String,
+    /// SHA-256 hex of the canonical record fields the act covered.
+    /// Empty on signatures written before content binding existed;
+    /// those never verify (fail closed).
+    #[serde(default)]
+    pub content_hash: String,
 }
 
 /// One append-only audit line (design section 4.6). Names only.
@@ -464,6 +496,17 @@ impl SecretStore {
 
     pub fn audit_path(&self) -> PathBuf {
         self.dir.join(AUDIT_FILE)
+    }
+
+    /// Issue #695: this seat's signing identity (private key). One
+    /// per store; provisioned by `zen secret identity init`.
+    pub fn identity_path(&self) -> PathBuf {
+        self.dir.join(IDENTITY_FILE)
+    }
+
+    /// Issue #695: public keys trusted to sign decisions, by seat.
+    pub fn approvers_path(&self) -> PathBuf {
+        self.dir.join(APPROVERS_FILE)
     }
 }
 
@@ -811,6 +854,523 @@ fn append_audit(store: &SecretStore, entry: &AuditEntry) -> SecretResult<()> {
     append_line(&store.audit_path(), &line)
 }
 
+// ---------------------------------------------------------------------------
+// Issue #695: approver identity binding.
+//
+// Before this, every decision check compared the `--by` string with
+// the expected approver, so any process with a shell - an agent
+// included - could pass `--by zc-leader` and the audit log recorded a
+// fake approver. Now a decision is signed with the seat's ed25519
+// identity key, provisioned per seat at `seat-identity.json` (0600),
+// and `verify_signatures` checks each recorded decision against the
+// public keys in `approvers.json`. Claiming to be the Leader now
+// requires holding the Leader's identity file, not typing a string.
+// Records written before signing existed carry no signatures and are
+// reported unsigned, never silently trusted.
+// ---------------------------------------------------------------------------
+
+/// A seat's signing identity: who this store acts as, plus the key
+/// that proves it. Loaded from `seat-identity.json`; the private key
+/// never leaves the file except into this struct.
+pub struct SeatIdentity {
+    pub seat: String,
+    signing_key: ed25519_dalek::SigningKey,
+}
+
+impl std::fmt::Debug for SeatIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SeatIdentity")
+            .field("seat", &self.seat)
+            .field("public_key", &self.public_key_hex())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct IdentityFile {
+    v: u32,
+    seat: String,
+    /// Lowercase hex of the 32-byte ed25519 seed.
+    secret_key: String,
+    /// Lowercase hex of the 32-byte public key.
+    public_key: String,
+}
+
+impl SeatIdentity {
+    pub fn public_key_hex(&self) -> String {
+        hex_encode(self.signing_key.verifying_key().as_bytes())
+    }
+
+    /// Sign one act. The canonical string binds the act, the subject
+    /// (request id or secret name), the actor, the timestamp, and the
+    /// hash of the record content the act decided on, so a signature
+    /// cannot be replayed onto another decision or survive an edit
+    /// to the fields it covered.
+    pub fn sign_act(
+        &self,
+        act: &str,
+        subject: &str,
+        at: &str,
+        content_hash: &str,
+    ) -> RecordSignature {
+        use ed25519_dalek::Signer;
+        let msg = canonical_act(act, subject, &self.seat, at, content_hash);
+        let sig = self.signing_key.sign(msg.as_bytes());
+        RecordSignature {
+            act: act.to_string(),
+            by: self.seat.clone(),
+            at: at.to_string(),
+            signature: hex_encode(&sig.to_bytes()),
+            content_hash: content_hash.to_string(),
+        }
+    }
+}
+
+fn io_err(e: std::io::Error) -> SecretError {
+    SecretError::new(exit_code::GENERAL, format!("secret store io: {e}"))
+}
+
+fn json_err(e: serde_json::Error) -> SecretError {
+    SecretError::new(exit_code::GENERAL, format!("secret store json: {e}"))
+}
+
+fn canonical_act(act: &str, subject: &str, by: &str, at: &str, content_hash: &str) -> String {
+    format!("ds7/v1|{act}|{subject}|{by}|{at}|{content_hash}")
+}
+
+/// Length-prefixed field join: unambiguous even when a field (a
+/// purpose, a reason) contains separators or newlines.
+fn canonical_fields(fields: &[&str]) -> String {
+    fields
+        .iter()
+        .map(|f| format!("{}:{}", f.len(), f))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn sha256_hex(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex_encode(&Sha256::digest(text.as_bytes()))
+}
+
+/// Hash of the request fields an act decides on, plus the act's own
+/// text (evidence for approve, reason for deny/withdraw/revoke, the
+/// replacement request id for rotate, empty for issue). Recomputed
+/// from the stored record at verification time, so a post-signing
+/// edit to any covered field breaks the signature.
+pub fn request_content_hash(req: &SecretRequest, extra: &str) -> String {
+    sha256_hex(&canonical_fields(&[
+        &req.request_id,
+        &req.name,
+        req.class.as_str(),
+        &req.seat,
+        req.task_id.as_deref().unwrap_or(""),
+        &req.purpose,
+        &req.scope,
+        &req.until,
+        if req.one_shot { "1" } else { "0" },
+        req.broker_action.as_deref().unwrap_or(""),
+        &req.requested_by,
+        &req.requested_at,
+        req.rotates.as_deref().unwrap_or(""),
+        extra,
+    ]))
+}
+
+/// Hash of the registry fields a register act decides on. Computed
+/// from the stored entry at verification time; `force` is excluded
+/// because the entry does not retain it.
+pub fn registry_content_hash(entry: &RegistryEntry) -> String {
+    sha256_hex(&canonical_fields(&[
+        &entry.name,
+        entry.class.as_str(),
+        &entry.service,
+        &entry.owner,
+        &entry.default_until_days.to_string(),
+        &entry.rotation_days.to_string(),
+        if entry.paid { "1" } else { "0" },
+        &entry.reason,
+    ]))
+}
+
+/// Hash of the fields a deregister act decides on: the entry it
+/// closes (name, class, owner survive the update) plus the actor
+/// and reason recorded on the updated entry.
+pub fn deregister_content_hash(entry: &RegistryEntry, by: &str, reason: &str) -> String {
+    sha256_hex(&canonical_fields(&[
+        &entry.name,
+        entry.class.as_str(),
+        &entry.owner,
+        by,
+        reason,
+    ]))
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// Create this store's seat identity. Refuses to overwrite an
+/// existing identity: rotating a seat key is a deliberate act (remove
+/// the file, re-init, re-register the public key), never a side
+/// effect of running init twice.
+pub fn init_identity(store: &SecretStore, seat: &str) -> SecretResult<SeatIdentity> {
+    let path = store.identity_path();
+    if path.exists() {
+        return Err(SecretError::conflict(format!(
+            "seat identity already exists at {}; remove it deliberately to rotate the key",
+            path.display()
+        )));
+    }
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed).map_err(|e| {
+        SecretError::new(
+            exit_code::GENERAL,
+            format!("could not draw randomness for the identity key: {e}"),
+        )
+    })?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let identity = SeatIdentity {
+        seat: seat.to_string(),
+        signing_key,
+    };
+    let file = IdentityFile {
+        v: 1,
+        seat: seat.to_string(),
+        secret_key: hex_encode(&seed),
+        public_key: identity.public_key_hex(),
+    };
+    std::fs::create_dir_all(&store.dir).map_err(io_err)?;
+    write_private_file(
+        &path,
+        &serde_json::to_string_pretty(&file).map_err(json_err)?,
+    )?;
+    Ok(identity)
+}
+
+/// Load this store's seat identity, if provisioned.
+pub fn load_identity(store: &SecretStore) -> SecretResult<Option<SeatIdentity>> {
+    let path = store.identity_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(e)),
+    };
+    let file: IdentityFile = serde_json::from_str(&text).map_err(json_err)?;
+    let seed = hex_decode(&file.secret_key)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| {
+            SecretError::validation(format!(
+                "seat identity at {} has a malformed secret_key",
+                path.display()
+            ))
+        })?;
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    if hex_encode(signing_key.verifying_key().as_bytes()) != file.public_key {
+        return Err(SecretError::validation(format!(
+            "seat identity at {} does not match its public_key",
+            path.display()
+        )));
+    }
+    Ok(Some(SeatIdentity {
+        seat: file.seat,
+        signing_key,
+    }))
+}
+
+fn write_private_file(path: &Path, text: &str) -> SecretResult<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(io_err)?;
+        f.write_all(text.as_bytes()).map_err(io_err)?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, text).map_err(io_err)
+    }
+}
+
+/// Public keys trusted to sign decisions, by seat name.
+pub type ApproverKeys = std::collections::BTreeMap<String, String>;
+
+pub fn load_approvers(store: &SecretStore) -> SecretResult<ApproverKeys> {
+    let path = store.approvers_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ApproverKeys::new()),
+        Err(e) => return Err(io_err(e)),
+    };
+    serde_json::from_str(&text).map_err(json_err)
+}
+
+/// Register a seat's public key as trusted. Only the Leader or Zen
+/// identity registers keys, including the first key on a new store:
+/// that first registration anchors every later verification.
+pub fn register_approver(
+    store: &SecretStore,
+    actor: &SeatIdentity,
+    seat: &str,
+    public_key_hex: &str,
+) -> SecretResult<ApproverKeys> {
+    let pk = hex_decode(public_key_hex)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| SecretError::validation("public key must be 64 lowercase hex characters"))?;
+    ed25519_dalek::VerifyingKey::from_bytes(&pk).map_err(|e| {
+        SecretError::validation(format!("public key is not a valid ed25519 key: {e}"))
+    })?;
+    let _lock = lock_store(store)?;
+    let mut keys = load_approvers(store)?;
+    // No bootstrap exception: the first key registered on a store
+    // anchors every later verification, so even the first
+    // registration is a Leader/Zen act. A seat identity registering
+    // its own key as the Leader's would otherwise forge the anchor.
+    if actor.seat != LEADER_APPROVER && actor.seat != ZEN_APPROVER {
+        return Err(SecretError::forbidden(format!(
+            "only '{LEADER_APPROVER}' or '{ZEN_APPROVER}' registers approver keys: '{}' cannot",
+            actor.seat
+        )));
+    }
+    keys.insert(seat.to_string(), public_key_hex.to_string());
+    std::fs::create_dir_all(&store.dir).map_err(io_err)?;
+    std::fs::write(
+        store.approvers_path(),
+        serde_json::to_string_pretty(&keys).map_err(json_err)?,
+    )
+    .map_err(io_err)?;
+    Ok(keys)
+}
+
+/// The verdict on one recorded act (issue #695).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignatureStatus {
+    /// Signature present and valid for the registered key.
+    Valid,
+    /// Signature present but does not verify: the record was altered
+    /// or the key is wrong.
+    Invalid,
+    /// The signer has no registered public key, so the signature
+    /// cannot be checked.
+    UnknownSigner,
+    /// A decision exists with no signature at all (legacy record, or
+    /// a writer that bypassed the signed path).
+    Unsigned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureFinding {
+    /// Request id or secret name the act was on.
+    pub subject: String,
+    pub act: String,
+    pub by: String,
+    pub status: SignatureStatus,
+}
+
+fn check_signature(
+    keys: &ApproverKeys,
+    subject: &str,
+    sig: &RecordSignature,
+    expected_hash: &str,
+) -> SignatureStatus {
+    if sig.content_hash.is_empty() || sig.content_hash != expected_hash {
+        return SignatureStatus::Invalid;
+    }
+    use ed25519_dalek::Verifier;
+    let Some(pk_hex) = keys.get(&sig.by) else {
+        return SignatureStatus::UnknownSigner;
+    };
+    let Some(pk) = hex_decode(pk_hex).and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()) else {
+        return SignatureStatus::Invalid;
+    };
+    let Ok(vk) = ed25519_dalek::VerifyingKey::from_bytes(&pk) else {
+        return SignatureStatus::Invalid;
+    };
+    let Some(sig_bytes) =
+        hex_decode(&sig.signature).and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+    else {
+        return SignatureStatus::Invalid;
+    };
+    let signature = ed25519_dalek::Signature::from_bytes(&sig_bytes);
+    let msg = canonical_act(&sig.act, subject, &sig.by, &sig.at, &sig.content_hash);
+    match vk.verify(msg.as_bytes(), &signature) {
+        Ok(()) => SignatureStatus::Valid,
+        Err(_) => SignatureStatus::Invalid,
+    }
+}
+
+/// The content hash a stored signature on this request must carry,
+/// recomputed from the record fields the act covered.
+fn expected_request_hash(req: &SecretRequest, act: &str, requests: &[SecretRequest]) -> String {
+    match act {
+        "approve" => request_content_hash(req, req.evidence.as_deref().unwrap_or("")),
+        "deny" | "withdraw" | "revoke" => {
+            request_content_hash(req, req.deny_reason.as_deref().unwrap_or(""))
+        }
+        "rotate" => {
+            let replacement = requests
+                .iter()
+                .find(|r| r.rotates.as_deref() == Some(req.request_id.as_str()))
+                .map(|r| r.request_id.as_str())
+                .unwrap_or("");
+            request_content_hash(req, replacement)
+        }
+        _ => request_content_hash(req, ""),
+    }
+}
+
+/// Whether the signature's actor/timestamp still match the record
+/// fields they claim to cover.
+fn signature_fields_match(req: &SecretRequest, sig: &RecordSignature) -> bool {
+    match sig.act.as_str() {
+        "approve" | "deny" => {
+            req.decided_by.as_deref() == Some(sig.by.as_str())
+                && req.decided_at.as_deref() == Some(sig.at.as_str())
+        }
+        // Withdraw records no decided_by; the signer must be the
+        // filing seat.
+        "withdraw" => req.seat == sig.by,
+        "issue" => {
+            req.issued_by.as_deref() == Some(sig.by.as_str())
+                && req.issued_at.as_deref() == Some(sig.at.as_str())
+        }
+        "revoke" => req.state == RequestState::Revoked,
+        "rotate" => req.grace_until.is_some(),
+        _ => true,
+    }
+}
+
+/// Fail-closed gate check (issue #695): the named act on this
+/// request must carry a signature that verifies against the
+/// registered approver keys and the record's current content.
+/// Unsigned, unknown-signer, and tampered records all refuse.
+fn verified_act(
+    keys: &ApproverKeys,
+    req: &SecretRequest,
+    act: &str,
+    requests: &[SecretRequest],
+) -> Result<(), String> {
+    let Some(sig) = req.signatures.iter().find(|s| s.act == act) else {
+        return Err(format!("no {act} signature recorded"));
+    };
+    if !signature_fields_match(req, sig) {
+        return Err(format!("{act} signature disagrees with the record fields"));
+    }
+    match check_signature(
+        keys,
+        &req.request_id,
+        sig,
+        &expected_request_hash(req, act, requests),
+    ) {
+        SignatureStatus::Valid => Ok(()),
+        SignatureStatus::Invalid => Err(format!("{act} signature does not verify")),
+        SignatureStatus::UnknownSigner => {
+            Err(format!("no registered approver key for '{}'", sig.by))
+        }
+        SignatureStatus::Unsigned => Err(format!("no {act} signature recorded")),
+    }
+}
+
+/// Check every recorded decision against the registered approver
+/// keys. Decided records with no signature for their decision act
+/// are reported `Unsigned`; legacy records therefore show up instead
+/// of passing silently.
+pub fn verify_signatures(store: &SecretStore) -> SecretResult<Vec<SignatureFinding>> {
+    let keys = load_approvers(store)?;
+    let mut out = Vec::new();
+    let requests = load_requests(store)?;
+    for req in &requests {
+        for sig in &req.signatures {
+            // The signature must also match the record fields it
+            // claims to cover: a record whose decided_by/decided_at
+            // (or issued_by/issued_at) disagrees with its signature,
+            // or whose covered content changed after signing, was
+            // edited after the act.
+            let status = if signature_fields_match(req, sig) {
+                check_signature(
+                    &keys,
+                    &req.request_id,
+                    sig,
+                    &expected_request_hash(req, &sig.act, &requests),
+                )
+            } else {
+                SignatureStatus::Invalid
+            };
+            out.push(SignatureFinding {
+                subject: req.request_id.clone(),
+                act: sig.act.clone(),
+                by: sig.by.clone(),
+                status,
+            });
+        }
+        if let Some(by) = &req.decided_by {
+            let act = match req.state {
+                RequestState::Denied => "deny",
+                RequestState::Withdrawn => "withdraw",
+                _ => "approve",
+            };
+            if !req.signatures.iter().any(|sg| sg.act == act) {
+                out.push(SignatureFinding {
+                    subject: req.request_id.clone(),
+                    act: act.to_string(),
+                    by: by.clone(),
+                    status: SignatureStatus::Unsigned,
+                });
+            }
+        }
+        if let Some(by) = &req.issued_by
+            && !req.signatures.iter().any(|sg| sg.act == "issue")
+        {
+            out.push(SignatureFinding {
+                subject: req.request_id.clone(),
+                act: "issue".to_string(),
+                by: by.clone(),
+                status: SignatureStatus::Unsigned,
+            });
+        }
+    }
+    for entry in load_registry(store)? {
+        for sig in &entry.signatures {
+            let expected = match sig.act.as_str() {
+                "register" => registry_content_hash(&entry),
+                "deregister" => deregister_content_hash(&entry, &sig.by, &entry.reason),
+                _ => String::new(),
+            };
+            out.push(SignatureFinding {
+                subject: entry.name.clone(),
+                act: sig.act.clone(),
+                by: sig.by.clone(),
+                status: check_signature(&keys, &entry.name, sig, &expected),
+            });
+        }
+        if !entry.signatures.iter().any(|sg| sg.act == "register") {
+            out.push(SignatureFinding {
+                subject: entry.name.clone(),
+                act: "register".to_string(),
+                by: entry.registered_by.clone(),
+                status: SignatureStatus::Unsigned,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn audit(
     store: &SecretStore,
     req: &SecretRequest,
@@ -967,6 +1527,7 @@ fn build_registry_entry(input: &RegisterInput, now: DateTime<Utc>) -> RegistryEn
         paid: input.paid,
         reason: input.reason.clone(),
         deregistered: false,
+        signatures: Vec::new(),
     }
 }
 
@@ -978,9 +1539,44 @@ pub fn register_secret(
     input: RegisterInput,
     now: DateTime<Utc>,
 ) -> SecretResult<RegistryEntry> {
+    register_secret_inner(store, input, now, None)
+}
+
+/// Signed register (issue #695): the input's `registered_by` must be
+/// the identity's seat.
+pub fn register_secret_signed(
+    store: &SecretStore,
+    input: RegisterInput,
+    identity: &SeatIdentity,
+    now: DateTime<Utc>,
+) -> SecretResult<RegistryEntry> {
+    if input.registered_by != identity.seat {
+        return Err(SecretError::forbidden(format!(
+            "registered_by '{}' does not match the signing identity '{}'",
+            input.registered_by, identity.seat
+        )));
+    }
+    register_secret_inner(store, input, now, Some(identity))
+}
+
+fn register_secret_inner(
+    store: &SecretStore,
+    input: RegisterInput,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
+) -> SecretResult<RegistryEntry> {
     let _lock = lock_store(store)?;
     validate_register_input(store, &input)?;
-    let entry = build_registry_entry(&input, now);
+    let mut entry = build_registry_entry(&input, now);
+    if let Some(identity) = signer {
+        let hash = registry_content_hash(&entry);
+        entry.signatures.push(identity.sign_act(
+            "register",
+            &entry.name.clone(),
+            &rfc3339(now),
+            &hash,
+        ));
+    }
     // --force replaces the live card in place, so the file keeps
     // one card per name instead of a shadow card. Only reachable
     // with --force: validate refuses a taken live name otherwise.
@@ -1033,6 +1629,28 @@ pub fn deregister_secret(
     reason: &str,
     now: DateTime<Utc>,
 ) -> SecretResult<RegistryEntry> {
+    deregister_secret_inner(store, name, by, reason, now, None)
+}
+
+/// Signed deregister (issue #695).
+pub fn deregister_secret_signed(
+    store: &SecretStore,
+    name: &str,
+    identity: &SeatIdentity,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<RegistryEntry> {
+    deregister_secret_inner(store, name, &identity.seat, reason, now, Some(identity))
+}
+
+fn deregister_secret_inner(
+    store: &SecretStore,
+    name: &str,
+    by: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
+) -> SecretResult<RegistryEntry> {
     let _lock = lock_store(store)?;
     let registry = load_registry(store)?;
     let Some(entry) = registry.iter().find(|e| e.name == name).cloned() else {
@@ -1058,6 +1676,12 @@ pub fn deregister_secret(
     updated.registered_by = by.to_string();
     updated.registered_at = rfc3339(now);
     updated.reason = reason.to_string();
+    if let Some(identity) = signer {
+        let hash = deregister_content_hash(&entry, by, reason);
+        updated
+            .signatures
+            .push(identity.sign_act("deregister", name, &rfc3339(now), &hash));
+    }
     let line = serde_json::to_string(&updated).map_err(|e| {
         SecretError::new(
             exit_code::GENERAL,
@@ -1263,6 +1887,7 @@ pub fn request_secret(
         rotates: None,
         grace_until: None,
         consumed_at: None,
+        signatures: Vec::new(),
     };
     append_request(store, &req)?;
     audit(store, &req, &req.requested_by, "request filed", now)?;
@@ -1344,8 +1969,43 @@ pub fn approve_secret(
     evidence: &str,
     now: DateTime<Utc>,
 ) -> SecretResult<SecretRequest> {
+    approve_secret_inner(store, request_id, by, evidence, now, None)
+}
+
+/// Signed approve (issue #695): the approver is the identity's seat,
+/// and the decision carries its signature.
+pub fn approve_secret_signed(
+    store: &SecretStore,
+    request_id: &str,
+    identity: &SeatIdentity,
+    evidence: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    approve_secret_inner(
+        store,
+        request_id,
+        &identity.seat,
+        evidence,
+        now,
+        Some(identity),
+    )
+}
+
+fn approve_secret_inner(
+    store: &SecretStore,
+    request_id: &str,
+    by: &str,
+    evidence: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
+) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = validate_approve(store, request_id, by, evidence, now)?;
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&req, evidence);
+        req.signatures
+            .push(identity.sign_act("approve", request_id, &rfc3339(now), &hash));
+    }
     req.state = RequestState::Approved;
     req.decided_by = Some(by.to_string());
     req.decided_at = Some(rfc3339(now));
@@ -1385,6 +2045,35 @@ pub fn deny_secret(
     reason: &str,
     now: DateTime<Utc>,
 ) -> SecretResult<SecretRequest> {
+    deny_secret_inner(store, request_id, by, reason, now, None)
+}
+
+/// Signed deny (issue #695).
+pub fn deny_secret_signed(
+    store: &SecretStore,
+    request_id: &str,
+    identity: &SeatIdentity,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    deny_secret_inner(
+        store,
+        request_id,
+        &identity.seat,
+        reason,
+        now,
+        Some(identity),
+    )
+}
+
+fn deny_secret_inner(
+    store: &SecretStore,
+    request_id: &str,
+    by: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
+) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = load_request(store, request_id)?;
     if req.state != RequestState::Requested {
@@ -1402,6 +2091,11 @@ pub fn deny_secret(
         )));
     }
     refuse_shaped("reason", reason)?;
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&req, reason);
+        req.signatures
+            .push(identity.sign_act("deny", request_id, &rfc3339(now), &hash));
+    }
     req.state = RequestState::Denied;
     req.decided_by = Some(by.to_string());
     req.decided_at = Some(rfc3339(now));
@@ -1429,6 +2123,36 @@ pub fn withdraw_secret(
     reason: &str,
     now: DateTime<Utc>,
 ) -> SecretResult<SecretRequest> {
+    withdraw_secret_inner(store, request_id, by, reason, now, None)
+}
+
+/// Signed withdraw (issue #695): the identity seat must be the
+/// requesting seat, which the inner check enforces on `by`.
+pub fn withdraw_secret_signed(
+    store: &SecretStore,
+    request_id: &str,
+    identity: &SeatIdentity,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    withdraw_secret_inner(
+        store,
+        request_id,
+        &identity.seat,
+        reason,
+        now,
+        Some(identity),
+    )
+}
+
+fn withdraw_secret_inner(
+    store: &SecretStore,
+    request_id: &str,
+    by: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
+) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = load_request(store, request_id)?;
     if req.state != RequestState::Requested {
@@ -1444,6 +2168,11 @@ pub fn withdraw_secret(
         )));
     }
     refuse_shaped("reason", reason)?;
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&req, reason);
+        req.signatures
+            .push(identity.sign_act("withdraw", request_id, &rfc3339(now), &hash));
+    }
     req.state = RequestState::Withdrawn;
     req.deny_reason = Some(reason.to_string());
     append_request(store, &req)?;
@@ -1484,16 +2213,26 @@ pub fn check_issue(
         Some(_) => {
             let until = parse_time(&req.until)?;
             if now > until {
-                Ok(CheckOutcome {
+                return Ok(CheckOutcome {
                     allowed: false,
                     reason: format!("expired: until {} has passed", req.until),
-                })
-            } else {
-                Ok(CheckOutcome {
-                    allowed: true,
-                    reason: format!("approved by {}", req.decided_by.as_deref().unwrap_or("?")),
-                })
+                });
             }
+            // Issue #695: an approval that does not verify against
+            // the registered approver keys and the record's current
+            // content never issues, however it got into the store.
+            let keys = load_approvers(store)?;
+            let requests = load_requests(store)?;
+            if let Err(reason) = verified_act(&keys, req, "approve", &requests) {
+                return Ok(CheckOutcome {
+                    allowed: false,
+                    reason: format!("unverified-approval: {reason}"),
+                });
+            }
+            Ok(CheckOutcome {
+                allowed: true,
+                reason: format!("approved by {}", req.decided_by.as_deref().unwrap_or("?")),
+            })
         }
     }
 }
@@ -1509,6 +2248,26 @@ pub fn issue_secret(
     request_id: &str,
     by: &str,
     now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    issue_secret_inner(store, request_id, by, now, None)
+}
+
+/// Signed issue (issue #695).
+pub fn issue_secret_signed(
+    store: &SecretStore,
+    request_id: &str,
+    identity: &SeatIdentity,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    issue_secret_inner(store, request_id, &identity.seat, now, Some(identity))
+}
+
+fn issue_secret_inner(
+    store: &SecretStore,
+    request_id: &str,
+    by: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
 ) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = load_request(store, request_id)?;
@@ -1537,6 +2296,11 @@ pub fn issue_secret(
     if req.class == SecretClass::Seat {
         req.vault_entry = Some(format!("{}:{}", req.name, req.seat));
     }
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&req, "");
+        req.signatures
+            .push(identity.sign_act("issue", request_id, &rfc3339(now), &hash));
+    }
     append_request(store, &req)?;
     let reason = if req.class == SecretClass::User {
         "broker grant issued; no value placed"
@@ -1561,6 +2325,35 @@ pub fn revoke_secret(
     by: &str,
     reason: &str,
     now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    revoke_secret_inner(store, request_id, by, reason, now, None)
+}
+
+/// Signed revoke (issue #695).
+pub fn revoke_secret_signed(
+    store: &SecretStore,
+    request_id: &str,
+    identity: &SeatIdentity,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    revoke_secret_inner(
+        store,
+        request_id,
+        &identity.seat,
+        reason,
+        now,
+        Some(identity),
+    )
+}
+
+fn revoke_secret_inner(
+    store: &SecretStore,
+    request_id: &str,
+    by: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
 ) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = load_request(store, request_id)?;
@@ -1588,6 +2381,11 @@ pub fn revoke_secret(
         )));
     }
     refuse_shaped("reason", reason)?;
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&req, reason);
+        req.signatures
+            .push(identity.sign_act("revoke", request_id, &rfc3339(now), &hash));
+    }
     req.state = RequestState::Revoked;
     req.deny_reason = Some(reason.to_string());
     append_request(store, &req)?;
@@ -1607,6 +2405,29 @@ pub fn rotate_secret(
     by: &str,
     reason: &str,
     now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    rotate_secret_inner(store, name, by, reason, now, None)
+}
+
+/// Signed rotate (issue #695): the signature covers the old
+/// request id and lands on the old record.
+pub fn rotate_secret_signed(
+    store: &SecretStore,
+    name: &str,
+    identity: &SeatIdentity,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> SecretResult<SecretRequest> {
+    rotate_secret_inner(store, name, &identity.seat, reason, now, Some(identity))
+}
+
+fn rotate_secret_inner(
+    store: &SecretStore,
+    name: &str,
+    by: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    signer: Option<&SeatIdentity>,
 ) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let registry = load_registry(store)?;
@@ -1646,6 +2467,16 @@ pub fn rotate_secret(
     };
     let mut old = old;
     old.grace_until = Some(rfc3339(now + Duration::hours(ROTATION_GRACE_HOURS)));
+    let new_request_id = next_request_id(&requests, now);
+    if let Some(identity) = signer {
+        let hash = request_content_hash(&old, &new_request_id);
+        old.signatures.push(identity.sign_act(
+            "rotate",
+            &old.request_id.clone(),
+            &rfc3339(now),
+            &hash,
+        ));
+    }
     append_request(store, &old)?;
     audit(
         store,
@@ -1662,7 +2493,7 @@ pub fn rotate_secret(
     let until = max_until(&entry, false, now)?;
     let new_req = SecretRequest {
         v: 1,
-        request_id: next_request_id(&requests, now),
+        request_id: new_request_id,
         name: name.to_string(),
         class: entry.class,
         seat: old.seat.clone(),
@@ -1685,6 +2516,7 @@ pub fn rotate_secret(
         rotates: Some(old.request_id.clone()),
         grace_until: None,
         consumed_at: None,
+        signatures: Vec::new(),
     };
     append_request(store, &new_req)?;
     audit(store, &new_req, by, reason, now)?;
@@ -1726,6 +2558,19 @@ pub fn check_use(
     }
     match effective_state(&req, now, false) {
         RequestState::Issued | RequestState::Active => {
+            // Issue #695: a live issuance is usable only while its
+            // approval and issuance signatures verify against the
+            // registered keys and the record's current content.
+            let keys = load_approvers(store)?;
+            let requests = load_requests(store)?;
+            for act in ["approve", "issue"] {
+                if let Err(reason) = verified_act(&keys, &req, act, &requests) {
+                    return Ok(CheckOutcome {
+                        allowed: false,
+                        reason: format!("unverified-issuance: {reason}"),
+                    });
+                }
+            }
             if req.one_shot && req.consumed_at.is_some() {
                 Ok(CheckOutcome {
                     allowed: false,
@@ -2012,6 +2857,43 @@ mod tests {
             .with_timezone(&Utc)
     }
 
+    fn test_identity(seat: &str) -> SeatIdentity {
+        use sha2::{Digest, Sha256};
+        let seed: [u8; 32] = Sha256::digest(format!("zen-test-seed-{seat}").as_bytes()).into();
+        SeatIdentity {
+            seat: seat.to_string(),
+            signing_key: ed25519_dalek::SigningKey::from_bytes(&seed),
+        }
+    }
+
+    fn register_test_approvers(store: &SecretStore) {
+        let leader = test_identity(LEADER_APPROVER);
+        for seat in [LEADER_APPROVER, ZEN_APPROVER, OPERATOR_ISSUER] {
+            register_approver(store, &leader, seat, &test_identity(seat).public_key_hex()).unwrap();
+        }
+    }
+
+    fn approve_signed(
+        store: &SecretStore,
+        request_id: &str,
+        by: &str,
+        evidence: &str,
+        now: DateTime<Utc>,
+    ) -> SecretResult<SecretRequest> {
+        register_test_approvers(store);
+        approve_secret_signed(store, request_id, &test_identity(by), evidence, now)
+    }
+
+    fn issue_signed(
+        store: &SecretStore,
+        request_id: &str,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> SecretResult<SecretRequest> {
+        register_test_approvers(store);
+        issue_secret_signed(store, request_id, &test_identity(by), now)
+    }
+
     fn register_model_key(store: &SecretStore, now: DateTime<Utc>) -> RegistryEntry {
         register_secret(
             store,
@@ -2075,22 +2957,208 @@ mod tests {
         .unwrap()
     }
 
+    /// Issue #695: a signed approval verifies against the registered
+    /// Leader key, and the record carries the signature.
+    #[test]
+    fn signed_approve_verifies() {
+        let (_dir, store) = temp_store("signed-approve");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let leader = init_identity(&store, LEADER_APPROVER).unwrap();
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        let approved =
+            approve_secret_signed(&store, &req.request_id, &leader, "tin 8071", now).unwrap();
+        assert_eq!(approved.signatures.len(), 1);
+        assert_eq!(approved.signatures[0].act, "approve");
+        assert_eq!(approved.signatures[0].by, LEADER_APPROVER);
+        let findings = verify_signatures(&store).unwrap();
+        let approve = findings
+            .iter()
+            .find(|f| f.act == "approve")
+            .expect("approve finding");
+        assert_eq!(approve.status, SignatureStatus::Valid);
+        // The unsigned registry entry from register_model_key is
+        // reported, not silently trusted.
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.act == "register" && f.status == SignatureStatus::Unsigned)
+        );
+    }
+
+    /// Issue #695: the issuance gate refuses an approval with no
+    /// signature, however the record reached the approved state.
+    #[test]
+    fn unsigned_approval_never_issues() {
+        let (_dir, store) = temp_store("unsigned-approval");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        register_test_approvers(&store);
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
+        let approved = load_request(&store, &req.request_id).unwrap();
+        let check = check_issue(&store, &approved, now).unwrap();
+        assert!(!check.allowed, "{}", check.reason);
+        assert!(
+            check.reason.contains("unverified-approval"),
+            "{}",
+            check.reason
+        );
+        let err = issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap_err();
+        assert_eq!(err.code(), exit_code::CONFLICT);
+    }
+
+    /// Issue #695: editing covered fields after a signed approval
+    /// breaks the signature at the gate.
+    #[test]
+    fn tampered_until_breaks_signed_approval() {
+        let (_dir, store) = temp_store("tampered-until");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
+        let mut tampered = load_request(&store, &req.request_id).unwrap();
+        tampered.until = rfc3339(now + Duration::days(30));
+        append_request(&store, &tampered).unwrap();
+        let check = check_issue(&store, &tampered, now).unwrap();
+        assert!(!check.allowed, "{}", check.reason);
+        assert!(
+            check.reason.contains("unverified-approval"),
+            "{}",
+            check.reason
+        );
+    }
+
+    /// Issue #695: a fully signed flow passes both gates.
+    #[test]
+    fn signed_flow_passes_issue_and_use_gates() {
+        let (_dir, store) = temp_store("signed-flow");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let issued = issue_model_key(&store, "zd-developer", now);
+        let check = check_use(&store, &issued.request_id, "zd-developer", now).unwrap();
+        assert!(check.allowed, "{}", check.reason);
+    }
+
+    /// Issue #695: editing a signed record after the fact breaks
+    /// verification, and a decision with no signature at all is
+    /// reported unsigned.
+    #[test]
+    fn tampered_and_unsigned_decisions_are_reported() {
+        let (_dir, store) = temp_store("signed-tamper");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let leader = init_identity(&store, LEADER_APPROVER).unwrap();
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        // Legacy unsigned approval.
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        let findings = verify_signatures(&store).unwrap();
+        assert!(findings.iter().any(|f| {
+            f.subject == req.request_id
+                && f.act == "approve"
+                && f.status == SignatureStatus::Unsigned
+        }));
+        // Signed approval, then tamper with decided_by in the file.
+        let req2 = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_secret_signed(&store, &req2.request_id, &leader, "tin 2", now).unwrap();
+        let path = store.requests_path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Tamper only the signed request's approved line.
+        let tampered = text
+            .lines()
+            .map(|line| {
+                if line.contains(&req2.request_id) && line.contains("decided_by") {
+                    line.replacen(
+                        &format!("\"decided_by\":\"{LEADER_APPROVER}\""),
+                        "\"decided_by\":\"zen\"",
+                        1,
+                    )
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_ne!(text, tampered);
+        std::fs::write(&path, tampered).unwrap();
+        let findings = verify_signatures(&store).unwrap();
+        assert!(
+            findings
+                .iter()
+                .any(|f| { f.subject == req2.request_id && f.status == SignatureStatus::Invalid }),
+            "{findings:?}"
+        );
+    }
+
+    /// Issue #695: only the Leader or Zen identity registers approver
+    /// keys once the store is bootstrapped.
+    #[test]
+    fn approver_registration_needs_leader_or_zen() {
+        let (_dir, store) = temp_store("approver-reg");
+        let leader = init_identity(&store, LEADER_APPROVER).unwrap();
+        register_approver(&store, &leader, LEADER_APPROVER, &leader.public_key_hex()).unwrap();
+        // A seat identity cannot register keys after bootstrap.
+        let seat_store_dir = store.dir.join("seat-store");
+        let seat_store = SecretStore::new(seat_store_dir);
+        let seat = init_identity(&seat_store, "zd-developer").unwrap();
+        let err =
+            register_approver(&store, &seat, "zd-developer", &seat.public_key_hex()).unwrap_err();
+        assert_eq!(err.code(), exit_code::FORBIDDEN);
+        // The Leader can.
+        register_approver(&store, &leader, "zd-developer", &seat.public_key_hex()).unwrap();
+        assert_eq!(load_approvers(&store).unwrap().len(), 2);
+    }
+
+    /// Issue #695: init refuses to overwrite an identity.
+    #[test]
+    fn identity_init_refuses_overwrite() {
+        let (_dir, store) = temp_store("identity-init");
+        init_identity(&store, "zd-developer").unwrap();
+        let err = init_identity(&store, "zd-developer").unwrap_err();
+        assert_eq!(err.code(), exit_code::CONFLICT);
+        let loaded = load_identity(&store).unwrap().unwrap();
+        assert_eq!(loaded.seat, "zd-developer");
+    }
+
     fn issue_model_key(store: &SecretStore, seat: &str, now: DateTime<Utc>) -> SecretRequest {
         let req = request_model_key(store, seat, now + Duration::days(1), false);
-        approve_secret(store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
-        issue_secret(store, &req.request_id, OPERATOR_ISSUER, now).unwrap()
+        approve_signed(store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
+        issue_signed(store, &req.request_id, OPERATOR_ISSUER, now).unwrap()
     }
 
     fn file_has_shaped_value(store: &SecretStore) -> bool {
+        // Issue #695: signature and content-hash hex are public
+        // record data, not secret values; blank those two fields
+        // before scanning so a long hex signature is not mistaken
+        // for a leaked key.
+        fn blank_field(data: &str, field: &str) -> String {
+            let needle = format!("\"{field}\":\"");
+            let mut out = String::with_capacity(data.len());
+            let mut rest = data;
+            while let Some(at) = rest.find(&needle) {
+                out.push_str(&rest[..at + needle.len()]);
+                let tail = &rest[at + needle.len()..];
+                let end = tail.find('"').unwrap_or(tail.len());
+                // Skip the field value. The closing quote and the
+                // remainder are appended by the next loop pass (or the
+                // final push below), so later fields are blanked too.
+                rest = &tail[end..];
+            }
+            out.push_str(rest);
+            out
+        }
         for path in [
             store.registry_path(),
             store.requests_path(),
             store.audit_path(),
         ] {
-            if let Ok(data) = std::fs::read_to_string(path)
-                && secret_shaped_pattern(&data).is_some()
-            {
-                return true;
+            if let Ok(data) = std::fs::read_to_string(path) {
+                let data = blank_field(&blank_field(&data, "signature"), "content_hash");
+                if secret_shaped_pattern(&data).is_some() {
+                    return true;
+                }
             }
         }
         false
@@ -2226,7 +3294,7 @@ mod tests {
             attempts += 1;
             let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
             let err =
-                approve_secret(&store, &req.request_id, LEADER_APPROVER, value, now).unwrap_err();
+                approve_signed(&store, &req.request_id, LEADER_APPROVER, value, now).unwrap_err();
             assert!(err.to_string().contains("secret-shaped"), "approve: {err}");
             attempts += 1;
         }
@@ -2289,7 +3357,7 @@ mod tests {
                 now,
             )
             .unwrap();
-            let err = approve_secret(&store, &req.request_id, &seat, "tin 1", now).unwrap_err();
+            let err = approve_signed(&store, &req.request_id, &seat, "tin 1", now).unwrap_err();
             assert_eq!(err.code(), exit_code::FORBIDDEN);
             let after = load_request(&store, &req.request_id).unwrap();
             assert_eq!(after.state, RequestState::Requested);
@@ -2338,13 +3406,13 @@ mod tests {
         )
         .unwrap();
         let err =
-            approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
+            approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
         assert_eq!(err.code(), exit_code::FORBIDDEN);
         // Zen approves; issuance is a broker grant, never a value:
         // no Vault entry is recorded.
-        let approved = approve_secret(&store, &req.request_id, ZEN_APPROVER, "tin 2", now).unwrap();
+        let approved = approve_signed(&store, &req.request_id, ZEN_APPROVER, "tin 2", now).unwrap();
         assert_eq!(approved.state, RequestState::Approved);
-        let issued = issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        let issued = issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         assert_eq!(issued.state, RequestState::Issued);
         assert!(issued.vault_entry.is_none());
     }
@@ -2371,7 +3439,7 @@ mod tests {
                 Utc::now(),
             )
             .unwrap();
-            approve_secret(
+            approve_signed(
                 &store,
                 &req.request_id,
                 LEADER_APPROVER,
@@ -2379,7 +3447,7 @@ mod tests {
                 Utc::now(),
             )
             .unwrap();
-            issue_secret(&store, &req.request_id, OPERATOR_ISSUER, Utc::now()).unwrap();
+            issue_signed(&store, &req.request_id, OPERATOR_ISSUER, Utc::now()).unwrap();
             ids.push(req.request_id);
         }
         // Check against a computed future time instead of sleeping: the
@@ -2416,7 +3484,7 @@ mod tests {
         assert!(!check.allowed);
         assert!(check.reason.contains("revoked"), "{}", check.reason);
         // A revoked issuance is never re-activated: re-issue is refused.
-        let err = issue_secret(&store, &issued.request_id, OPERATOR_ISSUER, now).unwrap_err();
+        let err = issue_signed(&store, &issued.request_id, OPERATOR_ISSUER, now).unwrap_err();
         assert_eq!(err.code(), exit_code::CONFLICT);
     }
 
@@ -2426,8 +3494,8 @@ mod tests {
         let now = fixed_now();
         register_model_key(&store, now);
         let req = request_model_key(&store, "zd-developer", now + Duration::days(1), true);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
-        issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         // Probes return ALLOW and consume nothing, as often as run.
         for _ in 0..3 {
             let check = check_use(&store, &req.request_id, "zd-developer", now).unwrap();
@@ -2629,9 +3697,9 @@ mod tests {
         .unwrap();
         // A seat secret approved by Zen is forbidden; by the Leader ok.
         let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
-        let err = approve_secret(&store, &req.request_id, ZEN_APPROVER, "tin 1", now).unwrap_err();
+        let err = approve_signed(&store, &req.request_id, ZEN_APPROVER, "tin 1", now).unwrap_err();
         assert_eq!(err.code(), exit_code::FORBIDDEN);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
         // A paid-use secret approved by the Leader is forbidden; by
         // Zen ok (D1: paid use needs a fresh Zen decision per use).
         let paid = request_secret(
@@ -2650,9 +3718,9 @@ mod tests {
         )
         .unwrap();
         let err =
-            approve_secret(&store, &paid.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
+            approve_signed(&store, &paid.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
         assert_eq!(err.code(), exit_code::FORBIDDEN);
-        approve_secret(&store, &paid.request_id, ZEN_APPROVER, "tin 1", now).unwrap();
+        approve_signed(&store, &paid.request_id, ZEN_APPROVER, "tin 1", now).unwrap();
     }
 
     #[test]
@@ -2662,14 +3730,14 @@ mod tests {
         register_model_key(&store, now);
         let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
         // Not approved yet: issuance is refused.
-        let err = issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap_err();
+        let err = issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap_err();
         assert_eq!(err.code(), exit_code::CONFLICT);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
         // An unknown issuer is forbidden; the requesting seat cannot
         // issue its own secret.
-        let err = issue_secret(&store, &req.request_id, "zd-developer", now).unwrap_err();
+        let err = issue_signed(&store, &req.request_id, "zd-developer", now).unwrap_err();
         assert_eq!(err.code(), exit_code::FORBIDDEN);
-        let issued = issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        let issued = issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         assert_eq!(issued.state, RequestState::Issued);
         // D4: one Vault entry per (secret, seat) pair.
         assert_eq!(
@@ -2806,8 +3874,8 @@ mod tests {
             now,
         )
         .unwrap();
-        approve_secret(&store, &req.request_id, ZEN_APPROVER, "tin 8071", now).unwrap();
-        issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        approve_signed(&store, &req.request_id, ZEN_APPROVER, "tin 8071", now).unwrap();
+        issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         // The owner rotates; the new broker grant lives at most 24
         // hours, not the registry default (F1, via rotate_secret).
         let rotated = rotate_secret(&store, "ZEN_PERSONAL_LOGIN", "zen", "routine", now).unwrap();
@@ -2895,8 +3963,8 @@ mod tests {
 
     fn issue_user_broker(store: &SecretStore, seat: &str, now: DateTime<Utc>) -> SecretRequest {
         let req = request_user_broker(store, seat, now);
-        approve_secret(store, &req.request_id, ZEN_APPROVER, "tin 1", now).unwrap();
-        issue_secret(store, &req.request_id, OPERATOR_ISSUER, now).unwrap()
+        approve_signed(store, &req.request_id, ZEN_APPROVER, "tin 1", now).unwrap();
+        issue_signed(store, &req.request_id, OPERATOR_ISSUER, now).unwrap()
     }
 
     #[test]
@@ -2928,7 +3996,7 @@ mod tests {
         // Withdrawn is terminal: no approve, deny, issue, revoke, or
         // second withdraw afterwards; the seat files a new request.
         assert_eq!(
-            approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now)
+            approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now)
                 .unwrap_err()
                 .code(),
             exit_code::CONFLICT
@@ -2940,7 +4008,7 @@ mod tests {
             exit_code::CONFLICT
         );
         assert_eq!(
-            issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now)
+            issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now)
                 .unwrap_err()
                 .code(),
             exit_code::CONFLICT
@@ -2981,7 +4049,7 @@ mod tests {
         // yet, so it lapses at its until; a live issuance is ended by
         // revoke, not by withdraw.
         let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
         let err =
             withdraw_secret(&store, &req.request_id, "zd-developer", "too late", now).unwrap_err();
         assert_eq!(err.code(), exit_code::CONFLICT);
@@ -3283,6 +4351,7 @@ mod tests {
             paid: false,
             reason: "hand-written bad entry".to_string(),
             deregistered: false,
+            signatures: Vec::new(),
         };
         std::fs::create_dir_all(&store.dir).unwrap();
         std::fs::write(
@@ -3359,8 +4428,8 @@ mod tests {
         let now = fixed_now();
         register_model_key(&store, now);
         let req = request_model_key(&store, "zc-developer", now + Duration::hours(1), true);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
-        issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 8071", now).unwrap();
+        issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         let id = req.request_id.clone();
         let (first, second) = std::thread::scope(|s| {
             let a = s.spawn(|| record_use(&store, &id, "zc-developer", now));
@@ -3434,8 +4503,8 @@ mod tests {
         // The issuance lives 7 days, so the 24-hour rotation grace -
         // not the issuance until - is what ends the old value.
         let req = request_model_key(&store, "zd-developer", now + Duration::days(7), false);
-        approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
-        let issued = issue_secret(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        let issued = issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
         // Only the owner (or the Leader) rotates.
         let err =
             rotate_secret(&store, "MODEL_API_KEY", "zd-developer", "routine", now).unwrap_err();
@@ -3457,8 +4526,8 @@ mod tests {
         assert!(!check.allowed);
         assert!(check.reason.contains("rotated"), "{}", check.reason);
         // The new request can go through the normal flow.
-        approve_secret(&store, &rotated.request_id, LEADER_APPROVER, "tin 1", after).unwrap();
-        let new_issued = issue_secret(&store, &rotated.request_id, OPERATOR_ISSUER, after).unwrap();
+        approve_signed(&store, &rotated.request_id, LEADER_APPROVER, "tin 1", after).unwrap();
+        let new_issued = issue_signed(&store, &rotated.request_id, OPERATOR_ISSUER, after).unwrap();
         assert_eq!(new_issued.state, RequestState::Issued);
     }
 
@@ -3470,7 +4539,7 @@ mod tests {
         let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
         deny_secret(&store, &req.request_id, LEADER_APPROVER, "not needed", now).unwrap();
         let err =
-            approve_secret(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
+            approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap_err();
         assert_eq!(err.code(), exit_code::CONFLICT);
         let err = revoke_secret(&store, &req.request_id, LEADER_APPROVER, "no", now).unwrap_err();
         assert_eq!(err.code(), exit_code::CONFLICT);

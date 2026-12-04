@@ -871,8 +871,7 @@ mod tests {
         let fail_script = "echo boom & exit 3";
         #[cfg(not(windows))]
         let fail_script = "echo boom; exit 3";
-        let (ok, detail) =
-            run_check_command("t", &sh(fail_script), &d, &env, None, &sandbox).await;
+        let (ok, detail) = run_check_command("t", &sh(fail_script), &d, &env, None, &sandbox).await;
         assert!(
             !ok && detail.contains("exit 3") && detail.contains("boom"),
             "{detail}"
@@ -963,7 +962,15 @@ mod tests {
     async fn done_checks_todos_gate_acceptance() {
         let d = tmpdir("todos");
 
-        let checks = run_done_checks_with(&d, &[], &no_cmds(), &std::collections::HashMap::new(), None, &off_sandbox(&d)).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[],
+            &no_cmds(),
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         assert!(checks.iter().all(|c| c.status == CheckStatus::Skip));
 
         let checks = run_done_checks_with(
@@ -985,7 +992,15 @@ mod tests {
         assert_eq!(acc.status, CheckStatus::Fail);
         assert!(acc.detail.contains("write tests"), "{}", acc.detail);
 
-        let checks = run_done_checks_with(&d, &[todo("write code", "completed")], &no_cmds(), &std::collections::HashMap::new(), None, &off_sandbox(&d)).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[todo("write code", "completed")],
+            &no_cmds(),
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         let acc = checks
             .iter()
             .find(|c| c.name == "acceptance criteria")
@@ -1000,7 +1015,15 @@ mod tests {
             test: Some(("t".into(), sh("exit 0"))),
             lint: Some(("l".into(), sh("exit 2"))),
         };
-        let checks = run_done_checks_with(&d, &[], &cmds, &std::collections::HashMap::new(), None, &off_sandbox(&d)).await;
+        let checks = run_done_checks_with(
+            &d,
+            &[],
+            &cmds,
+            &std::collections::HashMap::new(),
+            None,
+            &off_sandbox(&d),
+        )
+        .await;
         assert_eq!(checks[0].status, CheckStatus::Pass);
         assert_eq!(checks[1].status, CheckStatus::Fail);
     }

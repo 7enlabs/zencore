@@ -924,6 +924,16 @@ pub enum SecretSubcommand {
         dry_run: bool,
     },
 
+    /// Seat signing identity for DS-7 decisions (issue #695)
+    Identity {
+        #[command(subcommand)]
+        command: SecretIdentitySubcommand,
+    },
+
+    /// Verify every recorded decision signature against the
+    /// registered approver keys (issue #695)
+    Verify,
+
     /// Deregister a secret name (Leader only, design section 4.3)
     Deregister {
         /// Canonical secret name, e.g. MODEL_API_KEY
@@ -937,6 +947,31 @@ pub enum SecretSubcommand {
         /// Reason for the deregistration
         #[arg(long)]
         reason: String,
+    },
+}
+
+#[derive(Subcommand, Debug, Clone)]
+pub enum SecretIdentitySubcommand {
+    /// Create this store's seat identity key (refuses to overwrite)
+    Init {
+        /// Seat this identity acts as, e.g. zc-developer
+        #[arg(long)]
+        seat: String,
+    },
+
+    /// Show this store's seat identity and public key
+    Show,
+
+    /// Register a seat's public key as trusted to sign decisions
+    /// (Leader or Zen identity only, including the first key)
+    Register {
+        /// Seat the key belongs to, e.g. zc-leader
+        #[arg(long)]
+        seat: String,
+
+        /// Public key, 64 lowercase hex characters
+        #[arg(long = "public-key")]
+        public_key: String,
     },
 }
 

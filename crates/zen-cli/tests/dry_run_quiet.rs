@@ -4,6 +4,34 @@ use common::*;
 
 use chrono::{Duration, Utc};
 
+/// Issue #695: decision commands need the store's seat identity to
+/// match `--by`. Tests drive several seats through one home, so each
+/// seat's identity file is cached under the test home and swapped in.
+fn as_seat(home: &TempDir, cwd: &TempDir, seat: &str) {
+    let store_dir = home.path().join(".zen");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let cache_dir = home.path().join("test-identities");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let cache = cache_dir.join(format!("{seat}.json"));
+    let identity = store_dir.join("seat-identity.json");
+    if cache.exists() {
+        std::fs::copy(&cache, &identity).unwrap();
+        return;
+    }
+    let _ = std::fs::remove_file(&identity);
+    let (_, err, code) = ZenRun::new("dry_quiet", home, cwd)
+        .args(vec![
+            "secret".to_string(),
+            "identity".to_string(),
+            "init".to_string(),
+            "--seat".to_string(),
+            seat.to_string(),
+        ])
+        .run_output();
+    assert_eq!(code, 0, "identity init stderr: {err}");
+    std::fs::copy(&identity, &cache).unwrap();
+}
+
 // Issue #281 follow-up: kill 5 `delete !` mutants in the dry-run previews.
 // Every mutant below removes one `!`: three flip `if !quiet` (the preview
 // prints only when quiet) and two flip a name filter (the previewed skill
@@ -69,6 +97,7 @@ fn secret_approve_dry_run_prints_unless_quiet() {
             .run_output()
     };
 
+    as_seat(&home, &cwd, "zc-leader");
     let (_, err, code) = run(&[
         "secret",
         "register",
@@ -90,6 +119,7 @@ fn secret_approve_dry_run_prints_unless_quiet() {
         "msg-1",
     ]);
     assert_eq!(code, 0, "stderr: {err}");
+    as_seat(&home, &cwd, "zc-developer");
 
     // `until` must be future but within the 30-day registry default
     // (secret.rs D2); a fixed date rots, so derive it from now.
@@ -312,6 +342,7 @@ fn secret_register_dry_run_reports_what_it_would_replace() {
         "msg-1",
     ];
 
+    as_seat(&home, &cwd, "zc-leader");
     let (_, err, code) = run(&base);
     assert_eq!(code, 0, "stderr: {err}");
 

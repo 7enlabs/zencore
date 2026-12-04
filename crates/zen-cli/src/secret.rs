@@ -13,14 +13,38 @@ use std::path::Path;
 use anyhow::Result;
 use chrono::Utc;
 
-use crate::cli::{OutputFormat, SecretArgs, SecretSubcommand};
+use crate::cli::{OutputFormat, SecretArgs, SecretIdentitySubcommand, SecretSubcommand};
 use crate::{coded_error, exit_code};
 use zen_core::secret::{
-    RegisterInput, RegistryEntry, RequestInput, RequestState, SecretClass, SecretRequest,
-    SecretStatus, SecretStore, approve_secret, deny_secret, deregister_secret, issue_secret,
-    list_requests, preview_approve_secret, preview_register_secret, register_secret,
-    request_secret, revoke_secret, rotate_secret, secret_status, withdraw_secret,
+    RegisterInput, RegistryEntry, RequestInput, RequestState, SeatIdentity, SecretClass,
+    SecretRequest, SecretStatus, SecretStore, SignatureStatus, approve_secret_signed,
+    deny_secret_signed, deregister_secret_signed, init_identity, issue_secret_signed,
+    list_requests, load_approvers, load_identity, preview_approve_secret, preview_register_secret,
+    register_approver, register_secret_signed, request_secret, revoke_secret_signed,
+    rotate_secret_signed, secret_status, verify_signatures, withdraw_secret_signed,
 };
+
+/// Issue #695: a decision command runs only under this store's seat
+/// identity, and `--by` must name that seat. The identity key signs
+/// the decision, so claiming another seat requires holding its key.
+fn require_identity(store: &SecretStore, by: &str) -> Result<SeatIdentity> {
+    let identity = load_identity(store).map_err(map_err)?.ok_or_else(|| {
+        coded_error(
+            exit_code::FORBIDDEN,
+            "no seat identity provisioned: run `zen secret identity init --seat <seat>` first",
+        )
+    })?;
+    if identity.seat != by {
+        return Err(coded_error(
+            exit_code::FORBIDDEN,
+            format!(
+                "--by '{by}' does not match this store's seat identity '{}': decisions are signed by the identity seat",
+                identity.seat
+            ),
+        ));
+    }
+    Ok(identity)
+}
 
 fn print_json(value: &serde_json::Value, raw: bool) -> Result<()> {
     if raw {
@@ -139,6 +163,9 @@ pub fn run_secret(
             seat,
         } => {
             let seat = request_seat(seat.as_deref())?;
+            // Issue #695: filing binds the request to the identity
+            // seat, so a later withdraw can prove it is the filer.
+            require_identity(&store, &seat)?;
             let req = request_secret(
                 &store,
                 RequestInput {
@@ -214,7 +241,9 @@ pub fn run_secret(
                 }
                 return Ok(0);
             }
-            let req = approve_secret(&store, request, by, evidence, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req = approve_secret_signed(&store, request, &identity, evidence, now)
+                .map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -232,7 +261,9 @@ pub fn run_secret(
             by,
             reason,
         } => {
-            let req = deny_secret(&store, request, by, reason, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req =
+                deny_secret_signed(&store, request, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -248,7 +279,9 @@ pub fn run_secret(
             by,
             reason,
         } => {
-            let req = withdraw_secret(&store, request, by, reason, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req =
+                withdraw_secret_signed(&store, request, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -260,7 +293,8 @@ pub fn run_secret(
             Ok(0)
         }
         SecretSubcommand::Issue { request, by } => {
-            let req = issue_secret(&store, request, by, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req = issue_secret_signed(&store, request, &identity, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -276,7 +310,9 @@ pub fn run_secret(
             by,
             reason,
         } => {
-            let req = revoke_secret(&store, request, by, reason, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req =
+                revoke_secret_signed(&store, request, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -288,7 +324,9 @@ pub fn run_secret(
             Ok(0)
         }
         SecretSubcommand::Rotate { name, by, reason } => {
-            let req = rotate_secret(&store, name, by, reason, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let req =
+                rotate_secret_signed(&store, name, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -361,7 +399,8 @@ pub fn run_secret(
                 }
                 return Ok(0);
             }
-            let entry = register_secret(&store, input, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let entry = register_secret_signed(&store, input, &identity, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -373,7 +412,9 @@ pub fn run_secret(
             Ok(0)
         }
         SecretSubcommand::Deregister { name, by, reason } => {
-            let entry = deregister_secret(&store, name, by, reason, now).map_err(map_err)?;
+            let identity = require_identity(&store, by)?;
+            let entry =
+                deregister_secret_signed(&store, name, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
@@ -381,6 +422,125 @@ pub fn run_secret(
                     }
                     OutputFormat::Text => println!("deregistered {}", render_entry_text(&entry)),
                 }
+            }
+            Ok(0)
+        }
+        SecretSubcommand::Identity { command } => match command {
+            SecretIdentitySubcommand::Init { seat } => {
+                let identity = init_identity(&store, seat).map_err(map_err)?;
+                if !quiet {
+                    match format {
+                        OutputFormat::Json | OutputFormat::StreamJson => print_json(
+                            &serde_json::json!({
+                                "seat": identity.seat,
+                                "public_key": identity.public_key_hex(),
+                            }),
+                            raw,
+                        )?,
+                        OutputFormat::Text => {
+                            println!("identity {} {}", identity.seat, identity.public_key_hex());
+                            println!(
+                                "register this public key with the Leader: zen secret identity register --seat {} --public-key {}",
+                                identity.seat,
+                                identity.public_key_hex()
+                            );
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            SecretIdentitySubcommand::Show => {
+                let identity = load_identity(&store).map_err(map_err)?;
+                let keys = load_approvers(&store).map_err(map_err)?;
+                if !quiet {
+                    match format {
+                        OutputFormat::Json | OutputFormat::StreamJson => print_json(
+                            &serde_json::json!({
+                                "identity": identity.as_ref().map(|i| serde_json::json!({
+                                    "seat": i.seat,
+                                    "public_key": i.public_key_hex(),
+                                })),
+                                "approvers": keys,
+                            }),
+                            raw,
+                        )?,
+                        OutputFormat::Text => {
+                            match &identity {
+                                Some(i) => println!("identity {} {}", i.seat, i.public_key_hex()),
+                                None => println!("identity none"),
+                            }
+                            for (seat, pk) in &keys {
+                                println!("approver {seat} {pk}");
+                            }
+                        }
+                    }
+                }
+                Ok(0)
+            }
+            SecretIdentitySubcommand::Register { seat, public_key } => {
+                let actor = load_identity(&store).map_err(map_err)?.ok_or_else(|| {
+                    coded_error(
+                        exit_code::FORBIDDEN,
+                        "no seat identity provisioned: run `zen secret identity init --seat <seat>` first",
+                    )
+                })?;
+                let keys = register_approver(&store, &actor, seat, public_key).map_err(map_err)?;
+                if !quiet {
+                    match format {
+                        OutputFormat::Json | OutputFormat::StreamJson => {
+                            print_json(&serde_json::json!({ "approvers": keys }), raw)?
+                        }
+                        OutputFormat::Text => println!("registered approver {seat}"),
+                    }
+                }
+                Ok(0)
+            }
+        },
+        SecretSubcommand::Verify => {
+            let findings = verify_signatures(&store).map_err(map_err)?;
+            let bad = findings
+                .iter()
+                .filter(|f| f.status == SignatureStatus::Invalid)
+                .count();
+            if !quiet {
+                match format {
+                    OutputFormat::Json | OutputFormat::StreamJson => print_json(
+                        &serde_json::json!({
+                            "findings": findings.iter().map(|f| serde_json::json!({
+                                "subject": f.subject,
+                                "act": f.act,
+                                "by": f.by,
+                                "status": match f.status {
+                                    SignatureStatus::Valid => "valid",
+                                    SignatureStatus::Invalid => "invalid",
+                                    SignatureStatus::UnknownSigner => "unknown-signer",
+                                    SignatureStatus::Unsigned => "unsigned",
+                                },
+                            })).collect::<Vec<_>>(),
+                        }),
+                        raw,
+                    )?,
+                    OutputFormat::Text => {
+                        for f in &findings {
+                            let status = match f.status {
+                                SignatureStatus::Valid => "valid",
+                                SignatureStatus::Invalid => "INVALID",
+                                SignatureStatus::UnknownSigner => "unknown-signer",
+                                SignatureStatus::Unsigned => "unsigned",
+                            };
+                            println!("{} {} by {}: {}", f.subject, f.act, f.by, status);
+                        }
+                        if findings.is_empty() {
+                            println!("no decisions recorded");
+                        }
+                    }
+                }
+            }
+            if bad > 0 {
+                return Err(coded_error(
+                    exit_code::FORBIDDEN,
+                    format!("{bad} decision signature(s) do not verify"),
+                ));
             }
             Ok(0)
         }
@@ -420,6 +580,46 @@ mod tests {
         dir
     }
 
+    /// Issue #695: tests drive several seats through one store, so
+    /// each seat's identity file is cached under the test home and
+    /// swapped into the store on demand. Production stores hold
+    /// exactly one identity; the swap exists only here.
+    fn as_seat(home: &Path, seat: &str) {
+        let store = Store::new(home.join(".zen"));
+        let cache_dir = home.join("test-identities");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let cache = cache_dir.join(format!("{seat}.json"));
+        if cache.exists() {
+            std::fs::copy(&cache, store.identity_path()).unwrap();
+        } else {
+            let _ = std::fs::remove_file(store.identity_path());
+            init_identity(&store, seat).unwrap();
+            std::fs::copy(store.identity_path(), &cache).unwrap();
+        }
+    }
+
+    /// Provision every test seat's identity and register all public
+    /// keys (bootstrap as the Leader), ending as zd-developer, the
+    /// seat the request helpers file as.
+    fn seed_identities(home: &Path) {
+        let store = Store::new(home.join(".zen"));
+        let seats = ["zc-leader", "z-ops", "zen", "zd-developer", "zc-developer"];
+        let mut keys = Vec::new();
+        for seat in seats {
+            as_seat(home, seat);
+            keys.push((
+                seat,
+                load_identity(&store).unwrap().unwrap().public_key_hex(),
+            ));
+        }
+        as_seat(home, "zc-leader");
+        let leader = load_identity(&store).unwrap().unwrap();
+        for (seat, pk) in &keys {
+            register_approver(&store, &leader, seat, pk).unwrap();
+        }
+        as_seat(home, "zd-developer");
+    }
+
     fn seed_registry(home: &Path) {
         let store = Store::new(home.join(".zen"));
         register_secret(
@@ -439,6 +639,7 @@ mod tests {
             Utc::now(),
         )
         .unwrap();
+        seed_identities(home);
     }
 
     fn seed_user_registry(home: &Path) {
@@ -575,6 +776,7 @@ mod tests {
                 dry_run: false,
             },
         };
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(&approve, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -585,6 +787,7 @@ mod tests {
                 by: "z-ops".to_string(),
             },
         };
+        as_seat(&home, "z-ops");
         assert_eq!(
             run_secret(&issue, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -605,6 +808,7 @@ mod tests {
                 reason: "no longer needed".to_string(),
             },
         };
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(&revoke, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -642,6 +846,7 @@ mod tests {
     #[test]
     fn secret_register_duplicate_name_is_refused_without_force() {
         let home = temp_home("regdupcli");
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(
                 &register_args("zc-leader", false),
@@ -687,6 +892,7 @@ mod tests {
     #[test]
     fn secret_register_deregister_round_trip() {
         let home = temp_home("regcli");
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(
                 &register_args("zc-leader", false),
@@ -701,6 +907,7 @@ mod tests {
         // The registry now holds the name: a request files cleanly.
         let until =
             (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        as_seat(&home, "zd-developer");
         run_secret(
             &request_args(&until),
             &OutputFormat::Text,
@@ -709,6 +916,7 @@ mod tests {
             Some(&home),
         )
         .unwrap();
+        as_seat(&home, "zc-leader");
         let deregister = SecretArgs {
             command: SecretSubcommand::Deregister {
                 name: "MODEL_API_KEY".to_string(),
@@ -724,6 +932,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert!(entries[0].deregistered);
         // A new request under the deregistered name is refused.
+        as_seat(&home, "zd-developer");
         let err = run_secret(
             &request_args(&until),
             &OutputFormat::Text,
@@ -738,6 +947,7 @@ mod tests {
     #[test]
     fn secret_register_is_leader_only_through_cli() {
         let home = temp_home("regauth");
+        as_seat(&home, "zd-developer");
         let err = run_secret(
             &register_args("zd-developer", false),
             &OutputFormat::Text,
@@ -792,9 +1002,11 @@ mod tests {
                 reason: "not mine".to_string(),
             },
         };
+        as_seat(&home, "zc-developer");
         let err = run_secret(&other, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
         assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
         // The requesting seat withdraws it, exit 0.
+        as_seat(&home, "zd-developer");
         let withdraw = SecretArgs {
             command: SecretSubcommand::Withdraw {
                 request: id.clone(),
@@ -817,6 +1029,7 @@ mod tests {
                 dry_run: false,
             },
         };
+        as_seat(&home, "zc-leader");
         let err = run_secret(&approve, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
         assert_eq!(crate::exit_code_for_error(&err), exit_code::CONFLICT);
     }
@@ -863,6 +1076,7 @@ mod tests {
                 dry_run: false,
             },
         };
+        as_seat(&home, "zen");
         assert_eq!(
             run_secret(&approve, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -873,6 +1087,7 @@ mod tests {
                 by: "z-ops".to_string(),
             },
         };
+        as_seat(&home, "z-ops");
         assert_eq!(
             run_secret(&issue, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -884,6 +1099,7 @@ mod tests {
                 reason: "key rotated by Zen".to_string(),
             },
         };
+        as_seat(&home, "zen");
         assert_eq!(
             run_secret(&revoke, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
             0
@@ -893,6 +1109,7 @@ mod tests {
         // Unchanged for a seat secret: Zen cannot revoke it, exit 5.
         let seat_until =
             (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        as_seat(&home, "zd-developer");
         run_secret(
             &request_args(&seat_until),
             &OutputFormat::Text,
@@ -916,6 +1133,7 @@ mod tests {
                 dry_run: false,
             },
         };
+        as_seat(&home, "zc-leader");
         run_secret(&approve, &OutputFormat::Text, true, false, Some(&home)).unwrap();
         let issue = SecretArgs {
             command: SecretSubcommand::Issue {
@@ -923,6 +1141,7 @@ mod tests {
                 by: "z-ops".to_string(),
             },
         };
+        as_seat(&home, "z-ops");
         run_secret(&issue, &OutputFormat::Text, true, false, Some(&home)).unwrap();
         let revoke = SecretArgs {
             command: SecretSubcommand::Revoke {
@@ -931,8 +1150,60 @@ mod tests {
                 reason: "no".to_string(),
             },
         };
+        as_seat(&home, "zen");
         let err = run_secret(&revoke, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
         assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
+    }
+
+    #[test]
+    fn secret_decision_without_matching_identity_is_refused() {
+        // Issue #695: passing --by zc-leader is no longer enough; the
+        // store's identity seat must match.
+        let home = temp_home("identityforge");
+        seed_registry(&home);
+        let until =
+            (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        run_secret(
+            &request_args(&until),
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        let requests = load_requests(&Store::new(home.join(".zen"))).unwrap();
+        let id = requests[0].request_id.clone();
+        // Identity is zd-developer (seed default); claiming the
+        // Leader is refused before any decision is recorded.
+        let forge = SecretArgs {
+            command: SecretSubcommand::Approve {
+                request: id.clone(),
+                by: "zc-leader".to_string(),
+                evidence: "tin 1".to_string(),
+                dry_run: false,
+            },
+        };
+        let err = run_secret(&forge, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
+        assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
+        // With the Leader identity the approval lands and verifies.
+        as_seat(&home, "zc-leader");
+        assert_eq!(
+            run_secret(&forge, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
+            0
+        );
+        let verify = SecretArgs {
+            command: SecretSubcommand::Verify,
+        };
+        assert_eq!(
+            run_secret(&verify, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
+            0
+        );
+        let findings = zen_core::secret::verify_signatures(&Store::new(home.join(".zen"))).unwrap();
+        assert!(findings.iter().any(|f| {
+            f.subject == id
+                && f.act == "approve"
+                && f.status == zen_core::secret::SignatureStatus::Valid
+        }));
     }
 
     #[test]
@@ -952,6 +1223,7 @@ mod tests {
         );
         assert!(load_registry(&store).unwrap().is_empty());
         // The real register still works after the dry run.
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(
                 &register_args("zc-leader", false),
@@ -1006,6 +1278,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].state, RequestState::Requested);
         // The real approve still works.
+        as_seat(&home, "zc-leader");
         assert_eq!(
             run_secret(
                 &approve(false),
