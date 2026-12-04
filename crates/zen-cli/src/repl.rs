@@ -2357,7 +2357,14 @@ async fn slash_done(
     agent: &mut zen_agent::Agent,
 ) -> Result<LineAction> {
     let todos = lock_or_recover(&agent.ctx.todos, "todos").clone();
-    let checks = crate::doneguard::run_done_checks(cwd, &todos).await;
+    let checks = crate::doneguard::run_done_checks(
+        cwd,
+        &todos,
+        &agent.ctx.env,
+        agent.ctx.api_key_env.as_deref(),
+        &zen_tools::sandbox::SandboxConfig::from_tool_context(&agent.ctx),
+    )
+    .await;
     let changed = crate::doneguard::changed_files(cwd);
     let violations = repl.scope.violations(&changed);
     let yagni = crate::doneguard::yagni_scan(cwd);

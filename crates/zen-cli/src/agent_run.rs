@@ -1182,7 +1182,14 @@ pub(crate) async fn run_agent_with_result(args: AgentRunArgs<'_>) -> Result<(i32
                 agent.last_prompt_tokens,
             )),
             "done" => {
-                let checks = crate::doneguard::run_done_checks(cwd, &[]).await;
+                let checks = crate::doneguard::run_done_checks(
+                    cwd,
+                    &[],
+                    &agent.ctx.env,
+                    agent.ctx.api_key_env.as_deref(),
+                    &zen_tools::sandbox::SandboxConfig::from_tool_context(&agent.ctx),
+                )
+                .await;
                 let changed = crate::doneguard::changed_files(cwd);
                 let yagni = crate::doneguard::yagni_scan(cwd);
                 if checks
