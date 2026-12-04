@@ -22,7 +22,7 @@
 //! has no consequence.
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Open `path` and return the file only when the file descriptor that was
 /// actually opened is a regular file inside `root` and is not ignored by
@@ -465,6 +465,72 @@ fn normalize_verbatim_prefix(path: PathBuf) -> PathBuf {
     {
         path
     }
+}
+
+/// Strip a Windows verbatim `\\?\` prefix so canonicalized paths compare
+/// equal to the plain DOS paths callers hold (`std::fs::canonicalize`
+/// returns verbatim paths on Windows, which breaks cwd comparisons).
+/// UNC paths keep their leading `\\`: `\\?\UNC\server\share` -> `\\server\share`.
+fn strip_verbatim_prefix_path(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// Canonicalize a path that may not exist yet: canonicalize the
+/// deepest existing ancestor, re-append the missing tail, and
+/// normalize lexically. Moved from `zen-tools` so the sandbox in
+/// this crate can share it (arch-lint A1).
+pub fn canonicalize_lenient(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return strip_verbatim_prefix_path(&c);
+    }
+
+    let mut existing: &Path = p;
+    let mut rest: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.as_os_str().is_empty() && !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                rest.push(name.to_os_string());
+                existing = existing.parent().unwrap_or(Path::new(""));
+            }
+            None => break,
+        }
+    }
+    let base = if existing.as_os_str().is_empty() {
+        return lexical_normalize(p);
+    } else {
+        match std::fs::canonicalize(existing) {
+            Ok(c) => strip_verbatim_prefix_path(&c),
+            Err(_) => return lexical_normalize(p),
+        }
+    };
+    let mut out = base;
+    for comp in rest.iter().rev() {
+        out.push(comp);
+    }
+    lexical_normalize(&out)
+}
+
+fn lexical_normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ pub mod computer;
 pub mod edit_match;
 pub mod jobs;
 pub mod permissions;
-pub mod sandbox;
+pub use zen_core::sandbox;
 pub mod syntax_guard;
 pub mod tool_docs;
 
@@ -23,11 +23,12 @@ mod tests_p0b;
 pub use builtin::{
     BashTool, DuckDuckGoHtml, EditTool, GlobTool, GrepTool, MultiEditTool, ReadTool,
     SearchProvider, SearchResult, TodoWriteTool, WebFetchTool, WebSearchTool, WriteTool,
-    builtin_tools, canonicalize_lenient, expand_tilde, html_to_text, render_todos, resolve_path,
-    search_builtin, spill_output, truncate_middle,
+    builtin_tools, expand_tilde, html_to_text, render_todos, resolve_path, search_builtin,
+    spill_output, truncate_middle,
 };
 pub use jobs::{JobKillTool, JobOutputTool};
 pub use tool_docs::tool_long_docs;
+pub use zen_core::fs::canonicalize_lenient;
 
 pub fn job_tools() -> Vec<std::sync::Arc<dyn zen_core::Tool>> {
     vec![

@@ -1,5 +1,5 @@
-//! OS-level sandbox for child processes spawned by the Bash tool and
-//! background jobs (Phase 2 #12).
+//! OS-level sandbox for child processes spawned by the Bash tool,
+//! background jobs and the agent finish gate (Phase 2 #12).
 //!
 //! The sandbox is a second layer, orthogonal to the permission layer:
 //! permissions decide whether a tool runs at all; the sandbox decides
@@ -23,7 +23,9 @@
 //!    ABI is logged.
 //!
 //! The single enforcement point is `apply_to_command`, used by the Bash
-//! tool (`builtin.rs`) and background jobs (`jobs.rs`). The Landlock
+//! tool and background jobs in `zen-tools` and by the finish gate in
+//! `zen-agent`. The module lives in `zen-core` so both sibling crates
+//! can reach it without depending on each other (arch-lint A1). The Landlock
 //! ruleset and the seccomp BPF program are built in the parent process;
 //! the child only applies them in `pre_exec`, in this order:
 //! `no_new_privs` -> Landlock `restrict_self` -> seccomp -> `exec`.
@@ -31,9 +33,9 @@
 //! Landlock ruleset is configured to set it before restricting, so the
 //! order holds even though both layers set the flag.)
 
+use crate::SandboxMode;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use zen_core::SandboxMode;
 
 /// Configuration for one sandboxed spawn: the mode plus the directories
 /// the child may write to.
@@ -62,7 +64,7 @@ impl SandboxConfig {
 
     /// Build from a tool context: cwd, additional directories and the
     /// session scratch directory.
-    pub fn from_tool_context(ctx: &zen_core::ToolContext) -> Self {
+    pub fn from_tool_context(ctx: &crate::ToolContext) -> Self {
         Self::new(
             ctx.sandbox_mode,
             Self::contained_cwd(ctx),
@@ -75,10 +77,10 @@ impl SandboxConfig {
     /// to the workspace root (issue #321). A cwd outside the root can
     /// only come from a writer that bypassed the Bash persistence check,
     /// so the write set falls back to the root instead of following it.
-    fn contained_cwd(ctx: &zen_core::ToolContext) -> PathBuf {
+    fn contained_cwd(ctx: &crate::ToolContext) -> PathBuf {
         let cwd = ctx.cwd();
-        let canon_cwd = crate::canonicalize_lenient(&cwd);
-        let canon_root = crate::canonicalize_lenient(&ctx.workspace_root());
+        let canon_cwd = crate::fs::canonicalize_lenient(&cwd);
+        let canon_root = crate::fs::canonicalize_lenient(&ctx.workspace_root());
         if canon_cwd == canon_root || canon_cwd.starts_with(&canon_root) {
             cwd
         } else {
@@ -761,7 +763,7 @@ mod tests {
     #[test]
     fn contained_cwd_keeps_subdirectory_inside_workspace() {
         let root = PathBuf::from("/work/repo");
-        let ctx = zen_core::ToolContext::new(root.clone(), "test-session");
+        let ctx = crate::ToolContext::new(root.clone(), "test-session");
         let sub = root.join("sub");
         *ctx.cwd.lock().unwrap() = sub.clone();
         assert_eq!(SandboxConfig::contained_cwd(&ctx), sub);
@@ -803,7 +805,7 @@ mod tests {
         // move the sandbox write set; it falls back to the root.
         let root = std::env::temp_dir().join("zen-321-root");
         let _ = std::fs::create_dir_all(&root);
-        let ctx = zen_core::ToolContext::new(root.clone(), "s321");
+        let ctx = crate::ToolContext::new(root.clone(), "s321");
         *ctx.cwd.lock().unwrap() = std::env::temp_dir();
         let cfg = SandboxConfig::from_tool_context(&ctx);
         assert_eq!(cfg.cwd, root);

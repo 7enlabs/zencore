@@ -4,6 +4,7 @@ pub use abort::AbortHandle;
 pub mod fs;
 pub mod gitignore;
 pub mod lock_recovery;
+pub mod sandbox;
 pub mod secret;
 
 use async_trait::async_trait;

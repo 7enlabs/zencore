@@ -17,3 +17,11 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 walkdir.workspace = true
+tokio.workspace = true
+dirs.workspace = true
+
+# Phase 2 #12: Linux-only sandbox enforcement (Landlock + seccomp),
+# moved here from zen-tools with the sandbox module (arch-lint A1).
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"
+seccompiler = "0.5"

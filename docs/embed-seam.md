@@ -22,9 +22,9 @@ below, and runs one turn against a scripted in-test mock LLM.
 
 | Crate | Role |
 | --- | --- |
-| `zen-core` | Wire types and traits only, no agent loop: `ChatMessage`, `ToolCall`, `ToolDefinition`, `ChatRequest`/`ChatResponse`, `Usage`, `LlmBackend`, `Tool` + `ToolRegistry`, `PermissionChecker`, `Prompter`, `HookRunner`, `AgentEvent`, `EventSink`, `RunResult`, `Settings`. |
+| `zen-core` | Wire types, traits and shared low-level helpers, no agent loop: the child-process OS sandbox (`sandbox`: `SandboxConfig`, `apply_to_command`), fd-bound file reads (`fs`), signing (`secret`) and abort handles (`abort`), plus `ChatMessage`, `ToolCall`, `ToolDefinition`, `ChatRequest`/`ChatResponse`, `Usage`, `LlmBackend`, `Tool` + `ToolRegistry`, `PermissionChecker`, `Prompter`, `HookRunner`, `AgentEvent`, `EventSink`, `RunResult`, `Settings`. |
 | `zen-agent` | The agent loop: `Agent`, `AgentConfig`, `make_backend`, `ToolBundle`, `RateGate`, `SubAgentExecutor`. Depends only on `zen-core` (+ anyhow, async-trait, serde, serde_json, tokio, dirs, fs2, reqwest, uuid). |
-| `zen-tools` | The built-in tools (`builtin`, `sandbox`, `permissions`, `classifier`, `checkpoint`, `computer`, `browser`, `jobs`, `atomic`). Needed only if the host wants the built-in tool set; a host may also register its own tools. |
+| `zen-tools` | The built-in tools (`builtin`, `permissions`, `classifier`, `checkpoint`, `computer`, `browser`, `jobs`, `atomic`; `sandbox` is re-exported from `zen-core`). Needed only if the host wants the built-in tool set; a host may also register its own tools. |
 
 Only `zen-cli` depends on everything; it is the composition root
 (`docs/ARCHITECTURE.md`). The loop never prints anything itself: it only

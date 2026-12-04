@@ -34,9 +34,6 @@ enigo.workspace = true
 # Computer-use stage 2 (Phase 3): EWMH window backend (see workspace
 # Cargo.toml). Pure Rust like enigo's backend, so no musl gate.
 x11rb.workspace = true
-landlock = "0.4"
-seccompiler = "0.5"
-libc.workspace = true
 
 # Computer-use stage 2 (Phase 1): xcap needs system libraries on
 # Linux (X11/Wayland dev libs, see .github/workflows/ci.yml). The

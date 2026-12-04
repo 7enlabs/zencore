@@ -108,8 +108,8 @@ pub(crate) async fn run_command(
     for name in zen_core::all_api_key_env_names(ctx.api_key_env.as_deref()) {
         c.env_remove(name);
     }
-    let sandbox = zen_tools::sandbox::SandboxConfig::from_tool_context(ctx);
-    if let Err(e) = zen_tools::sandbox::apply_to_command(&mut c, &sandbox) {
+    let sandbox = zen_core::sandbox::SandboxConfig::from_tool_context(ctx);
+    if let Err(e) = zen_core::sandbox::apply_to_command(&mut c, &sandbox) {
         return (false, format!("sandbox: {e}"), String::new());
     }
     c.stdin(std::process::Stdio::null());

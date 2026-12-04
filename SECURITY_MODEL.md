@@ -79,7 +79,7 @@ Checked against `main` at 647fcc0.
    the downloaded binary by SHA-256 (the default hash is pinned in `install.ps1`). There is
    still no SHA256SUMS file per artifact and no code signature to verify.
 4. OS-level sandbox for the Bash tool and background jobs (Phase 2 #12). Bash and background jobs spawn through one
-   enforcement point (`crates/zen-tools/src/sandbox.rs`): on Linux the child is restricted by Landlock (default mode
+   enforcement point (`crates/zen-core/src/sandbox.rs`): on Linux the child is restricted by Landlock (default mode
    `workspace-write`: writes only in the working directory, additional directories, the scratch directory and /tmp;
    reads in system directories plus the user's git config files and the Rust toolchain paths) and a seccomp denylist
    (20 syscalls on x86_64 denied with EPERM, namespace creation blocked). The real Landlock ABI is logged once per
