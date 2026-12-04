@@ -2372,6 +2372,31 @@ mod verify_tests {
         assert!(!o.stdout.contains("sk-"), "{:?}", o.stdout);
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_verify_command_fails_closed_when_sandbox_cannot_apply() {
+        // Issue #694: when the sandbox cannot be applied the verify
+        // command must not run at all. A scratch path under a regular
+        // file makes the sandbox setup fail deterministically.
+        let dir = std::env::temp_dir().join(format!("zen-verify-sbx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::WorkspaceWrite,
+            dir.clone(),
+            Vec::new(),
+            blocker.join("sub"),
+        );
+        let env = std::collections::HashMap::new();
+        let o = run_verify_command("echo should-not-run", &dir, &env, None, &sandbox).await;
+        assert_eq!(o.exit_code, -1, "{o:?}");
+        assert!(!o.success());
+        assert!(o.stderr.contains("sandbox:"), "{:?}", o.stderr);
+        assert!(!o.stdout.contains("should-not-run"), "{:?}", o.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn core_mode_maps_each_cli_mode_to_the_same_core_mode() {
         // core_mode is the identity map CLI -> core: a whole-body

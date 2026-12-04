@@ -463,3 +463,42 @@ async fn json_result_total_cost_is_genuine_zero_for_free_model() {
     assert_eq!(v["usage"]["output_tokens"], 3);
     assert_eq!(v["total_cost_usd"], 0.0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn done_slash_command_reports_done_checks_without_model() {
+    // Issue #694: `/done` in headless mode runs the done checks
+    // locally (sandboxed, keys stripped) and reports them; it must
+    // not fall through to a model turn.
+    let home = TempDir::new("done_home");
+    let cwd = TempDir::new("done_cwd");
+    let server = MockServer::single_text("model should not answer").await;
+
+    let out = tokio::time::timeout(TEST_TIMEOUT, async {
+        ZenRun::new("done", &home, &cwd)
+            .args([
+                "-p",
+                "--output-format",
+                "json",
+                "--bare",
+                "--setting-sources",
+                "",
+            ])
+            .mock("mock-model", &server)
+            .arg("/done")
+            .run_output()
+    })
+    .await
+    .expect("timed out");
+
+    let (stdout, stderr, code) = out;
+    assert_eq!(code, 0, "stderr: {stderr}\nstdout: {stdout}");
+    let lines = ndjson(&stdout);
+    assert_eq!(lines.len(), 1, "stdout: {stdout}");
+    let result = lines[0]["result"].as_str().unwrap_or_default();
+    assert!(result.contains("definition of done"), "result: {result}");
+    assert!(result.contains("[SKIP] tests"), "result: {result}");
+    assert!(
+        !result.contains("model should not answer"),
+        "result: {result}"
+    );
+}

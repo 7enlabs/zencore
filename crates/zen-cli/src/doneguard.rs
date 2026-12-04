@@ -854,6 +854,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_done_checks_reports_standard_checks_for_plain_dir() {
+        // Issue #694: the public entry point must run the detected
+        // checks, not return an empty report. A plain directory has
+        // no known test/lint commands, so both report Skip.
+        let d = tmpdir("donechecks");
+        let env = std::collections::HashMap::new();
+        let sandbox = zen_tools::sandbox::SandboxConfig::new(
+            zen_core::SandboxMode::Off,
+            d.clone(),
+            Vec::new(),
+            d.clone(),
+        );
+        let checks = run_done_checks(&d, &[], &env, None, &sandbox).await;
+        let names: Vec<&str> = checks.iter().map(|c| c.name).collect();
+        assert!(names.contains(&"tests"), "{names:?}");
+        assert!(names.contains(&"lint"), "{names:?}");
+        assert!(
+            checks
+                .iter()
+                .filter(|c| c.name == "tests" || c.name == "lint")
+                .all(|c| c.status == CheckStatus::Skip),
+            "{names:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[tokio::test]
     async fn run_check_command_pass_fail() {
         let d = tmpdir("checkcmd");
         let env = std::collections::HashMap::new();
