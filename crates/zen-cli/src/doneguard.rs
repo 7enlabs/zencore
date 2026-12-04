@@ -101,6 +101,12 @@ const TAIL_CHARS: usize = 3000;
 pub async fn run_check_command(label: &str, argv: &[String], cwd: &Path) -> (bool, String) {
     let mut c = tokio::process::Command::new(&argv[0]);
     c.args(&argv[1..]).current_dir(cwd);
+    // Issue #694: /done runs project test commands the model may have
+    // edited; strip provider keys from the inherited env so a test
+    // file cannot exfiltrate them.
+    for name in zen_core::all_api_key_env_names(None) {
+        c.env_remove(name);
+    }
     c.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -845,6 +851,24 @@ mod tests {
         );
         let (ok, detail) = run_check_command("t", &sh("no-such-command-xyz"), &d).await;
         assert!(!ok, "{detail}");
+    }
+
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn run_check_command_strips_provider_keys() {
+        // Issue #694: /done runs project test commands; provider
+        // keys in the inherited env must not reach them.
+        let mut lock = Some(crate::settings::env_lock());
+        let _guard = crate::settings::EnvGuard::set("ZEN_API_KEY", "sk-secret");
+        // Release the lock across the await (clippy::await_holding_lock);
+        // the EnvGuard keeps the var set while the command runs.
+        drop(lock.take());
+        let d = tmpdir("checkscrub");
+        let (ok, detail) = run_check_command("t", &sh("echo A=[$ZEN_API_KEY]"), &d).await;
+        let _lock = crate::settings::env_lock();
+        assert!(ok, "{detail}");
+        assert!(detail.contains("A=[]"), "{detail}");
+        assert!(!detail.contains("sk-secret"), "{detail}");
     }
 
     #[tokio::test]

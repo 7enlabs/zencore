@@ -4954,6 +4954,7 @@ dependencies = [
  "tokio",
  "uuid",
  "zen-core",
+ "zen-tools",
 ]
 
 [[package]]

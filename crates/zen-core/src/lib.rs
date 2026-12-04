@@ -1743,6 +1743,13 @@ pub fn all_api_key_env_names(api_key_env: Option<&str>) -> Vec<String> {
     names
 }
 
+/// Whether `name` may hold a provider API key (issue #694): the same
+/// set [`all_api_key_env_names`] returns, as a predicate for filtering
+/// an env map before it reaches an untrusted child process.
+pub fn is_api_key_env_name(name: &str, api_key_env: Option<&str>) -> bool {
+    all_api_key_env_names(api_key_env).iter().any(|n| n == name)
+}
+
 pub fn resolve_shell(preferred: &str) -> ShellSpec {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};

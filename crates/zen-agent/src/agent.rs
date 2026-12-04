@@ -1364,8 +1364,7 @@ impl Agent {
                             self.config.verify_reminder,
                             self.config.verify_command.as_deref(),
                             std::time::Duration::from_secs(self.config.verify_timeout_secs.max(1)),
-                            &self.ctx.cwd(),
-                            &self.ctx.env,
+                            &self.ctx,
                         )
                         .await;
                     match decision {
@@ -2149,8 +2148,7 @@ impl Agent {
         }
         let timeout =
             std::time::Duration::from_secs(self.config.verify_after_edit_timeout_secs.max(1));
-        let (passed, status, tail) =
-            finish::run_command(cmd, &self.ctx.cwd(), &self.ctx.env, timeout).await;
+        let (passed, status, tail) = finish::run_command(cmd, &self.ctx, timeout).await;
         if passed {
             return Some(None);
         }
