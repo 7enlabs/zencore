@@ -451,19 +451,57 @@ fn normalize_base_url(u: &str) -> String {
     u.trim().trim_end_matches('/').to_string()
 }
 
-fn resolve_base_url(cli: &Cli, settings_url: Option<&str>) -> String {
-    if let Some(u) = &cli.base_url {
-        return normalize_base_url(u);
+/// A remote `base_url` must use https: an `http://` URL would send
+/// the API key in plaintext. `http://` stays allowed for
+/// localhost/loopback only, so the mock/headless tests keep running
+/// against a local server (issue #700). Scheme-less values are left
+/// alone: they predate this check and fail later at the HTTP layer.
+fn check_base_url_scheme(u: &str) -> anyhow::Result<()> {
+    let Some(rest) = u.split_once("://") else {
+        return Ok(());
+    };
+    let (scheme, after) = rest;
+    if scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
     }
-    if let Ok(v) = std::env::var("ZEN_BASE_URL")
+    if !scheme.eq_ignore_ascii_case("http") {
+        anyhow::bail!("refusing insecure base URL '{u}': remote base URLs must use https");
+    }
+    let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .trim_end_matches('.')
+    .to_ascii_lowercase();
+    let loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host.starts_with("127.");
+    if loopback {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "refusing insecure base URL '{u}': remote base URLs must use https (http is allowed only for localhost/loopback)"
+    );
+}
+
+fn resolve_base_url(cli: &Cli, settings_url: Option<&str>) -> anyhow::Result<String> {
+    let url = if let Some(u) = &cli.base_url {
+        normalize_base_url(u)
+    } else if let Ok(v) = std::env::var("ZEN_BASE_URL")
         && !v.trim().is_empty()
     {
-        return normalize_base_url(&v);
-    }
-    settings_url
-        .filter(|s| !s.trim().is_empty())
-        .map(normalize_base_url)
-        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+        normalize_base_url(&v)
+    } else {
+        settings_url
+            .filter(|s| !s.trim().is_empty())
+            .map(normalize_base_url)
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+    };
+    check_base_url_scheme(&url)?;
+    Ok(url)
 }
 
 /// Route a catalog model to the provider that serves it: rewrite
@@ -874,7 +912,7 @@ pub fn resolve_config_with_home(
     } else {
         raw_model.clone()
     };
-    let mut base_url = resolve_base_url(cli, merged.base_url.as_deref());
+    let mut base_url = resolve_base_url(cli, merged.base_url.as_deref())?;
     if route_direct {
         let base_url_was_default = cli.base_url.is_none()
             && std::env::var("ZEN_BASE_URL")
@@ -1342,22 +1380,47 @@ mod tests {
     }
 
     #[test]
+    fn remote_http_base_url_is_refused() {
+        // Issue #700: an http:// base URL would send the API key in
+        // plaintext, so a remote one must be refused with a clear
+        // error; http stays allowed for localhost/loopback only.
+        let _env = env_lock();
+        let _env_guard = EnvGuard::remove("ZEN_BASE_URL");
+        let mut cli = base_cli();
+        cli.base_url = Some("http://example.com/v1".to_string());
+        let err = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap_err();
+        assert!(err.to_string().contains("https"), "{err}");
+        assert!(err.to_string().contains("http://example.com/v1"), "{err}");
+
+        // Loopback http still resolves: the mock/headless tests run
+        // against a local server.
+        let mut cli = base_cli();
+        cli.base_url = Some("http://127.0.0.1:8080/v1".to_string());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "http://127.0.0.1:8080/v1");
+        let mut cli = base_cli();
+        cli.base_url = Some("http://localhost:11434/v1".to_string());
+        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        assert_eq!(cfg.base_url, "http://localhost:11434/v1");
+    }
+
+    #[test]
     fn base_url_is_normalized_from_every_source() {
         let _env = env_lock();
         let mut cli = base_cli();
         cli.base_url = Some(" https://openrouter.ai/api/v1/ ".to_string());
         assert_eq!(
-            resolve_base_url(&cli, None),
+            resolve_base_url(&cli, None).unwrap(),
             crate::models::FREE_POOL_BASE_URL
         );
         let cli = base_cli();
         assert_eq!(
-            resolve_base_url(&cli, Some("https://openrouter.ai/api/v1//")),
+            resolve_base_url(&cli, Some("https://openrouter.ai/api/v1//")).unwrap(),
             crate::models::FREE_POOL_BASE_URL
         );
         let _env_guard = EnvGuard::set("ZEN_BASE_URL", "https://openrouter.ai/api/v1/");
         assert_eq!(
-            resolve_base_url(&cli, None),
+            resolve_base_url(&cli, None).unwrap(),
             crate::models::FREE_POOL_BASE_URL
         );
         // Provider recognition tolerates the same sloppiness, so
@@ -2523,11 +2586,13 @@ mod tests {
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.model = Some("ollama/qwen3-coder:30b".into());
-        cli.base_url = Some("http://gateway.internal:11434/v1".into());
+        // Loopback http: issue #700 refuses remote http base URLs,
+        // so this precedence test uses a local gateway address.
+        cli.base_url = Some("http://127.0.0.1:11434/v1".into());
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
         assert!(cfg.ollama);
         assert_eq!(cfg.model, "qwen3-coder:30b");
-        assert_eq!(cfg.base_url, "http://gateway.internal:11434/v1");
+        assert_eq!(cfg.base_url, "http://127.0.0.1:11434/v1");
     }
 
     #[test]
