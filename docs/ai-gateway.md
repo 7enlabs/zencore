@@ -37,7 +37,7 @@ Cloudflare plans**.
    For example, to route one service's traffic through the Gateway:
 
    ```bash
-   export ZENCORE_BASE_URL="https://gateway.ai.cloudflare.com/v1/abc123/zen/openai"
+   export ZEN_BASE_URL="https://gateway.ai.cloudflare.com/v1/abc123/zen/openai"
    # or a per-service env override
    ```
 
