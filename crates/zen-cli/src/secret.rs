@@ -325,15 +325,18 @@ pub fn run_secret(
         }
         SecretSubcommand::Rotate { name, by, reason } => {
             let identity = require_identity(&store, by)?;
-            let req =
+            // Issue #699: one replacement request per live issuance.
+            let reqs =
                 rotate_secret_signed(&store, name, &identity, reason, now).map_err(map_err)?;
             if !quiet {
                 match format {
                     OutputFormat::Json | OutputFormat::StreamJson => {
-                        print_json(&serde_json::to_value(&req)?, raw)?
+                        print_json(&serde_json::to_value(&reqs)?, raw)?
                     }
                     OutputFormat::Text => {
-                        println!("rotation {}", render_request_text(&req));
+                        for req in &reqs {
+                            println!("rotation {}", render_request_text(req));
+                        }
                     }
                 }
             }

@@ -2393,31 +2393,34 @@ fn revoke_secret_inner(
     Ok(req)
 }
 
-/// Start a rotation (design section 4.7): a new request linked to the
-/// old one by `rotates`, and the old issuance stays live only until
-/// the end of the rotation grace period (D2, 24 hours), after which
-/// the check refuses it. The new value is issued under the new request
-/// once it is approved and issued; this function files the request,
-/// it does not place a value.
+/// Start a rotation (design section 4.7): one new request per live
+/// issuance, each linked to its old issuance by `rotates`, and every
+/// old issuance stays live only until the end of the rotation grace
+/// period (D2, 24 hours), after which the check refuses it. Issue
+/// #699: rotating only the latest issuance left the other seats on
+/// the old value past grace, so a compromised key was never actually
+/// revoked - every live issuance rotates. The new values are issued
+/// under the new requests once they are approved and issued; this
+/// function files the requests, it does not place values.
 pub fn rotate_secret(
     store: &SecretStore,
     name: &str,
     by: &str,
     reason: &str,
     now: DateTime<Utc>,
-) -> SecretResult<SecretRequest> {
+) -> SecretResult<Vec<SecretRequest>> {
     rotate_secret_inner(store, name, by, reason, now, None)
 }
 
-/// Signed rotate (issue #695): the signature covers the old
-/// request id and lands on the old record.
+/// Signed rotate (issue #695): each signature covers its old
+/// request id and lands on that old record.
 pub fn rotate_secret_signed(
     store: &SecretStore,
     name: &str,
     identity: &SeatIdentity,
     reason: &str,
     now: DateTime<Utc>,
-) -> SecretResult<SecretRequest> {
+) -> SecretResult<Vec<SecretRequest>> {
     rotate_secret_inner(store, name, &identity.seat, reason, now, Some(identity))
 }
 
@@ -2428,7 +2431,7 @@ fn rotate_secret_inner(
     reason: &str,
     now: DateTime<Utc>,
     signer: Option<&SeatIdentity>,
-) -> SecretResult<SecretRequest> {
+) -> SecretResult<Vec<SecretRequest>> {
     let _lock = lock_store(store)?;
     let registry = load_registry(store)?;
     let Some(entry) = registry.iter().find(|e| e.name == name).cloned() else {
@@ -2448,8 +2451,10 @@ fn rotate_secret_inner(
         )));
     }
     refuse_shaped("reason", reason)?;
-    let requests = load_requests(store)?;
-    let Some(old) = requests
+    let mut requests = load_requests(store)?;
+    // Issue #699: every live issuance rotates, not just the latest
+    // one. Oldest first, so the replacement order is deterministic.
+    let mut live: Vec<SecretRequest> = requests
         .iter()
         .filter(|r| r.name == name)
         .filter(|r| {
@@ -2458,69 +2463,79 @@ fn rotate_secret_inner(
                 RequestState::Issued | RequestState::Active
             )
         })
-        .max_by_key(|r| r.requested_at.clone())
         .cloned()
-    else {
+        .collect();
+    if live.is_empty() {
         return Err(SecretError::conflict(format!(
             "secret '{name}' has no live issuance to rotate"
         )));
-    };
-    let mut old = old;
-    old.grace_until = Some(rfc3339(now + Duration::hours(ROTATION_GRACE_HOURS)));
-    let new_request_id = next_request_id(&requests, now);
-    if let Some(identity) = signer {
-        let hash = request_content_hash(&old, &new_request_id);
-        old.signatures.push(identity.sign_act(
-            "rotate",
-            &old.request_id.clone(),
-            &rfc3339(now),
-            &hash,
-        ));
     }
-    append_request(store, &old)?;
-    audit(
-        store,
-        &old,
-        by,
-        &format!(
-            "rotation started; grace until {}",
-            old.grace_until.as_deref().unwrap_or("?")
-        ),
-        now,
-    )?;
-    // The new request carries the same cap as a fresh request: a
+    live.sort_by(|a, b| {
+        a.requested_at
+            .cmp(&b.requested_at)
+            .then_with(|| a.request_id.cmp(&b.request_id))
+    });
+    // The new requests carry the same cap as fresh requests: a
     // broker grant rotated here lives at most 24 hours (D2, F1).
     let until = max_until(&entry, false, now)?;
-    let new_req = SecretRequest {
-        v: 1,
-        request_id: new_request_id,
-        name: name.to_string(),
-        class: entry.class,
-        seat: old.seat.clone(),
-        task_id: old.task_id.clone(),
-        purpose: format!("rotation of {}", old.request_id),
-        scope: old.scope.clone(),
-        until: rfc3339(until),
-        state: RequestState::Requested,
-        requested_at: rfc3339(now),
-        requested_by: by.to_string(),
-        decided_by: None,
-        decided_at: None,
-        evidence: None,
-        deny_reason: None,
-        one_shot: false,
-        broker_action: old.broker_action.clone(),
-        issued_by: None,
-        issued_at: None,
-        vault_entry: None,
-        rotates: Some(old.request_id.clone()),
-        grace_until: None,
-        consumed_at: None,
-        signatures: Vec::new(),
-    };
-    append_request(store, &new_req)?;
-    audit(store, &new_req, by, reason, now)?;
-    Ok(new_req)
+    let grace = rfc3339(now + Duration::hours(ROTATION_GRACE_HOURS));
+    let mut new_reqs = Vec::new();
+    for mut old in live {
+        old.grace_until = Some(grace.clone());
+        let new_request_id = next_request_id(&requests, now);
+        if let Some(identity) = signer {
+            let hash = request_content_hash(&old, &new_request_id);
+            old.signatures.push(identity.sign_act(
+                "rotate",
+                &old.request_id.clone(),
+                &rfc3339(now),
+                &hash,
+            ));
+        }
+        append_request(store, &old)?;
+        audit(
+            store,
+            &old,
+            by,
+            &format!(
+                "rotation started; grace until {}",
+                old.grace_until.as_deref().unwrap_or("?")
+            ),
+            now,
+        )?;
+        let new_req = SecretRequest {
+            v: 1,
+            request_id: new_request_id,
+            name: name.to_string(),
+            class: entry.class,
+            seat: old.seat.clone(),
+            task_id: old.task_id.clone(),
+            purpose: format!("rotation of {}", old.request_id),
+            scope: old.scope.clone(),
+            until: rfc3339(until),
+            state: RequestState::Requested,
+            requested_at: rfc3339(now),
+            requested_by: by.to_string(),
+            decided_by: None,
+            decided_at: None,
+            evidence: None,
+            deny_reason: None,
+            one_shot: false,
+            broker_action: old.broker_action.clone(),
+            issued_by: None,
+            issued_at: None,
+            vault_entry: None,
+            rotates: Some(old.request_id.clone()),
+            grace_until: None,
+            consumed_at: None,
+            signatures: Vec::new(),
+        };
+        append_request(store, &new_req)?;
+        audit(store, &new_req, by, reason, now)?;
+        requests.push(new_req.clone());
+        new_reqs.push(new_req);
+    }
+    Ok(new_reqs)
 }
 
 /// The check that gates a use of an issued secret (design section 5.1).
@@ -3409,7 +3424,9 @@ mod tests {
         let to_rotate = request_model_key(&store, "zd-developer", now + Duration::days(7), false);
         approve_signed(&store, &to_rotate.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
         let issued = issue_signed(&store, &to_rotate.request_id, OPERATOR_ISSUER, now).unwrap();
-        rotate_secret_signed(&store, "MODEL_API_KEY", &leader, "routine", now).unwrap();
+        let rotated =
+            rotate_secret_signed(&store, "MODEL_API_KEY", &leader, "routine", now).unwrap();
+        assert_eq!(rotated.len(), 1);
 
         let findings = verify_signatures(&store).unwrap();
         assert_eq!(
@@ -4352,6 +4369,8 @@ mod tests {
         // The owner rotates; the new broker grant lives at most 24
         // hours, not the registry default (F1, via rotate_secret).
         let rotated = rotate_secret(&store, "ZEN_PERSONAL_LOGIN", "zen", "routine", now).unwrap();
+        assert_eq!(rotated.len(), 1);
+        let rotated = &rotated[0];
         assert_eq!(rotated.until, rfc3339(now + Duration::hours(24)));
         assert_eq!(rotated.broker_action.as_deref(), Some("read inbox"));
         assert_eq!(rotated.rotates.as_deref(), Some(req.request_id.as_str()));
@@ -4984,6 +5003,8 @@ mod tests {
         assert_eq!(err.code(), exit_code::FORBIDDEN);
         let rotated =
             rotate_secret(&store, "MODEL_API_KEY", LEADER_APPROVER, "routine", now).unwrap();
+        assert_eq!(rotated.len(), 1);
+        let rotated = &rotated[0];
         assert_eq!(rotated.rotates.as_deref(), Some(issued.request_id.as_str()));
         assert_eq!(rotated.state, RequestState::Requested);
         assert!(rotated.purpose.contains(&issued.request_id));
@@ -5002,6 +5023,88 @@ mod tests {
         approve_signed(&store, &rotated.request_id, LEADER_APPROVER, "tin 1", after).unwrap();
         let new_issued = issue_signed(&store, &rotated.request_id, OPERATOR_ISSUER, after).unwrap();
         assert_eq!(new_issued.state, RequestState::Issued);
+    }
+
+    #[test]
+    fn rotation_rotates_every_live_issuance_not_just_the_latest() {
+        // Issue #699: when a secret is issued to several seats,
+        // rotating it must rotate every live issuance. Rotating only
+        // the latest leaves the other seats on the old value past
+        // grace, so a compromised key is never actually revoked.
+        let (_dir, store) = temp_store("rotate-all");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let first = request_model_key(&store, "zd-developer", now + Duration::days(7), false);
+        approve_signed(&store, &first.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        let first_issued = issue_signed(&store, &first.request_id, OPERATOR_ISSUER, now).unwrap();
+        let second = request_model_key(&store, "sd-developer", now + Duration::days(7), false);
+        approve_signed(&store, &second.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        let second_issued = issue_signed(&store, &second.request_id, OPERATOR_ISSUER, now).unwrap();
+
+        let rotated =
+            rotate_secret(&store, "MODEL_API_KEY", LEADER_APPROVER, "routine", now).unwrap();
+        assert_eq!(rotated.len(), 2, "one replacement per live issuance");
+        for issued in [&first_issued, &second_issued] {
+            assert!(
+                rotated
+                    .iter()
+                    .any(|r| r.rotates.as_deref() == Some(issued.request_id.as_str())
+                        && r.seat == issued.seat),
+                "returned replacements miss issuance {} (seat {})",
+                issued.request_id,
+                issued.seat
+            );
+        }
+
+        // Both old issuances carry the rotation grace...
+        for issued in [&first_issued, &second_issued] {
+            let old = load_request(&store, &issued.request_id).unwrap();
+            assert!(
+                old.grace_until.is_some(),
+                "issuance {} for seat {} got no rotation grace",
+                issued.request_id,
+                issued.seat
+            );
+        }
+        // ...and after grace both old values are dead.
+        let after = now + Duration::hours(25);
+        for (issued, seat) in [
+            (&first_issued, "zd-developer"),
+            (&second_issued, "sd-developer"),
+        ] {
+            let old = load_request(&store, &issued.request_id).unwrap();
+            assert_eq!(
+                effective_state(&old, after, false),
+                RequestState::Rotated,
+                "seat {seat} issuance must be rotated after grace"
+            );
+            let check = check_use(&store, &issued.request_id, seat, after).unwrap();
+            assert!(
+                !check.allowed,
+                "seat {seat} old value still usable: {check:?}"
+            );
+            assert!(check.reason.contains("rotated"), "{}", check.reason);
+        }
+        // One replacement request per holding seat, linked by rotates.
+        let requests = load_requests(&store).unwrap();
+        let replacements: Vec<&SecretRequest> =
+            requests.iter().filter(|r| r.rotates.is_some()).collect();
+        assert_eq!(
+            replacements.len(),
+            2,
+            "expected one rotation request per live issuance: {replacements:?}"
+        );
+        for issued in [&first_issued, &second_issued] {
+            assert!(
+                replacements
+                    .iter()
+                    .any(|r| r.rotates.as_deref() == Some(issued.request_id.as_str())
+                        && r.seat == issued.seat),
+                "no replacement request for issuance {} (seat {})",
+                issued.request_id,
+                issued.seat
+            );
+        }
     }
 
     #[test]
