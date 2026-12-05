@@ -521,31 +521,83 @@ struct StoreLock {
     _file: std::fs::File,
 }
 
+/// Create `dir` (the DS-7 store directory) and restrict it to the
+/// owner on Unix (issue #703): the default 0755 lets other local
+/// users list the store. The chmod runs on every call, so a
+/// pre-existing wider directory is repaired too.
+fn ensure_store_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Restrict an existing store file to the owner on Unix (issue #703).
+/// Runs after the open, so a pre-existing wider file is repaired on
+/// the next write.
+#[cfg(unix)]
+fn restrict_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+/// Write `text` to `path` with owner-only permissions on Unix
+/// (issue #703): created with mode 0o600, then chmodded, so a
+/// pre-existing wider file is repaired too.
+fn write_store_file(path: &Path, text: &str) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(text.as_bytes())?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, text)
+    }
+}
+
 /// Acquire the store lock, waiting a bounded time. One CLI invocation
 /// holds it only for a single short operation, so 10 seconds is ample;
 /// waiting forever would hang the CLI behind a stuck peer.
 fn lock_store(store: &SecretStore) -> SecretResult<StoreLock> {
     use fs2::FileExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
     let lock_path = store.dir.join(LOCK_FILE);
-    std::fs::create_dir_all(&store.dir).map_err(|e| {
+    ensure_store_dir(&store.dir).map_err(|e| {
         SecretError::new(
             exit_code::GENERAL,
             format!("cannot create {}: {e}", store.dir.display()),
         )
     })?;
-    let file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        // The file only carries the flock; its content is never read
-        // or written, so it must not be truncated on open.
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| {
-            SecretError::new(
-                exit_code::GENERAL,
-                format!("cannot open {}: {e}", lock_path.display()),
-            )
-        })?;
+    let mut lock_options = OpenOptions::new();
+    lock_options.create(true).write(true).truncate(false);
+    // Issue #703: the lock file lives in the store, so it is
+    // owner-only like every other store file. The file only carries
+    // the flock; its content is never read or written, so it must not
+    // be truncated on open.
+    #[cfg(unix)]
+    lock_options.mode(0o600);
+    let file = lock_options.open(&lock_path).map_err(|e| {
+        SecretError::new(
+            exit_code::GENERAL,
+            format!("cannot open {}: {e}", lock_path.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    restrict_file(&lock_path).map_err(io_err)?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match file.try_lock_exclusive() {
@@ -710,23 +762,28 @@ fn refuse_shaped_opt(field: &str, value: Option<&str>) -> SecretResult<()> {
 
 fn append_line(path: &Path, line: &str) -> SecretResult<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        ensure_store_dir(parent).map_err(|e| {
             SecretError::new(
                 exit_code::GENERAL,
                 format!("cannot create {}: {e}", parent.display()),
             )
         })?;
     }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|e| {
-            SecretError::new(
-                exit_code::GENERAL,
-                format!("cannot open {}: {e}", path.display()),
-            )
-        })?;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut append_options = OpenOptions::new();
+    append_options.create(true).append(true);
+    // Issue #703: store files are owner-only.
+    #[cfg(unix)]
+    append_options.mode(0o600);
+    let mut file = append_options.open(path).map_err(|e| {
+        SecretError::new(
+            exit_code::GENERAL,
+            format!("cannot open {}: {e}", path.display()),
+        )
+    })?;
+    #[cfg(unix)]
+    restrict_file(path).map_err(io_err)?;
     writeln!(file, "{line}").map_err(|e| {
         SecretError::new(
             exit_code::GENERAL,
@@ -742,7 +799,7 @@ fn append_line(path: &Path, line: &str) -> SecretResult<()> {
 fn write_registry(store: &SecretStore, entries: &[RegistryEntry]) -> SecretResult<()> {
     let path = store.registry_path();
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
+        ensure_store_dir(parent).map_err(|e| {
             SecretError::new(
                 exit_code::GENERAL,
                 format!("cannot create {}: {e}", parent.display()),
@@ -761,7 +818,7 @@ fn write_registry(store: &SecretStore, entries: &[RegistryEntry]) -> SecretResul
         text.push('\n');
     }
     let tmp = path.with_extension("jsonl.tmp");
-    if let Err(e) = std::fs::write(&tmp, &text) {
+    if let Err(e) = write_store_file(&tmp, &text) {
         return Err(SecretError::new(
             exit_code::GENERAL,
             format!("cannot write {}: {e}", tmp.display()),
@@ -1060,7 +1117,7 @@ pub fn init_identity(store: &SecretStore, seat: &str) -> SecretResult<SeatIdenti
         secret_key: hex_encode(&seed),
         public_key: identity.public_key_hex(),
     };
-    std::fs::create_dir_all(&store.dir).map_err(io_err)?;
+    ensure_store_dir(&store.dir).map_err(io_err)?;
     write_private_file(
         &path,
         &serde_json::to_string_pretty(&file).map_err(json_err)?,
@@ -1159,10 +1216,10 @@ pub fn register_approver(
         )));
     }
     keys.insert(seat.to_string(), public_key_hex.to_string());
-    std::fs::create_dir_all(&store.dir).map_err(io_err)?;
-    std::fs::write(
-        store.approvers_path(),
-        serde_json::to_string_pretty(&keys).map_err(json_err)?,
+    ensure_store_dir(&store.dir).map_err(io_err)?;
+    write_store_file(
+        &store.approvers_path(),
+        &serde_json::to_string_pretty(&keys).map_err(json_err)?,
     )
     .map_err(io_err)?;
     Ok(keys)
@@ -4181,6 +4238,50 @@ mod tests {
             RequestState::Approved,
             "a live Approved request must stay Approved"
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn store_files_and_dir_are_owner_only() {
+        // Issue #703: every file the DS-7 store writes, and the store
+        // directory itself, must be owner-only (0600 / 0700), never
+        // the umask default 0644 / 0755 other local users can read.
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, store) = temp_store("owner-only");
+        let now = fixed_now();
+        // A pre-existing wider file is repaired on the next write,
+        // not just fresh files created owner-only.
+        let pre = store.requests_path();
+        std::fs::create_dir_all(&store.dir).unwrap();
+        std::fs::write(&pre, "").unwrap();
+        std::fs::set_permissions(&pre, std::fs::Permissions::from_mode(0o644)).unwrap();
+        init_identity(&store, "zd-developer").unwrap();
+        register_model_key(&store, now);
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(&store, &req.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        issue_signed(&store, &req.request_id, OPERATOR_ISSUER, now).unwrap();
+        for path in [
+            store.registry_path(),
+            store.requests_path(),
+            store.audit_path(),
+            store.approvers_path(),
+            store.identity_path(),
+            store.dir.join(LOCK_FILE),
+        ] {
+            let mode = std::fs::metadata(&path)
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "{} has mode {mode:o}, want 600",
+                path.display()
+            );
+        }
+        let dir_mode = std::fs::metadata(&store.dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "store dir has mode {dir_mode:o}, want 700");
     }
 
     #[test]
