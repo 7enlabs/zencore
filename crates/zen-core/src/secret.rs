@@ -620,6 +620,14 @@ pub fn valid_secret_name(name: &str) -> bool {
 /// token-shaped value is refused, with the pattern named, not the
 /// value. Returns the pattern name when `text` carries one.
 pub fn secret_shaped_pattern(text: &str) -> Option<&'static str> {
+    // Issue #706: the literal `<redacted>` placeholder is a value
+    // that was already scrubbed once. Recording it as a reason or
+    // evidence hides what was there and teaches the next reader that
+    // the placeholder is data, so it is refused like any other
+    // secret-shaped value.
+    if text.contains("<redacted>") {
+        return Some("redacted-placeholder");
+    }
     let bytes = text.as_bytes();
     // A 40-character hex string.
     let mut run = 0usize;
@@ -3918,6 +3926,40 @@ mod tests {
             assert!(secret_shaped_pattern(&req.purpose).is_none());
             assert!(secret_shaped_pattern(&req.scope).is_none());
         }
+    }
+
+    #[test]
+    fn redacted_placeholder_is_refused() {
+        // Issue #706: the literal `<redacted>` placeholder must be
+        // refused like any other secret-shaped value. Recording it as
+        // a reason or evidence hides what was there and teaches the
+        // next reader that the placeholder is data.
+        assert_eq!(
+            secret_shaped_pattern("the key is <redacted>"),
+            Some("redacted-placeholder")
+        );
+        assert!(secret_shaped_pattern("a plain reason").is_none());
+        let err = refuse_shaped("reason", "was <redacted>").unwrap_err();
+        assert_eq!(err.code(), exit_code::VALIDATION);
+        assert!(err.to_string().contains("redacted-placeholder"), "{err}");
+        // And through an entry point: a withdraw reason of
+        // `<redacted>` is refused and the request stays requested.
+        let (_dir, store) = temp_store("redacted-placeholder");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let req = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        let err = withdraw_secret(
+            &store,
+            &req.request_id,
+            "zd-developer",
+            "was <redacted>",
+            now,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), exit_code::VALIDATION);
+        assert!(err.to_string().contains("redacted-placeholder"), "{err}");
+        let stored = load_request(&store, &req.request_id).unwrap();
+        assert_eq!(stored.state, RequestState::Requested);
     }
 
     #[test]
