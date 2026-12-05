@@ -35,7 +35,9 @@
 //!   surface is `zen secret` with the subcommands `request`, `list`,
 //!   `approve`, `deny`, `issue`, `revoke`, `rotate`, `status`, plus
 //!   `register` and `deregister` (Leader only, review 5817478591, Q1)
-//!   and `withdraw` (follow-up F1).
+//!   and `withdraw` (follow-up F1). `use` records a real use of an
+//!   issuance (issue #704) and `check` probes whether a use would be
+//!   allowed without recording one.
 //! - D6 expiry needs a restart/reload: the check alone refuses after
 //!   the `until`, and the runtime must drop the value at its next
 //!   start. This module records the expiry and refuses the check; it
@@ -426,7 +428,7 @@ pub struct AuditEntry {
 /// The outcome of the check that gates a use of an issued secret.
 /// The check re-reads the files every time: no cache, no delay, so a
 /// revocation is immediate.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckOutcome {
     pub allowed: bool,
     /// The reason, always named: the expiry, the revocation, the
@@ -435,7 +437,7 @@ pub struct CheckOutcome {
 }
 
 /// The outcome of recording a real use of an issued secret.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UseOutcome {
     /// True when this use consumed the issuance (one-shot only).
     pub consumed: bool,
@@ -1378,6 +1380,15 @@ fn audit(
     reason: &str,
     now: DateTime<Utc>,
 ) -> SecretResult<()> {
+    // Issue #704: the audit log is output too. The entry points
+    // redact their inputs before signing, so this is defence in
+    // depth for the log writer itself: a value pasted into a reason
+    // or evidence is logged as [secret:NAME], never verbatim.
+    let reason = redact_env_secrets(store, &[&req.name], reason);
+    let evidence = req
+        .evidence
+        .as_deref()
+        .map(|e| redact_env_secrets(store, &[&req.name], e));
     append_audit(
         store,
         &AuditEntry {
@@ -1388,8 +1399,8 @@ fn audit(
             seat: req.seat.clone(),
             state: req.state,
             actor: actor.to_string(),
-            reason: reason.to_string(),
-            evidence: req.evidence.clone(),
+            reason,
+            evidence,
         },
     )
 }
@@ -1567,6 +1578,11 @@ fn register_secret_inner(
 ) -> SecretResult<RegistryEntry> {
     let _lock = lock_store(store)?;
     validate_register_input(store, &input)?;
+    // Issue #704: after the shaped check inside validation (a shaped
+    // value is refused outright) and before the entry is built and
+    // signed, so an unshaped pasted value never reaches the registry.
+    let mut input = input;
+    input.reason = redact_env_secrets(store, &[&input.name], &input.reason);
     let mut entry = build_registry_entry(&input, now);
     if let Some(identity) = signer {
         let hash = registry_content_hash(&entry);
@@ -1611,7 +1627,10 @@ pub fn preview_register_secret(
     now: DateTime<Utc>,
 ) -> SecretResult<(RegistryEntry, Option<RegistryEntry>)> {
     validate_register_input(store, input)?;
-    let entry = build_registry_entry(input, now);
+    let mut entry = build_registry_entry(input, now);
+    // Issue #704: a --dry-run preview prints the entry, so it must
+    // not echo a pasted value back either.
+    entry.reason = redact_env_secrets(store, &[&entry.name], &entry.reason);
     let existing = load_registry(store)?
         .into_iter()
         .find(|e| e.name == entry.name);
@@ -1671,13 +1690,16 @@ fn deregister_secret_inner(
         )));
     }
     refuse_shaped("reason", reason)?;
+    // Issue #704: redact before the hash and the stored reason, so an
+    // unshaped pasted value never reaches the registry.
+    let reason = redact_env_secrets(store, &[name], reason);
     let mut updated = entry.clone();
     updated.deregistered = true;
     updated.registered_by = by.to_string();
     updated.registered_at = rfc3339(now);
-    updated.reason = reason.to_string();
+    updated.reason = reason.clone();
     if let Some(identity) = signer {
-        let hash = deregister_content_hash(&entry, by, reason);
+        let hash = deregister_content_hash(&entry, by, &reason);
         updated
             .signatures
             .push(identity.sign_act("deregister", name, &rfc3339(now), &hash));
@@ -1861,6 +1883,12 @@ pub fn request_secret(
     refuse_shaped("scope", &input.scope)?;
     refuse_shaped_opt("broker_action", input.broker_action.as_deref())?;
     refuse_shaped_opt("task_id", input.task_id.as_deref())?;
+    // Issue #704: after the shaped check (a shaped value is refused
+    // outright) and before storage, so an unshaped pasted value never
+    // reaches the requests file.
+    let mut input = input;
+    input.purpose = redact_env_secrets(store, &[&input.name], &input.purpose);
+    input.scope = redact_env_secrets(store, &[&input.name], &input.scope);
     let requests = load_requests(store)?;
     let req = SecretRequest {
         v: 1,
@@ -2001,15 +2029,19 @@ fn approve_secret_inner(
 ) -> SecretResult<SecretRequest> {
     let _lock = lock_store(store)?;
     let mut req = validate_approve(store, request_id, by, evidence, now)?;
+    // Issue #704: redact after validation (a shaped value is refused
+    // there) and before the hash, so an unshaped pasted value never
+    // reaches the requests file.
+    let evidence = redact_env_secrets(store, &[&req.name], evidence);
     if let Some(identity) = signer {
-        let hash = request_content_hash(&req, evidence);
+        let hash = request_content_hash(&req, &evidence);
         req.signatures
             .push(identity.sign_act("approve", request_id, &rfc3339(now), &hash));
     }
     req.state = RequestState::Approved;
     req.decided_by = Some(by.to_string());
     req.decided_at = Some(rfc3339(now));
-    req.evidence = Some(evidence.to_string());
+    req.evidence = Some(evidence);
     append_request(store, &req)?;
     audit(store, &req, by, "request approved", now)?;
     Ok(req)
@@ -2026,10 +2058,13 @@ pub fn preview_approve_secret(
     now: DateTime<Utc>,
 ) -> SecretResult<SecretRequest> {
     let mut req = validate_approve(store, request_id, by, evidence, now)?;
+    // Issue #704: a --dry-run preview prints the record, so it must
+    // not echo a pasted value back either.
+    let evidence = redact_env_secrets(store, &[&req.name], evidence);
     req.state = RequestState::Approved;
     req.decided_by = Some(by.to_string());
     req.decided_at = Some(rfc3339(now));
-    req.evidence = Some(evidence.to_string());
+    req.evidence = Some(evidence);
     Ok(req)
 }
 
@@ -2091,17 +2126,20 @@ fn deny_secret_inner(
         )));
     }
     refuse_shaped("reason", reason)?;
+    // Issue #704: redact after the shaped check and before the hash,
+    // so an unshaped pasted value never reaches the requests file.
+    let reason = redact_env_secrets(store, &[&req.name], reason);
     if let Some(identity) = signer {
-        let hash = request_content_hash(&req, reason);
+        let hash = request_content_hash(&req, &reason);
         req.signatures
             .push(identity.sign_act("deny", request_id, &rfc3339(now), &hash));
     }
     req.state = RequestState::Denied;
     req.decided_by = Some(by.to_string());
     req.decided_at = Some(rfc3339(now));
-    req.deny_reason = Some(reason.to_string());
+    req.deny_reason = Some(reason.clone());
     append_request(store, &req)?;
-    audit(store, &req, by, reason, now)?;
+    audit(store, &req, by, &reason, now)?;
     Ok(req)
 }
 
@@ -2168,15 +2206,18 @@ fn withdraw_secret_inner(
         )));
     }
     refuse_shaped("reason", reason)?;
+    // Issue #704: redact after the shaped check and before the hash,
+    // so an unshaped pasted value never reaches the requests file.
+    let reason = redact_env_secrets(store, &[&req.name], reason);
     if let Some(identity) = signer {
-        let hash = request_content_hash(&req, reason);
+        let hash = request_content_hash(&req, &reason);
         req.signatures
             .push(identity.sign_act("withdraw", request_id, &rfc3339(now), &hash));
     }
     req.state = RequestState::Withdrawn;
-    req.deny_reason = Some(reason.to_string());
+    req.deny_reason = Some(reason.clone());
     append_request(store, &req)?;
-    audit(store, &req, by, reason, now)?;
+    audit(store, &req, by, &reason, now)?;
     Ok(req)
 }
 
@@ -2381,15 +2422,18 @@ fn revoke_secret_inner(
         )));
     }
     refuse_shaped("reason", reason)?;
+    // Issue #704: redact after the shaped check and before the hash,
+    // so an unshaped pasted value never reaches the requests file.
+    let reason = redact_env_secrets(store, &[&req.name], reason);
     if let Some(identity) = signer {
-        let hash = request_content_hash(&req, reason);
+        let hash = request_content_hash(&req, &reason);
         req.signatures
             .push(identity.sign_act("revoke", request_id, &rfc3339(now), &hash));
     }
     req.state = RequestState::Revoked;
-    req.deny_reason = Some(reason.to_string());
+    req.deny_reason = Some(reason.clone());
     append_request(store, &req)?;
-    audit(store, &req, by, reason, now)?;
+    audit(store, &req, by, &reason, now)?;
     Ok(req)
 }
 
@@ -2839,6 +2883,40 @@ pub fn redact_text(text: &str, pairs: &[(&str, &str)]) -> String {
     out
 }
 
+/// (name, value) pairs for secrets whose values are present in this
+/// process's environment (issue #704). D3 places the value in the
+/// seat's runtime environment under the secret's own name, so the env
+/// var named `<NAME>` holds the value for secret `<NAME>`. Best
+/// effort: a name that cannot be read is skipped, never an error, so
+/// a missing registry never blocks a write.
+fn env_secret_pairs(store: &SecretStore, names: &[&str]) -> Vec<(String, String)> {
+    let mut all: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+    if let Ok(registry) = load_registry(store) {
+        for entry in registry {
+            if !all.contains(&entry.name) {
+                all.push(entry.name);
+            }
+        }
+    }
+    all.into_iter()
+        .filter_map(|name| std::env::var(&name).ok().map(|value| (name, value)))
+        .collect()
+}
+
+/// Redact any secret values present in this process's environment
+/// from actor-supplied free text, before it is stored or signed
+/// (issue #704). A value pasted into a purpose, scope, reason or
+/// evidence is stored as `[secret:NAME]`; text without a value is
+/// returned unchanged.
+fn redact_env_secrets(store: &SecretStore, names: &[&str], text: &str) -> String {
+    let pairs = env_secret_pairs(store, names);
+    let refs: Vec<(&str, &str)> = pairs
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    redact_text(text, &refs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2849,6 +2927,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         (dir.clone(), SecretStore::new(dir.join(".zen")))
+    }
+
+    /// Set an env var for the duration of a test, restoring the
+    /// previous value (or removing it) on drop. Tests run in
+    /// parallel, so the value must be distinctive: no other test's
+    /// text may contain it, and redaction is a no-op for any text
+    /// that does not.
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<String>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prev = std::env::var(key).ok();
+            // SAFETY: see the struct doc; the value is distinctive.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            // SAFETY: same as set.
+            unsafe {
+                match &self.prev {
+                    Some(v) => std::env::set_var(self.key, v),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
     }
 
     fn fixed_now() -> DateTime<Utc> {
@@ -4016,6 +4125,79 @@ mod tests {
         );
         // A short value inside an ordinary word is left alone.
         assert_eq!(redact_text("ashort1x word", &pairs), "ashort1x word");
+    }
+
+    #[test]
+    fn env_secret_pairs_never_returns_a_duplicate_name() {
+        // Issue #704, mutant kill: a name already in `names` must not
+        // be pushed again from the registry. Dropping the `!` in
+        // `if !all.contains(&entry.name)` duplicates the name, so the
+        // pair list carries the same secret twice.
+        let (_dir, store) = temp_store("env-pairs-no-dup");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let _guard = EnvVarGuard::set("MODEL_API_KEY", "test-value-alpha-1234");
+        let pairs = env_secret_pairs(&store, &["MODEL_API_KEY"]);
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].0, "MODEL_API_KEY");
+        assert_eq!(pairs[0].1, "test-value-alpha-1234");
+    }
+
+    #[test]
+    fn pasted_value_in_free_text_never_reaches_store_files() {
+        // Issue #704: redact_text is wired into the audit log and the
+        // free-text inputs, so a secret value pasted into a purpose or
+        // a reason is stored as [secret:NAME], never verbatim. The
+        // value is deliberately NOT shaped (no sk- prefix, no 40-hex
+        // run): refuse_shaped lets it through, so only the redaction
+        // wiring can catch it. Obviously fake value, never a real key.
+        let value = "test-value-alpha-1234";
+        let _env = EnvVarGuard::set("MODEL_API_KEY", value);
+        let (_dir, store) = temp_store("redact-wiring");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let req = request_secret(
+            &store,
+            RequestInput {
+                name: "MODEL_API_KEY".to_string(),
+                seat: "zd-developer".to_string(),
+                task_id: Some("DS-7".to_string()),
+                purpose: format!("verify with {value}"),
+                scope: "task:DS-7".to_string(),
+                until: rfc3339(now + Duration::days(1)),
+                one_shot: false,
+                broker_action: None,
+            },
+            now,
+        )
+        .unwrap();
+        let leader = test_identity(LEADER_APPROVER);
+        deny_secret_signed(
+            &store,
+            &req.request_id,
+            &leader,
+            &format!("no longer needed, key was {value}"),
+            now,
+        )
+        .unwrap();
+        for path in [store.requests_path(), store.audit_path()] {
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains(value), "{} leaks the value", path.display());
+            assert!(text.contains("[secret:MODEL_API_KEY]"), "{text}");
+        }
+        // The deny signature still matches the stored record:
+        // redaction happened before signing, so the stored (redacted)
+        // record is what was signed. The deny shows UnknownSigner
+        // here (this store never registers approver keys) and the
+        // register shows Unsigned (register_model_key is unsigned);
+        // what must never appear is Invalid.
+        let findings = verify_signatures(&store).unwrap();
+        assert!(
+            findings
+                .iter()
+                .all(|f| f.status != SignatureStatus::Invalid),
+            "{findings:?}"
+        );
     }
 
     #[test]
