@@ -1404,13 +1404,16 @@ pub fn effective_state(
     now: DateTime<Utc>,
     deregistered: bool,
 ) -> RequestState {
-    let until = parse_time(&req.until).unwrap_or(now);
+    // Issue #702: an unparseable until must fail closed. It used to
+    // fall back to `now`, so `now > until` was false and the request
+    // never expired. Treat it as expired instead.
+    let expired = parse_time(&req.until).map_or(true, |until| now > until);
     match req.state {
-        RequestState::Requested | RequestState::Approved if now > until => RequestState::Expired,
+        RequestState::Requested | RequestState::Approved if expired => RequestState::Expired,
         RequestState::Issued | RequestState::Active => {
             if deregistered {
                 RequestState::Revoked
-            } else if now > until {
+            } else if expired {
                 RequestState::Expired
             } else if let Some(grace) = req.grace_until.as_deref() {
                 // The grace only exists because a rotation started: once
@@ -3935,6 +3938,81 @@ mod tests {
             let req = load_request(&store, id).unwrap();
             assert_eq!(effective_state(&req, later, false), RequestState::Expired);
         }
+    }
+
+    #[test]
+    fn malformed_until_never_expires_is_refused() {
+        // Issue #702: a request whose until cannot be parsed must fail
+        // closed (expired), never live forever. The stored request is
+        // built through the normal path, then its until is corrupted
+        // the way a hand-edited store file would corrupt it.
+        let (_dir, store) = temp_store("malformed-until");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let mut req = issue_model_key(&store, "zd-developer", now);
+        assert_eq!(req.state, RequestState::Issued);
+        req.until = "not-a-date".to_string();
+        assert_eq!(
+            effective_state(&req, now, false),
+            RequestState::Expired,
+            "unparseable until must expire, not live forever"
+        );
+        // The same holds for a request still waiting: it has lapsed.
+        let mut waiting = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        waiting.until = "not-a-date".to_string();
+        assert_eq!(effective_state(&waiting, now, false), RequestState::Expired);
+    }
+
+    #[test]
+    fn until_exactly_now_is_not_yet_expired() {
+        // Issue #702, mutant kill: expiry is `now > until`, strictly
+        // past the deadline. A request whose until is exactly now has
+        // not expired yet; `>=` would expire it a moment early.
+        let (_dir, store) = temp_store("until-exactly-now");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let mut issued = issue_model_key(&store, "zd-developer", now);
+        issued.until = rfc3339(now);
+        assert_eq!(
+            effective_state(&issued, now, false),
+            RequestState::Issued,
+            "until == now must stay live, not expire"
+        );
+        // The same boundary holds for a request still waiting.
+        let mut waiting = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        waiting.until = rfc3339(now);
+        assert_eq!(
+            effective_state(&waiting, now, false),
+            RequestState::Requested,
+            "a waiting request at its deadline has not lapsed yet"
+        );
+    }
+
+    #[test]
+    fn live_waiting_request_keeps_its_state() {
+        // Issue #702, mutant kill: the `expired` guard on the waiting
+        // arm must be consulted, not forced true. A Requested or
+        // Approved request whose until is still in the future keeps
+        // its state instead of lapsing to Expired.
+        let (_dir, store) = temp_store("live-waiting-keeps-state");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let requested = request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        assert_eq!(
+            effective_state(&requested, now, false),
+            RequestState::Requested,
+            "a live Requested request must stay Requested"
+        );
+        let mut approved =
+            request_model_key(&store, "zd-developer", now + Duration::days(1), false);
+        approve_signed(&store, &approved.request_id, LEADER_APPROVER, "tin 1", now).unwrap();
+        approved = load_request(&store, &approved.request_id).unwrap();
+        assert_eq!(approved.state, RequestState::Approved);
+        assert_eq!(
+            effective_state(&approved, now, false),
+            RequestState::Approved,
+            "a live Approved request must stay Approved"
+        );
     }
 
     #[test]
