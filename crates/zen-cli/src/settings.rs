@@ -468,6 +468,10 @@ fn check_base_url_scheme(u: &str) -> anyhow::Result<()> {
         anyhow::bail!("refusing insecure base URL '{u}': remote base URLs must use https");
     }
     let authority = after.split(['/', '?', '#']).next().unwrap_or("");
+    // Strip userinfo (`user:pass@host`): the host is what follows the
+    // last '@', otherwise `http://127.0.0.1@evil.com` would pass as
+    // loopback while the real host is evil.com (PR #708 review).
+    let authority = authority.rsplit('@').next().unwrap_or("");
     let host = if let Some(bracketed) = authority.strip_prefix('[') {
         bracketed.split(']').next().unwrap_or("")
     } else {
@@ -475,10 +479,15 @@ fn check_base_url_scheme(u: &str) -> anyhow::Result<()> {
     }
     .trim_end_matches('.')
     .to_ascii_lowercase();
+    // Parse the host as an IP and ask it directly: a prefix check
+    // such as `starts_with("127.")` also matches the remote DNS name
+    // `127.0.0.1.evil.com` (PR #708 review).
     let loopback = host == "localhost"
         || host.ends_with(".localhost")
-        || host == "::1"
-        || host.starts_with("127.");
+        || host
+            .parse::<std::net::IpAddr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false);
     if loopback {
         return Ok(());
     }
@@ -1425,6 +1434,28 @@ mod tests {
         assert_eq!(
             resolve_base_url(&cli, None).unwrap(),
             "http://[::1]:8080/v1"
+        );
+    }
+
+    #[test]
+    fn userinfo_and_dns_suffix_cannot_spoof_loopback() {
+        // PR #708 review, 2 blockers: the host was split on ':' without
+        // stripping userinfo, so `http://127.0.0.1@evil.com/v1` passed
+        // while the real host is evil.com (the key would go plaintext);
+        // and the loopback check used `starts_with("127.")`, so the
+        // remote DNS name `127.0.0.1.evil.com` passed too. Both must be
+        // refused, as must any non-http(s) scheme such as ftp.
+        assert!(
+            check_base_url_scheme("http://127.0.0.1@evil.com/v1").is_err(),
+            "userinfo must not let a remote host pass as loopback"
+        );
+        assert!(
+            check_base_url_scheme("http://127.0.0.1.evil.com/v1").is_err(),
+            "a DNS name merely starting with 127. is not loopback"
+        );
+        assert!(
+            check_base_url_scheme("ftp://example.com").is_err(),
+            "a non-http(s) scheme must be refused"
         );
     }
 
