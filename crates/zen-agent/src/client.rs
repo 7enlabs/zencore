@@ -161,13 +161,52 @@ pub(crate) fn build_http(
     )
 }
 
+/// Issue #698: reqwest's default redirect policy follows up to 10
+/// redirects and forwards custom credential headers (`x-api-key`)
+/// across hosts - it strips only Authorization, Cookie,
+/// Proxy-Authorization and WWW-Authenticate. Follow a redirect only
+/// within the same origin (scheme, host, port) as the previous URL,
+/// so a malicious or compromised endpoint cannot bounce the API key
+/// to another host or downgrade it to plaintext.
+/// Port used for origin comparison: the explicit port, or the
+/// scheme default (80 for http, 443 for https).
+fn effective_port(u: &reqwest::Url) -> Option<u16> {
+    u.port().or(match u.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
+    })
+}
+
+pub fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let Some(prev) = attempt.previous().last() else {
+            return attempt.follow();
+        };
+        let next = attempt.url();
+        let same_origin = prev.scheme() == next.scheme()
+            && prev.host_str() == next.host_str()
+            && effective_port(prev) == effective_port(next);
+        if same_origin {
+            attempt.follow()
+        } else {
+            attempt.error("cross-origin redirect refused (issue #698)")
+        }
+    })
+}
+
 fn build_http_with_roots(
     base_url: &str,
     timeouts: &HttpTimeouts,
     user_agent: bool,
     extra_roots: Option<&[u8]>,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = timeouts.apply(with_extra_roots(reqwest::Client::builder(), extra_roots));
+    let mut builder = timeouts
+        .apply(with_extra_roots(reqwest::Client::builder(), extra_roots))
+        .redirect(same_origin_redirect_policy());
     if user_agent {
         builder = builder.user_agent(safety::user_agent());
     }
@@ -2136,6 +2175,157 @@ mod tests {
         let timeouts = HttpTimeouts::for_url("https://example.com");
         assert!(build_http_with_roots("https://example.com", &timeouts, true, None).is_ok());
         assert!(build_http_with_roots("http://localhost:11434/v1", &timeouts, true, None).is_ok());
+    }
+
+    // Issue #698: reqwest's default redirect policy forwards custom
+    // credential headers (x-api-key) to cross-host redirect targets.
+    // The API client must refuse cross-origin redirects so a
+    // malicious or compromised endpoint cannot capture the key, while
+    // same-origin redirects keep working.
+    #[tokio::test]
+    async fn issue_698_cross_origin_redirect_does_not_carry_api_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Target on another port = another origin. Records any hit.
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target.accept().await {
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx
+                    .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    )
+                    .await;
+            }
+        });
+        // Redirector: answers 302 to the target origin.
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = redir.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/v1/messages\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let timeouts = HttpTimeouts::for_url(&format!("http://{redir_addr}"));
+        let http =
+            build_http_with_roots(&format!("http://{redir_addr}"), &timeouts, true, None).unwrap();
+        let res = http
+            .post(format!("http://{redir_addr}/v1/messages"))
+            .header("x-api-key", "secret-key-698")
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "cross-origin redirect must be refused, got: {res:?}"
+        );
+        match tokio::time::timeout(Duration::from_millis(300), rx.recv()).await {
+            Err(_) | Ok(None) => {}
+            Ok(Some(got)) => {
+                panic!("redirect target received a request (key leak): {got}")
+            }
+        }
+    }
+
+    #[test]
+    fn issue_698_effective_port_uses_scheme_defaults() {
+        let http = reqwest::Url::parse("http://example.com/a").unwrap();
+        assert_eq!(effective_port(&http), Some(80));
+        let https = reqwest::Url::parse("https://example.com/a").unwrap();
+        assert_eq!(effective_port(&https), Some(443));
+        let explicit = reqwest::Url::parse("https://example.com:8443/a").unwrap();
+        assert_eq!(effective_port(&explicit), Some(8443));
+        let other = reqwest::Url::parse("ftp://example.com/a").unwrap();
+        assert_eq!(effective_port(&other), None);
+    }
+
+    #[tokio::test]
+    async fn issue_698_redirect_loop_is_refused() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            // Same-origin loop: every answer redirects to itself.
+            for _ in 0..16 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found
+Location: /v1/loop
+Content-Length: 0
+Connection: close
+
+",
+                    )
+                    .await;
+            }
+        });
+        let timeouts = HttpTimeouts::for_url(&format!("http://{addr}"));
+        let http = build_http_with_roots(&format!("http://{addr}"), &timeouts, true, None).unwrap();
+        let res = http
+            .get(format!("http://{addr}/v1/loop"))
+            .header("x-api-key", "secret-key-698")
+            .send()
+            .await;
+        assert!(res.is_err(), "redirect loop must be refused: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn issue_698_same_origin_redirect_is_followed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1);
+        tokio::spawn(async move {
+            // First request: redirect within the same origin.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: /v1/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            // Second request: record it and answer 200.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let _ = tx
+                .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                .await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+        });
+        let timeouts = HttpTimeouts::for_url(&format!("http://{addr}"));
+        let http = build_http_with_roots(&format!("http://{addr}"), &timeouts, true, None).unwrap();
+        let resp = http
+            .get(format!("http://{addr}/v1/start"))
+            .header("x-api-key", "secret-key-698")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let second = rx.recv().await.unwrap();
+        assert!(
+            second.contains("/v1/final"),
+            "same-origin redirect target not hit: {second}"
+        );
+        assert!(
+            second
+                .to_ascii_lowercase()
+                .contains("x-api-key: secret-key-698"),
+            "same-origin redirect should keep the header: {second}"
+        );
     }
 }
 
