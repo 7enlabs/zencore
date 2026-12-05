@@ -25,7 +25,7 @@ pub use agent::{
 };
 pub use client::{
     AnthropicClient, HttpTimeouts, OpenAiClient, is_anthropic_url, make_backend, make_backend_with,
-    request_id_from_error,
+    request_id_from_error, same_origin_redirect_policy,
 };
 pub use env_context::sha256_hex;
 pub use providers::{ApiStandard, ModelSpec, ProviderInfo};
