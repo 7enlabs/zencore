@@ -4128,6 +4128,22 @@ mod tests {
     }
 
     #[test]
+    fn env_secret_pairs_never_returns_a_duplicate_name() {
+        // Issue #704, mutant kill: a name already in `names` must not
+        // be pushed again from the registry. Dropping the `!` in
+        // `if !all.contains(&entry.name)` duplicates the name, so the
+        // pair list carries the same secret twice.
+        let (_dir, store) = temp_store("env-pairs-no-dup");
+        let now = fixed_now();
+        register_model_key(&store, now);
+        let _guard = EnvVarGuard::set("MODEL_API_KEY", "test-value-alpha-1234");
+        let pairs = env_secret_pairs(&store, &["MODEL_API_KEY"]);
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].0, "MODEL_API_KEY");
+        assert_eq!(pairs[0].1, "test-value-alpha-1234");
+    }
+
+    #[test]
     fn pasted_value_in_free_text_never_reaches_store_files() {
         // Issue #704: redact_text is wired into the audit log and the
         // free-text inputs, so a secret value pasted into a purpose or
