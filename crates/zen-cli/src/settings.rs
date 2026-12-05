@@ -121,7 +121,7 @@ pub fn require_api_key_for_route(cfg: &ResolvedConfig) -> anyhow::Result<()> {
     ))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedConfig {
     pub model: String,
     /// True when the session runs in auto model mode: the model was
@@ -199,6 +199,57 @@ pub struct ResolvedConfig {
     pub rate_gate: zen_agent::RateGateSettings,
 
     pub mention_token_budget: u64,
+}
+
+impl std::fmt::Debug for ResolvedConfig {
+    // Issue #701: the derived Debug printed api_key in plaintext,
+    // so any {:?} of the config (logs, error context, test output)
+    // leaked the key. Print every other field, but never the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedConfig")
+            .field("model", &self.model)
+            .field("model_auto", &self.model_auto)
+            .field("btw_model", &self.btw_model)
+            .field("telemetry", &self.telemetry)
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[redacted]"))
+            .field("api_key_env", &self.api_key_env)
+            .field("allow_private_network", &self.allow_private_network)
+            .field("ollama", &self.ollama)
+            .field("fallback_models", &self.fallback_models)
+            .field("permissions", &self.permissions)
+            .field("permission_mode", &self.permission_mode)
+            .field("sandbox_mode", &self.sandbox_mode)
+            .field("hooks", &self.hooks)
+            .field("env", &self.env)
+            .field("auto_compact", &self.auto_compact)
+            .field("auto_commit", &self.auto_commit)
+            .field("verify", &self.verify)
+            .field("lsp", &self.lsp)
+            .field("retry_max_wait_secs", &self.retry_max_wait_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("idle_timeout_secs", &self.idle_timeout_secs)
+            .field("tool_timeouts", &self.tool_timeouts)
+            .field("max_continuations", &self.max_continuations)
+            .field("tool_bundle", &self.tool_bundle)
+            .field("auto_archive_days", &self.auto_archive_days)
+            .field("max_parallel_tool_calls", &self.max_parallel_tool_calls)
+            .field("max_turns", &self.max_turns)
+            .field("loop_stuck_k", &self.loop_stuck_k)
+            .field("max_budget_usd", &self.max_budget_usd)
+            .field("budget_warn_at", &self.budget_warn_at)
+            .field("context_window", &self.context_window)
+            .field("loaded_sources", &self.loaded_sources)
+            .field("warnings", &self.warnings)
+            .field("setting_sources", &self.setting_sources)
+            .field("bypass_forbidden", &self.bypass_forbidden)
+            .field("folder_trusted", &self.folder_trusted)
+            .field("zen_md_excludes", &self.zen_md_excludes)
+            .field("trust_skipped", &self.trust_skipped)
+            .field("rate_gate", &self.rate_gate)
+            .field("mention_token_budget", &self.mention_token_budget)
+            .finish()
+    }
 }
 
 impl ResolvedConfig {
@@ -1321,6 +1372,20 @@ mod tests {
         assert!(msg.contains("zen doctor"), "{msg}");
         // A missing key is an auth failure (B2 table), not general.
         assert_eq!(crate::exit_code_for_error(&err), crate::exit_code::AUTH);
+    }
+
+    #[test]
+    fn debug_config_never_prints_api_key() {
+        // Issue #701: {:?} of the config must never leak the key.
+        let mut cfg = default_cfg_without_key();
+        cfg.api_key = Some("sk-test-secret-key-123".to_string());
+        let printed = format!("{cfg:?}");
+        assert!(!printed.contains("sk-test-secret-key-123"), "{printed}");
+        assert!(printed.contains("[redacted]"), "{printed}");
+
+        let cfg = default_cfg_without_key();
+        let printed = format!("{cfg:?}");
+        assert!(printed.contains("api_key: None"), "{printed}");
     }
 
     #[test]
