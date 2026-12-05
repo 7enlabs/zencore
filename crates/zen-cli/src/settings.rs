@@ -1405,6 +1405,30 @@ mod tests {
     }
 
     #[test]
+    fn loopback_subdomain_and_ipv6_http_base_url_resolve() {
+        // Issue #700, mutant kill: the loopback check is a disjunction
+        // of four arms (localhost, *.localhost, ::1, 127.*), so an
+        // `http://` URL must resolve when exactly one arm holds.
+        // `foo.localhost` exercises the `.localhost` arm alone and
+        // `[::1]` the `::1` arm alone; replacing any `||` with `&&`
+        // refuses both.
+        let _env = env_lock();
+        let _env_guard = EnvGuard::remove("ZEN_BASE_URL");
+        let mut cli = base_cli();
+        cli.base_url = Some("http://foo.localhost:8080/v1".to_string());
+        assert_eq!(
+            resolve_base_url(&cli, None).unwrap(),
+            "http://foo.localhost:8080/v1"
+        );
+        let mut cli = base_cli();
+        cli.base_url = Some("http://[::1]:8080/v1".to_string());
+        assert_eq!(
+            resolve_base_url(&cli, None).unwrap(),
+            "http://[::1]:8080/v1"
+        );
+    }
+
+    #[test]
     fn base_url_is_normalized_from_every_source() {
         let _env = env_lock();
         let mut cli = base_cli();
