@@ -1298,7 +1298,7 @@ mod tests {
     async fn issue_416_timeout_kills_grandchildren_too() {
         let tmp = TempDir::new();
         let marker = tmp.path().join("grandchild_alive");
-        let cmd = format!("(sleep 2; echo alive > {}) & sleep 30", shell_path(&marker));
+        let cmd = format!("(sleep 6; echo alive > {}) & sleep 30", shell_path(&marker));
         let hooks = hooks_with("PostToolUse", None, &cmd, 1);
         let out = run_ev(
             &runner(hooks, tmp.path()),
@@ -1308,9 +1308,13 @@ mod tests {
         )
         .await;
         assert!(out.failed, "hook should have timed out (failed=true)");
-        // The grandchild would write the marker ~2s after start; the
-        // timeout fired at ~1s, so waiting past 2s proves it died.
-        tokio::time::sleep(Duration::from_secs(3)).await;
+        // The grandchild would write the marker ~6s after start; the
+        // timeout fired at ~1s, so waiting past 6s proves it died.
+        // The wide margin matters: on a loaded CI runner the task
+        // that runs the kill can be scheduled seconds late, and with
+        // a 2s marker that delay alone let the grandchild write
+        // first (main CI run 47567314407, macOS aarch64).
+        tokio::time::sleep(Duration::from_secs(7)).await;
         assert!(
             !marker.exists(),
             "grandchild survived the timeout and wrote the marker"
