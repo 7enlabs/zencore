@@ -17,10 +17,10 @@ use crate::cli::{OutputFormat, SecretArgs, SecretIdentitySubcommand, SecretSubco
 use crate::{coded_error, exit_code};
 use zen_core::secret::{
     RegisterInput, RegistryEntry, RequestInput, RequestState, SeatIdentity, SecretClass,
-    SecretRequest, SecretStatus, SecretStore, SignatureStatus, approve_secret_signed,
+    SecretRequest, SecretStatus, SecretStore, SignatureStatus, approve_secret_signed, check_use,
     deny_secret_signed, deregister_secret_signed, init_identity, issue_secret_signed,
     list_requests, load_approvers, load_identity, preview_approve_secret, preview_register_secret,
-    register_approver, register_secret_signed, request_secret, revoke_secret_signed,
+    record_use, register_approver, register_secret_signed, request_secret, revoke_secret_signed,
     rotate_secret_signed, secret_status, verify_signatures, withdraw_secret_signed,
 };
 
@@ -304,6 +304,52 @@ pub fn run_secret(
                 }
             }
             Ok(0)
+        }
+        SecretSubcommand::Use { request, seat } => {
+            let seat = request_seat(seat.as_deref())?;
+            // The seat reports its own use, so it proves it holds
+            // this store's seat identity, like every other seat act.
+            let _identity = require_identity(&store, &seat)?;
+            let used = record_use(&store, request, &seat, now).map_err(map_err)?;
+            if !quiet {
+                match format {
+                    OutputFormat::Json | OutputFormat::StreamJson => {
+                        print_json(&serde_json::to_value(&used)?, raw)?
+                    }
+                    OutputFormat::Text => println!(
+                        "used {}: state {}{}",
+                        request,
+                        used.state.as_str(),
+                        if used.consumed {
+                            " (one-shot consumed)"
+                        } else {
+                            ""
+                        }
+                    ),
+                }
+            }
+            Ok(0)
+        }
+        SecretSubcommand::Check { request, seat } => {
+            let seat = request_seat(seat.as_deref())?;
+            let check = check_use(&store, request, &seat, now).map_err(map_err)?;
+            if !quiet {
+                match format {
+                    OutputFormat::Json | OutputFormat::StreamJson => {
+                        print_json(&serde_json::to_value(&check)?, raw)?
+                    }
+                    OutputFormat::Text => println!(
+                        "{} request {request} for {seat}: {}",
+                        if check.allowed { "allowed" } else { "refused" },
+                        check.reason
+                    ),
+                }
+            }
+            if check.allowed {
+                Ok(0)
+            } else {
+                Err(coded_error(exit_code::FORBIDDEN, check.reason))
+            }
         }
         SecretSubcommand::Revoke {
             request,
@@ -875,6 +921,169 @@ mod tests {
         );
         let requests = load_requests(&Store::new(home.join(".zen"))).unwrap();
         assert_eq!(requests[0].state, RequestState::Revoked);
+    }
+
+    #[test]
+    fn secret_use_and_check_through_cli() {
+        // Issue #704: `use` records a real use (issued -> active, a
+        // one-shot issuance consumed) and `check` probes without
+        // recording one.
+        let home = temp_home("use-check");
+        seed_registry(&home);
+        let until =
+            (Utc::now() + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        run_secret(
+            &request_args(&until),
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        let store = Store::new(home.join(".zen"));
+        let id = load_requests(&store).unwrap()[0].request_id.clone();
+        let check = SecretArgs {
+            command: SecretSubcommand::Check {
+                request: id.clone(),
+                seat: Some("zd-developer".to_string()),
+            },
+        };
+        // A merely requested issuance cannot be used yet.
+        let err = run_secret(&check, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
+        assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
+        // Leader approves, Z Ops issues.
+        as_seat(&home, "zc-leader");
+        run_secret(
+            &SecretArgs {
+                command: SecretSubcommand::Approve {
+                    request: id.clone(),
+                    by: "zc-leader".to_string(),
+                    evidence: "tin 8071".to_string(),
+                    dry_run: false,
+                },
+            },
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        as_seat(&home, "z-ops");
+        run_secret(
+            &SecretArgs {
+                command: SecretSubcommand::Issue {
+                    request: id.clone(),
+                    by: "z-ops".to_string(),
+                },
+            },
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        // Check now allows, and use moves issued -> active.
+        assert_eq!(
+            run_secret(&check, &OutputFormat::Json, true, false, Some(&home)).unwrap(),
+            0
+        );
+        as_seat(&home, "zd-developer");
+        let use_args = SecretArgs {
+            command: SecretSubcommand::Use {
+                request: id.clone(),
+                seat: Some("zd-developer".to_string()),
+            },
+        };
+        assert_eq!(
+            run_secret(&use_args, &OutputFormat::Text, true, false, Some(&home)).unwrap(),
+            0
+        );
+        let requests = load_requests(&store).unwrap();
+        assert_eq!(requests[0].state, RequestState::Active);
+        // A one-shot issuance is consumed by its first use: the
+        // second use and the check after it are refused.
+        let one_shot_args = SecretArgs {
+            command: SecretSubcommand::Request {
+                name: "MODEL_API_KEY".to_string(),
+                purpose: "verification runs".to_string(),
+                scope: "task:DS-7".to_string(),
+                until: until.clone(),
+                task: Some("DS-7".to_string()),
+                one_shot: true,
+                broker_action: None,
+                seat: Some("zd-developer".to_string()),
+            },
+        };
+        run_secret(
+            &one_shot_args,
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        let requests = load_requests(&store).unwrap();
+        let one_id = requests
+            .iter()
+            .find(|r| r.one_shot)
+            .unwrap()
+            .request_id
+            .clone();
+        as_seat(&home, "zc-leader");
+        run_secret(
+            &SecretArgs {
+                command: SecretSubcommand::Approve {
+                    request: one_id.clone(),
+                    by: "zc-leader".to_string(),
+                    evidence: "tin 8071".to_string(),
+                    dry_run: false,
+                },
+            },
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        as_seat(&home, "z-ops");
+        run_secret(
+            &SecretArgs {
+                command: SecretSubcommand::Issue {
+                    request: one_id.clone(),
+                    by: "z-ops".to_string(),
+                },
+            },
+            &OutputFormat::Text,
+            true,
+            false,
+            Some(&home),
+        )
+        .unwrap();
+        as_seat(&home, "zd-developer");
+        let use_one = SecretArgs {
+            command: SecretSubcommand::Use {
+                request: one_id.clone(),
+                seat: Some("zd-developer".to_string()),
+            },
+        };
+        assert_eq!(
+            run_secret(&use_one, &OutputFormat::Json, true, false, Some(&home)).unwrap(),
+            0
+        );
+        let requests = load_requests(&store).unwrap();
+        let one = requests.iter().find(|r| r.request_id == one_id).unwrap();
+        assert_eq!(one.state, RequestState::Revoked);
+        let err = run_secret(&use_one, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
+        assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
+        let check_one = SecretArgs {
+            command: SecretSubcommand::Check {
+                request: one_id,
+                seat: Some("zd-developer".to_string()),
+            },
+        };
+        let err =
+            run_secret(&check_one, &OutputFormat::Text, true, false, Some(&home)).unwrap_err();
+        assert_eq!(crate::exit_code_for_error(&err), exit_code::FORBIDDEN);
     }
 
     fn register_args(by: &str, dry_run: bool) -> SecretArgs {
