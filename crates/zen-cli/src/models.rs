@@ -837,12 +837,24 @@ impl ProbeClient {
     }
 }
 
+/// HTTP client for requests that carry a provider API key (key
+/// checks, model listing). Issue #698: the same-origin redirect
+/// policy keeps the key from following a cross-origin redirect.
+fn credential_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(zen_agent::same_origin_redirect_policy())
+        .build()
+}
+
 /// Build the probe HTTP client. Extra roots are applied the same way as
 /// in `zen-agent`'s `build_http_with_roots`: a PEM bundle that does not
 /// parse is ignored, but a parsed certificate the TLS backend rejects
 /// fails the build instead of silently falling back to a default client.
 fn build_probe_http(extra_roots: Option<&[u8]>) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(PROBE_TIMEOUT_SECS));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
+        .redirect(zen_agent::same_origin_redirect_policy());
     if let Some(pem) = extra_roots
         && let Ok(certs) = reqwest::Certificate::from_pem_bundle(pem)
     {
@@ -945,10 +957,7 @@ pub enum KeyCheck {
 /// doctor stays usable offline.
 pub async fn check_api_key(base_url: &str, api_key: &str) -> KeyCheck {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let http = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    {
+    let http = match credential_http_client(Duration::from_secs(5)) {
         Ok(c) => c,
         Err(_) => return KeyCheck::Unknown,
     };
@@ -968,9 +977,7 @@ pub async fn check_api_key(base_url: &str, api_key: &str) -> KeyCheck {
 
 pub async fn fetch_models_list(base_url: &str, api_key: Option<&str>) -> Vec<DiscoveredModel> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
-    let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build();
+    let http = credential_http_client(Duration::from_secs(15));
     let http = match http {
         Ok(c) => c,
         Err(_) => return vec![],
@@ -1319,6 +1326,48 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    // Issue #698: the credential-bearing clients in this module must
+    // refuse cross-origin redirects, like the zen-agent API client.
+    #[tokio::test]
+    async fn credential_client_refuses_cross_origin_redirect() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+        tokio::spawn(async move {
+            if target.accept().await.is_ok() {
+                let _ = tx.send(()).await;
+            }
+        });
+        let redir = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_addr = redir.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = redir.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/models\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let http = credential_http_client(Duration::from_secs(5)).unwrap();
+        let res = http
+            .get(format!("http://{redir_addr}/models"))
+            .bearer_auth("secret-key-698")
+            .send()
+            .await;
+        assert!(
+            res.is_err(),
+            "cross-origin redirect must be refused: {res:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), rx.recv())
+                .await
+                .is_err(),
+            "redirect target must not be contacted"
+        );
+    }
+
     use super::*;
     use clap::Parser;
     use std::collections::VecDeque;
@@ -1387,6 +1436,50 @@ mod tests {
                 Some("boom".to_string())
             },
         }
+    }
+
+    // Issue #698 mutant guard: fetch_models_list must return the
+    // models the endpoint lists, not an empty vec.
+    #[tokio::test]
+    async fn fetch_models_list_returns_listed_models() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(2);
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let _ = tx
+                    .send(String::from_utf8_lossy(&buf[..n]).into_owned())
+                    .await;
+                let body = r#"{"data":[{"id":"alpha-1"},{"id":"beta-2:free"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let base = format!("http://{addr}/v1");
+        let models = fetch_models_list(&base, Some("test-key")).await;
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha-1", "beta-2:free"]);
+        assert!(models[1].free, ":free suffix must mark the model free");
+        let req1 = rx.recv().await.unwrap();
+        assert!(
+            req1.to_lowercase()
+                .contains("authorization: bearer test-key"),
+            "non-empty key must be sent as Bearer, got: {req1}"
+        );
+        let _ = fetch_models_list(&base, Some("")).await;
+        let req2 = rx.recv().await.unwrap();
+        assert!(
+            !req2.to_lowercase().contains("authorization:"),
+            "empty key must not send an Authorization header, got: {req2}"
+        );
     }
 
     #[tokio::test]
