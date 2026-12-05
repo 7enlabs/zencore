@@ -201,6 +201,7 @@ pub struct ResolvedConfig {
     pub mention_token_budget: u64,
 }
 
+// NOTE: when adding a field to ResolvedConfig, add it to this impl too.
 impl std::fmt::Debug for ResolvedConfig {
     // Issue #701: the derived Debug printed api_key in plaintext,
     // so any {:?} of the config (logs, error context, test output)
