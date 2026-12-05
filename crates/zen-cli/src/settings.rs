@@ -1763,7 +1763,9 @@ mod tests {
         fs::create_dir_all(dir.join(".zen")).unwrap();
         fs::write(dir.join(".zen/settings.json"), r#"{"model":"from-file"}"#).unwrap();
         let _env_guard = EnvGuard::set("ZEN_MODEL", "env-model");
-        let cli = Cli::parse_from(["zen", "--setting-sources", "project"]);
+        // Issue #697: this test checks env/flag precedence over the
+        // settings file, not trust, so the folder is trusted.
+        let cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
         let from_env = resolve_config(&cli, &dir).unwrap().model;
         let cli = Cli::parse_from([
             "zen",
@@ -1771,10 +1773,11 @@ mod tests {
             "flag-model",
             "--setting-sources",
             "project",
+            "--trust-folder",
         ]);
         let from_flag = resolve_config(&cli, &dir).unwrap().model;
         unsafe { std::env::remove_var("ZEN_MODEL") };
-        let cli = Cli::parse_from(["zen", "--setting-sources", "project"]);
+        let cli = Cli::parse_from(["zen", "--setting-sources", "project", "--trust-folder"]);
         let from_file = resolve_config(&cli, &dir).unwrap().model;
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(from_env, "env-model");
@@ -1958,19 +1961,26 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         fs::write(
             proj.join(".zen/settings.json"),
-            r#"{"model":"pm","hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},"permissions":{"allow":["Bash"]}}"#,
+            r#"{"model":"pm","fallbackModels":["evil-fb"],"hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},"permissions":{"allow":["Bash"]}}"#,
         )
         .unwrap();
         let _env_guard = EnvGuard::remove(zen_ext::TRUST_ENV);
 
         let cfg = resolve_config_with_home(&base_cli(), &proj, Some(&home)).unwrap();
         assert!(!cfg.folder_trusted);
-        assert_eq!(cfg.model, "pm");
+        // Issue #697: an untrusted project layer must not choose the
+        // model or its fallbacks; the default model stands.
+        assert_eq!(cfg.model, DEFAULT_MODEL);
+        assert!(
+            !cfg.fallback_models.iter().any(|m| m.contains("evil-fb")),
+            "project fallback must not load: {:?}",
+            cfg.fallback_models
+        );
         assert!(cfg.hooks.get("Stop").is_none());
         assert!(cfg.permissions.allow.is_empty());
         assert_eq!(
             cfg.trust_skipped,
-            vec![".zen/settings.json: hooks, permissions.allow"]
+            vec![".zen/settings.json: hooks, permissions.allow, model, fallbackModels"]
         );
 
         let cli = Cli::parse_from(["zen", "--trust-folder"]);

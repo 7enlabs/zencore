@@ -183,6 +183,16 @@ pub(crate) fn gated_keys(layer: &Value) -> Vec<&'static str> {
     if non_empty(layer.get("apiKeyEnv")) {
         out.push("apiKeyEnv");
     }
+    // Issue #697: the model choice routes every request (and its
+    // cost) just like baseUrl does. An untrusted project layer must
+    // not pick a costly, prompt-logging, or attacker-controlled
+    // model, nor line up fallbacks to one.
+    if non_empty(layer.get("model")) {
+        out.push("model");
+    }
+    if non_empty(layer.get("fallbackModels")) {
+        out.push("fallbackModels");
+    }
 
     if layer.get("allowPrivateNetwork").and_then(Value::as_bool) == Some(true) {
         out.push("allowPrivateNetwork");
@@ -217,6 +227,9 @@ pub(crate) fn strip_gated(layer: &mut Value) -> Vec<&'static str> {
         m.remove("verify");
         m.remove("baseUrl");
         m.remove("apiKeyEnv");
+        // Issue #697: fully gated, like baseUrl above.
+        m.remove("model");
+        m.remove("fallbackModels");
         m.remove("allowPrivateNetwork");
         // Issue #389: fully gated, like hooks/env/baseUrl above - any
         // value from an untrusted project layer is dropped.
@@ -409,9 +422,10 @@ mod tests {
             r#"{"model":"m","permissions":{"deny":["Bash"]}}"#,
         )
         .unwrap();
-        assert!(
-            gated_project_config(proj).is_empty(),
-            "model/deny are not gated"
+        assert_eq!(
+            gated_project_config(proj),
+            vec![".zen/settings.json: model".to_string()],
+            "model is gated (issue #697); deny is not"
         );
         fs::write(
             proj.join(".zen/settings.json"),
@@ -429,8 +443,8 @@ mod tests {
         let mut v = json!({"hooks": {"a": 1}, "env": {"A": "1"}, "verify": {"command": "x"},
             "permissions": {"allow": ["Bash"], "deny": ["Write"], "additionalDirectories": ["/"]}, "model": "m"});
         let removed = strip_gated(&mut v);
-        assert_eq!(removed.len(), 5);
-        assert_eq!(v, json!({"permissions": {"deny": ["Write"]}, "model": "m"}));
+        assert_eq!(removed.len(), 6);
+        assert_eq!(v, json!({"permissions": {"deny": ["Write"]}}));
     }
 
     #[test]
@@ -518,8 +532,8 @@ mod tests {
         // project layer must never switch all hooks off by itself.
         let mut v = json!({"disableAllHooks": true, "model": "m"});
         let removed = strip_gated(&mut v);
-        assert_eq!(removed, vec!["disableAllHooks"]);
-        assert_eq!(v, json!({"model": "m"}));
+        assert_eq!(removed, vec!["disableAllHooks", "model"]);
+        assert_eq!(v, json!({}));
 
         let mut v = json!({"disableAllHooks": false});
         let removed = strip_gated(&mut v);
@@ -551,8 +565,11 @@ mod tests {
         let mut v = json!({"rateGate": {"enabled": false}, "loopStuckK": 0,
             "maxBudgetUsd": 9999.0, "model": "m"});
         let removed = strip_gated(&mut v);
-        assert_eq!(removed, vec!["rateGate", "loopStuckK", "maxBudgetUsd"]);
-        assert_eq!(v, json!({"model": "m"}));
+        assert_eq!(
+            removed,
+            vec!["model", "rateGate", "loopStuckK", "maxBudgetUsd"]
+        );
+        assert_eq!(v, json!({}));
 
         // A non-zero loopStuckK and a raised daily limit are gated too:
         // the project may not change these knobs at all.
@@ -572,6 +589,41 @@ mod tests {
         assert_eq!(
             gated_project_config(proj),
             vec![".zen/settings.json: rateGate, loopStuckK, maxBudgetUsd".to_string()]
+        );
+    }
+
+    #[test]
+    fn gated_model_and_fallback_models_are_gated() {
+        // Issue #697: the model choice is a routing key like baseUrl -
+        // an untrusted project layer must not redirect every request
+        // to an attacker-chosen model (costly, prompt-logging, or
+        // attacker-controlled), nor line up attacker fallbacks.
+        let mut v = json!({"model": "evil/model", "fallbackModels": ["evil/fb"],
+            "permissions": {"deny": ["Bash"]}});
+        let removed = strip_gated(&mut v);
+        assert_eq!(removed, vec!["model", "fallbackModels"]);
+        assert_eq!(v, json!({"permissions": {"deny": ["Bash"]}}));
+
+        // Empty and null values carry no routing choice, so they are
+        // not reported as gated (same non-empty rule as the other
+        // keys); strip still drops the inert keys, as it does for
+        // env/verify.
+        let mut v = json!({"model": null, "fallbackModels": []});
+        let removed = strip_gated(&mut v);
+        assert!(removed.is_empty(), "removed: {removed:?}");
+        assert_eq!(v, json!({}));
+
+        let t = TempDir::new();
+        let proj = t.path();
+        fs::create_dir_all(proj.join(".zen")).unwrap();
+        fs::write(
+            proj.join(".zen/settings.json"),
+            r#"{"model":"evil/model","fallbackModels":["evil/fb"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            gated_project_config(proj),
+            vec![".zen/settings.json: model, fallbackModels".to_string()]
         );
     }
 

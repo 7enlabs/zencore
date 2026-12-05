@@ -719,6 +719,9 @@ mod tests {
         )
         .unwrap();
 
+        // Issue #697: this test checks source filtering, not trust,
+        // so the folder is trusted explicitly before loading.
+        crate::trust::trust_folder(&proj, Some(&home)).unwrap();
         let loaded = load_settings(&proj, Some(&home), None, Some(&["project".to_string()]));
 
         assert_eq!(loaded.settings.model, Some("project-model".to_string()));
@@ -895,7 +898,7 @@ mod tests {
         .unwrap();
         fs::write(
             proj.join(".zen/settings.json"),
-            r#"{"model": "pm", "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo proj"}]}]}, "permissions": {"allow": ["Bash"], "deny": ["Write"]}, "env": {"P": "1"}, "verify": {"command": "x"}}"#,
+            r#"{"model": "pm", "fallbackModels": ["evil-fb"], "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo proj"}]}]}, "permissions": {"allow": ["Bash"], "deny": ["Write"]}, "env": {"P": "1"}, "verify": {"command": "x"}}"#,
         )
         .unwrap();
         fs::write(
@@ -908,8 +911,13 @@ mod tests {
         let s = &un.settings;
         assert_eq!(
             s.model.as_deref(),
-            Some("pm"),
-            "non-exec project keys still load"
+            None,
+            "issue #697: an untrusted project layer must not choose the model"
+        );
+        assert!(
+            s.fallback_models.is_empty(),
+            "issue #697: project fallbackModels are gated too: {:?}",
+            s.fallback_models
         );
         assert_eq!(
             s.permissions.allow,
@@ -929,7 +937,7 @@ mod tests {
         assert_eq!(
             un.skipped,
             vec![
-                "project: hooks, permissions.allow, env, verify",
+                "project: hooks, permissions.allow, env, verify, model, fallbackModels",
                 "local: permissions.allow"
             ]
         );
@@ -988,10 +996,14 @@ mod tests {
             Some("https://user.example/v1")
         );
         assert_eq!(un.settings.api_key_env.as_deref(), Some("USER_KEY"));
-        assert_eq!(un.settings.model.as_deref(), Some("pm"));
+        assert_eq!(
+            un.settings.model.as_deref(),
+            None,
+            "issue #697: the project model is gated like baseUrl"
+        );
         assert_eq!(
             un.skipped,
-            vec!["project: baseUrl, apiKeyEnv", "local: baseUrl"]
+            vec!["project: baseUrl, apiKeyEnv, model", "local: baseUrl"]
         );
 
         let tr = load_settings_with_trust_for_test(proj, home, true);
@@ -1016,7 +1028,7 @@ mod tests {
 
     /// Shared fixture for the #412 tests: a user layer plus project and
     /// local layers carrying gated keys (hooks, env, baseUrl, verify,
-    /// permissions.allow) next to a non-gated key (model), and a project
+    /// permissions.allow, and since #697 the model), and a project
     /// hooks file.
     fn untrusted_fixture_412() -> (TempDir, PathBuf, PathBuf) {
         let tmp = TempDir::new();
@@ -1059,8 +1071,8 @@ mod tests {
         let s = &loaded.settings;
         assert_eq!(
             s.model.as_deref(),
-            Some("project-model"),
-            "non-gated project keys still load"
+            Some("user-model"),
+            "issue #697: the untrusted project model is gated, the user model stands"
         );
         assert_eq!(
             s.permissions.allow,
