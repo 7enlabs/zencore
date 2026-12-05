@@ -840,6 +840,31 @@ pub enum SecretSubcommand {
         by: String,
     },
 
+    /// Record a real use of an issued secret (issue #704): the first
+    /// use moves the issuance to active, and a one-shot issuance is
+    /// consumed by this use
+    Use {
+        /// Request id, e.g. sr-20261108-001
+        #[arg(long)]
+        request: String,
+
+        /// Seat using the secret: the seat the request was issued to
+        #[arg(long)]
+        seat: Option<String>,
+    },
+
+    /// Probe whether a request may be used right now (issue #704):
+    /// a check never consumes a one-shot issuance and never writes
+    Check {
+        /// Request id, e.g. sr-20261108-001
+        #[arg(long)]
+        request: String,
+
+        /// Seat asking: the seat the request was issued to
+        #[arg(long)]
+        seat: Option<String>,
+    },
+
     /// Revoke a live issuance at once
     Revoke {
         /// Request id, e.g. sr-20261108-001
