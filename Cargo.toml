@@ -53,7 +53,7 @@ enigo = "0.6"
 # (_NET_ACTIVE_WINDOW focus, _NET_CLOSE_WINDOW close, _NET_WM_PID launch
 # matching). Already in the tree as enigo 0.6.1's Linux backend crate;
 # Phase 3 names it directly instead of adding a new crate family.
-x11rb = "0.13"
+x11rb = "0.14"
 
 [profile.release]
 strip = true
