@@ -2,8 +2,10 @@ use crate::builtin::resolve_path;
 use globset::GlobBuilder;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use zen_core::fs::canonicalize_lenient;
 use zen_core::lock_recovery::lock_or_recover;
 use zen_core::{
@@ -56,10 +58,7 @@ fn rule_pattern_path(cwd: &Path, spec: &str) -> (PathBuf, bool) {
         // so an absolute pattern must be too: on macOS /etc is a
         // symlink to /private/etc, and //etc/hosts would never meet
         // the canonical target /private/etc/hosts (issue #156).
-        (
-            canonicalize_lenient(&PathBuf::from(format!("/{}", rest))),
-            dir_hint,
-        )
+        (absolute_pattern_path(cwd, rest), dir_hint)
     } else if let Some(rest) = spec.strip_prefix("~/") {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
         (home.join(rest), dir_hint)
@@ -87,6 +86,27 @@ fn drive_prefix_of(slash_path: &str) -> Option<&str> {
         Some(&slash_path[..2])
     } else {
         None
+    }
+}
+
+fn anchored_absolute_candidate(cwd_slash: &str, rest: &str, is_windows: bool) -> Option<String> {
+    if !is_windows {
+        return None;
+    }
+    drive_prefix_of(cwd_slash).map(|drive| format!("{drive}/{rest}"))
+}
+
+fn absolute_pattern_path(cwd: &Path, rest: &str) -> PathBuf {
+    // On Windows a drive-less absolute pattern canonicalizes against
+    // the process drive, which may differ from the cwd drive (CI
+    // runners build on D: while temp dirs live on C:), so the pattern
+    // would never meet the canonical target. Anchor it to the cwd
+    // drive: a drive-less spec only ever matches targets on the cwd
+    // drive (see path_rule_matches).
+    let cwd_slash = cwd.to_string_lossy().replace('\\', "/");
+    match anchored_absolute_candidate(&cwd_slash, rest, cfg!(windows)) {
+        Some(candidate) => canonicalize_lenient(&PathBuf::from(candidate)),
+        None => canonicalize_lenient(&PathBuf::from(format!("/{rest}"))),
     }
 }
 
@@ -620,6 +640,770 @@ pub(crate) fn bash_parts(tool_name: &str, input: &Value) -> Option<Option<Vec<St
     })
 }
 
+// Shadow-traffic pilot (Leader tin 32100): a read-only compiled rule
+// matcher evaluated beside the primary matcher when
+// ZEN_SHADOW_RULE_MATCHER=1. The primary decision is returned
+// unchanged; the shadow only logs rule-layer decisions and latencies.
+// It never enforces a decision, writes a rule, or persists anything.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuleOutcome {
+    Deny,
+    Ask,
+    Allow,
+    None,
+}
+
+impl RuleOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            RuleOutcome::Deny => "deny",
+            RuleOutcome::Ask => "ask",
+            RuleOutcome::Allow => "allow",
+            RuleOutcome::None => "none",
+        }
+    }
+}
+
+struct ShadowRecord {
+    tool_name: String,
+    primary: RuleOutcome,
+    shadow: RuleOutcome,
+    primary_latency: Duration,
+    shadow_latency: Duration,
+    input_hash: String,
+}
+
+fn shadow_enabled_from_env() -> bool {
+    std::env::var("ZEN_SHADOW_RULE_MATCHER")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn shadow_input_hash(input: &Value) -> String {
+    let bytes = serde_json::to_vec(input).unwrap_or_else(|_| format!("{input:?}").into_bytes());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("{:012x}", hasher.finish() & 0xffff_ffff_ffff)
+}
+
+fn format_shadow_record(record: &ShadowRecord) -> String {
+    let tool: String = record
+        .tool_name
+        .chars()
+        .map(|c| {
+            if c.is_control() || c.is_whitespace() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    format!(
+        "shadow_rule_matcher tool={} primary_decision={} shadow_decision={} primary_latency_us={} shadow_latency_us={} input_hash={}",
+        tool,
+        record.primary.as_str(),
+        record.shadow.as_str(),
+        record.primary_latency.as_micros(),
+        record.shadow_latency.as_micros(),
+        record.input_hash
+    )
+}
+
+struct ShadowRuleMatcher {
+    allow: Vec<CompiledRule>,
+    ask: Vec<CompiledRule>,
+    deny: Vec<CompiledRule>,
+    dynamic_allow: Mutex<Vec<Arc<CompiledRule>>>,
+}
+
+impl ShadowRuleMatcher {
+    fn from_env(allow: &[String], ask: &[String], deny: &[String]) -> Option<Self> {
+        if shadow_enabled_from_env() {
+            Some(Self::new(allow, ask, deny))
+        } else {
+            None
+        }
+    }
+
+    fn new(allow: &[String], ask: &[String], deny: &[String]) -> Self {
+        Self {
+            allow: compile_rules(allow, RuleKind::Allow),
+            ask: compile_rules(ask, RuleKind::Ask),
+            deny: compile_rules(deny, RuleKind::Deny),
+            dynamic_allow: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn add_dynamic_allow(&self, rule: &str) {
+        let mut dynamic = lock_or_recover(&self.dynamic_allow, "shadow_dynamic_allow");
+        if !dynamic.iter().any(|r| r.source == rule) {
+            dynamic.push(Arc::new(CompiledRule::compile(rule, RuleKind::Allow)));
+        }
+    }
+
+    fn outcome(&self, tool_name: &str, input: &Value, cwd: &Path) -> RuleOutcome {
+        let mut ctx = ShadowEvalCtx::new(tool_name, input, cwd);
+        if compiled_any_rule(&self.deny, &mut ctx) {
+            return RuleOutcome::Deny;
+        }
+        if compiled_any_rule(&self.ask, &mut ctx) {
+            return RuleOutcome::Ask;
+        }
+        let dynamic: Vec<Arc<CompiledRule>> =
+            lock_or_recover(&self.dynamic_allow, "shadow_dynamic_allow").clone();
+        if compiled_allow_covers(&self.allow, &dynamic, &mut ctx) {
+            RuleOutcome::Allow
+        } else {
+            RuleOutcome::None
+        }
+    }
+}
+
+fn compile_rules(rules: &[String], kind: RuleKind) -> Vec<CompiledRule> {
+    rules
+        .iter()
+        .map(|r| CompiledRule::compile(r, kind))
+        .collect()
+}
+
+struct CompiledRule {
+    source: String,
+    matcher: CompiledRuleMatcher,
+}
+
+enum CompiledRuleMatcher {
+    Never,
+    BareWildcard(Vec<char>),
+    McpPrefix { exact: String, prefix: String },
+    Normal(Box<CompiledNormalRule>),
+}
+
+struct CompiledNormalRule {
+    rule_tool: String,
+    rule_tool_norm: String,
+    rule_tool_is_edit: bool,
+    deny_read_guard: bool,
+    browser_login_class: bool,
+    tool_level: bool,
+    spec: Option<CompiledSpec>,
+}
+
+impl CompiledRule {
+    fn compile(rule: &str, kind: RuleKind) -> Self {
+        let source = rule.to_string();
+        let trimmed = rule.trim();
+        if trimmed.is_empty() {
+            return Self {
+                source,
+                matcher: CompiledRuleMatcher::Never,
+            };
+        }
+        if !trimmed.contains('(') {
+            if trimmed.contains('*') && (trimmed.starts_with("mcp__") || kind != RuleKind::Allow) {
+                return Self {
+                    source,
+                    matcher: CompiledRuleMatcher::BareWildcard(trimmed.chars().collect()),
+                };
+            }
+            if trimmed.starts_with("mcp__") {
+                return Self {
+                    source,
+                    matcher: CompiledRuleMatcher::McpPrefix {
+                        exact: trimmed.to_string(),
+                        prefix: format!("{trimmed}__"),
+                    },
+                };
+            }
+        }
+        let (rule_tool, raw_spec) = split_rule(trimmed);
+        let tool_level = raw_spec
+            .map(|s| s.trim().is_empty() || s.trim() == "*")
+            .unwrap_or(true);
+        let spec_str = raw_spec
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "*");
+        let rule_tool_norm = crate::browser::norm_tool_name(rule_tool);
+        let spec = spec_str.map(|s| CompiledSpec::compile(rule_tool, s));
+        Self {
+            source,
+            matcher: CompiledRuleMatcher::Normal(Box::new(CompiledNormalRule {
+                rule_tool: rule_tool.to_string(),
+                rule_tool_is_edit: rule_tool == "Edit",
+                deny_read_guard: kind == RuleKind::Deny
+                    && spec_str.is_some()
+                    && rule_tool == "Read",
+                browser_login_class: rule_tool_norm == "browserlogin",
+                rule_tool_norm,
+                tool_level,
+                spec,
+            })),
+        }
+    }
+
+    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+        match &self.matcher {
+            CompiledRuleMatcher::Never => false,
+            CompiledRuleMatcher::BareWildcard(pattern) => {
+                wildcard_match_chars(pattern, ctx.tool_name_chars())
+            }
+            CompiledRuleMatcher::McpPrefix { exact, prefix } => {
+                exact == ctx.tool_name || ctx.tool_name.starts_with(prefix.as_str())
+            }
+            CompiledRuleMatcher::Normal(normal) => normal.matches(ctx),
+        }
+    }
+
+    fn tool_level(&self) -> bool {
+        match &self.matcher {
+            CompiledRuleMatcher::Normal(normal) => normal.tool_level,
+            _ => true,
+        }
+    }
+}
+
+impl CompiledNormalRule {
+    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+        let name_ok = self.rule_tool.eq_ignore_ascii_case(ctx.tool_name)
+            || (self.rule_tool_is_edit && ctx.tool_is_edit)
+            || (self.deny_read_guard
+                && (ctx.tool_is_edit || matches!(ctx.tool_name, "Grep" | "Glob")))
+            || (ctx.tool_is_browser && self.rule_tool_norm == ctx.tool_norm)
+            || (ctx.tool_is_computer && self.rule_tool_norm == ctx.tool_norm)
+            || (self.browser_login_class && ctx.browser_login_call());
+        if !name_ok {
+            return false;
+        }
+        match &self.spec {
+            None => true,
+            Some(spec) => spec.matches(ctx),
+        }
+    }
+}
+
+enum CompiledSpec {
+    Bash(CompiledBash),
+    Browser(CompiledHostSpec),
+    Path(CompiledPathMatcher),
+    WebFetch(CompiledHostSpec),
+    Unsupported,
+}
+
+impl CompiledSpec {
+    fn compile(rule_tool: &str, spec: &str) -> Self {
+        match rule_tool {
+            "Bash" | "bash" => Self::Bash(CompiledBash::compile(spec)),
+            t if rule_tool_is_browser(t) => Self::Browser(CompiledHostSpec::compile(spec)),
+            t if t == "Read" || is_edit_tool(t) => Self::Path(CompiledPathMatcher::compile(spec)),
+            "WebFetch" => Self::WebFetch(CompiledHostSpec::compile(spec)),
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+        match self {
+            CompiledSpec::Bash(bash) => bash.matches(ctx.bash_command_chars()),
+            CompiledSpec::Browser(host_spec) => {
+                let url = ctx.input.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                let host = if url.is_empty() {
+                    crate::browser::current_browser_host().unwrap_or_default()
+                } else {
+                    host_of(url)
+                };
+                match &host_spec.domain {
+                    Some(domain) => host_matches_domain(domain, &host),
+                    None => {
+                        if url.is_empty() {
+                            host.contains(&host_spec.contains)
+                        } else {
+                            url.contains(&host_spec.contains)
+                        }
+                    }
+                }
+            }
+            CompiledSpec::Path(path) => path.matches(ctx),
+            CompiledSpec::WebFetch(host_spec) => {
+                let url = ctx.input.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                match &host_spec.domain {
+                    Some(domain) => domain_matches(domain, url),
+                    None => url.contains(&host_spec.contains),
+                }
+            }
+            CompiledSpec::Unsupported => false,
+        }
+    }
+}
+
+struct CompiledHostSpec {
+    domain: Option<String>,
+    contains: String,
+}
+
+impl CompiledHostSpec {
+    fn compile(spec: &str) -> Self {
+        Self {
+            domain: spec.strip_prefix("domain:").map(str::to_string),
+            contains: spec.to_string(),
+        }
+    }
+}
+
+enum CompiledBash {
+    Any,
+    PrefixSpace {
+        prefix: Vec<char>,
+        prefix_space: Vec<char>,
+    },
+    Pattern(Vec<char>),
+}
+
+impl CompiledBash {
+    fn compile(spec: &str) -> Self {
+        let spec = spec.trim();
+        let normalized = match spec.strip_suffix(":*") {
+            Some(p) => format!("{} *", p.trim_end()),
+            None => spec.to_string(),
+        };
+        if normalized == "*" {
+            return Self::Any;
+        }
+        if let Some(prefix) = normalized.strip_suffix(" *") {
+            let prefix = prefix.trim_end();
+            return Self::PrefixSpace {
+                prefix: prefix.chars().collect(),
+                prefix_space: format!("{prefix} *").chars().collect(),
+            };
+        }
+        Self::Pattern(normalized.chars().collect())
+    }
+
+    fn matches(&self, command: &[char]) -> bool {
+        match self {
+            CompiledBash::Any => true,
+            CompiledBash::PrefixSpace {
+                prefix,
+                prefix_space,
+            } => {
+                wildcard_match_chars(prefix, command) || wildcard_match_chars(prefix_space, command)
+            }
+            CompiledBash::Pattern(pattern) => wildcard_match_chars(pattern, command),
+        }
+    }
+}
+
+fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
+    // Two-row dynamic programming over pattern x text. Bounded
+    // O(pattern * text) work with no backtracking loop, so the
+    // shadow matcher always terminates in predictable time.
+    let mut prev = vec![false; text.len() + 1];
+    prev[0] = true;
+    for &pc in pattern {
+        let mut cur = vec![false; text.len() + 1];
+        if pc == '*' {
+            cur[0] = prev[0];
+            for ti in 1..=text.len() {
+                cur[ti] = prev[ti] || cur[ti - 1];
+            }
+        } else {
+            for ti in 1..=text.len() {
+                cur[ti] = prev[ti - 1] && pc == text[ti - 1];
+            }
+        }
+        prev = cur;
+    }
+    prev[text.len()]
+}
+
+enum CompiledPathMatcher {
+    Absolute(CompiledAbsolutePath),
+    Relative(CompiledRelativePath),
+}
+
+struct CompiledAbsolutePath {
+    matchers: Vec<globset::GlobMatcher>,
+    fallback: PathBuf,
+    dir_hint: bool,
+    has_drive: bool,
+    // Drive-less `//` specs: the pattern must canonicalize against
+    // the evaluation cwd drive (see absolute_pattern_path), which is
+    // only known at match time, so the rest is kept and the matcher
+    // is built per evaluation like the primary path does.
+    rest: Option<String>,
+}
+
+struct CompiledRelativePath {
+    matchers: Vec<globset::GlobMatcher>,
+    fallback: PathBuf,
+    dir_hint: bool,
+    matches_cwd_itself: bool,
+}
+
+impl CompiledPathMatcher {
+    fn compile(spec: &str) -> Self {
+        let dir_hint = spec.ends_with('/') || spec.ends_with("/**");
+        let trimmed = spec.trim_end_matches("/**").trim_end_matches('/');
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            return Self::Absolute(CompiledAbsolutePath {
+                matchers: Vec::new(),
+                fallback: PathBuf::new(),
+                dir_hint,
+                has_drive: false,
+                rest: Some(rest.to_string()),
+            });
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
+            return Self::Absolute(CompiledAbsolutePath::compile(home.join(rest), dir_hint));
+        }
+        let relative = if let Some(rest) = trimmed
+            .strip_prefix("./")
+            .or_else(|| trimmed.strip_prefix('/'))
+        {
+            rest.to_string()
+        } else if !trimmed.contains('/') {
+            if trimmed.is_empty() {
+                // Primary joins `**` with the empty spec, leaving a
+                // trailing slash in the glob (`cwd/**/`); keep that
+                // spelling so the shadow reproduces its matching.
+                "**/".to_string()
+            } else {
+                format!("**/{trimmed}")
+            }
+        } else {
+            trimmed.to_string()
+        };
+        Self::Relative(CompiledRelativePath::compile(relative, dir_hint))
+    }
+
+    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+        let cwd = ctx.cwd.to_path_buf();
+        let Some(targets) = ctx.path_targets() else {
+            return false;
+        };
+        match self {
+            CompiledPathMatcher::Absolute(absolute) => {
+                let rebuilt;
+                let absolute = match &absolute.rest {
+                    Some(rest) => {
+                        rebuilt = CompiledAbsolutePath::compile(
+                            absolute_pattern_path(&cwd, rest),
+                            absolute.dir_hint,
+                        );
+                        &rebuilt
+                    }
+                    None => absolute,
+                };
+                let selected: &[String] = if absolute.has_drive {
+                    &targets.absolute[..targets.absolute.len().min(1)]
+                } else {
+                    &targets.absolute[..]
+                };
+                glob_match_any(&absolute.matchers, selected)
+                    || fallback_match(&absolute.fallback, absolute.dir_hint, selected)
+            }
+            CompiledPathMatcher::Relative(relative) => {
+                // An empty relative target is the cwd itself. Primary
+                // matches it only through the component fallback for a
+                // pattern that normalizes to the cwd (for example
+                // `./.`); a relative `**` glob must not match it even
+                // though globset accepts an empty candidate.
+                let non_empty: Vec<&String> = targets
+                    .relative
+                    .iter()
+                    .filter(|target| !target.is_empty())
+                    .collect();
+                let globbed = relative.matchers.iter().any(|matcher| {
+                    non_empty.iter().any(|target| {
+                        matcher
+                            .is_match_candidate(&globset::Candidate::from_bytes(target.as_bytes()))
+                    })
+                });
+                globbed
+                    || fallback_match(&relative.fallback, relative.dir_hint, &targets.relative)
+                    || (relative.matches_cwd_itself
+                        && targets.relative.iter().any(|target| target.is_empty()))
+            }
+        }
+    }
+}
+
+impl CompiledAbsolutePath {
+    fn compile(pattern_path: PathBuf, dir_hint: bool) -> Self {
+        let pattern_slash = slash_path(&pattern_path);
+        Self {
+            matchers: compile_globs(&pattern_slash, dir_hint),
+            fallback: PathBuf::from(&pattern_slash),
+            dir_hint,
+            has_drive: has_drive_prefix(&pattern_path),
+            rest: None,
+        }
+    }
+}
+
+impl CompiledRelativePath {
+    fn compile(relative: String, dir_hint: bool) -> Self {
+        let pattern_slash = if cfg!(windows) {
+            relative.replace('\\', "/")
+        } else {
+            relative
+        };
+        // Primary builds this template as an absolute pattern
+        // (`cwd/**/`), which globset matches against nothing; the
+        // relative spelling `**/` would match every candidate.
+        // Keep only the component fallback for that one template.
+        let matchers = if pattern_slash == "**/" {
+            Vec::new()
+        } else {
+            compile_globs(&pattern_slash, dir_hint)
+        };
+        Self {
+            matches_cwd_itself: pattern_slash == "." || pattern_slash.is_empty(),
+            matchers,
+            fallback: PathBuf::from(&pattern_slash),
+            dir_hint,
+        }
+    }
+}
+
+fn compile_glob(pattern: &str) -> Option<globset::GlobMatcher> {
+    GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()
+        .ok()
+        .map(|g| g.compile_matcher())
+}
+
+fn compile_globs(pattern_slash: &str, dir_hint: bool) -> Vec<globset::GlobMatcher> {
+    let mut matchers = Vec::new();
+    if let Some(matcher) = compile_glob(pattern_slash) {
+        matchers.push(matcher);
+    }
+    if dir_hint && let Some(matcher) = compile_glob(&format!("{pattern_slash}/**")) {
+        matchers.push(matcher);
+    }
+    matchers
+}
+
+fn glob_match_any(matchers: &[globset::GlobMatcher], targets: &[String]) -> bool {
+    matchers.iter().any(|matcher| {
+        targets.iter().any(|target| {
+            matcher.is_match_candidate(&globset::Candidate::from_bytes(target.as_bytes()))
+        })
+    })
+}
+
+fn fallback_match(pattern: &Path, dir_hint: bool, targets: &[String]) -> bool {
+    targets.iter().any(|target| {
+        let target_pb = PathBuf::from(target);
+        target_pb.as_path() == pattern || (dir_hint && target_pb.starts_with(pattern))
+    })
+}
+
+fn slash_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if cfg!(windows) {
+        s.replace('\\', "/")
+    } else {
+        s.into_owned()
+    }
+}
+
+struct PathTargets {
+    absolute: Vec<String>,
+    relative: Vec<String>,
+}
+
+fn strip_cwd_prefix(cwd_slash: &str, target: &str) -> Option<String> {
+    if target == cwd_slash {
+        return Some(String::new());
+    }
+    if cwd_slash == "/" {
+        return target.strip_prefix('/').map(str::to_string);
+    }
+    target
+        .strip_prefix(&format!("{cwd_slash}/"))
+        .map(str::to_string)
+}
+
+fn compute_path_targets(cwd: &Path, candidate: &str) -> PathTargets {
+    let cwd_canonical = canonicalize_lenient(cwd);
+    let cwd_slash = slash_path(&cwd_canonical);
+    let target = canonicalize_lenient(&resolve_path(cwd, candidate));
+    let target_slash = slash_path(&target);
+    let mut absolute = vec![target_slash.clone()];
+    if let Some(stripped) = drive_stripped_target(&cwd_slash, &target_slash, cfg!(windows)) {
+        absolute.push(stripped);
+    }
+    let mut relative = Vec::new();
+    for target in &absolute {
+        if let Some(rest) = strip_cwd_prefix(&cwd_slash, target)
+            && !relative.contains(&rest)
+        {
+            relative.push(rest);
+        }
+    }
+    PathTargets { absolute, relative }
+}
+
+fn drive_stripped_target(cwd_slash: &str, target_slash: &str, is_windows: bool) -> Option<String> {
+    let cwd_drive = drive_prefix_of(cwd_slash);
+    let target_drive = drive_prefix_of(target_slash);
+    if is_windows && target_drive.is_some() && (cwd_drive.is_none() || cwd_drive == target_drive) {
+        Some(target_slash[2..].to_string())
+    } else {
+        None
+    }
+}
+
+struct ShadowEvalCtx<'a> {
+    tool_name: &'a str,
+    input: &'a Value,
+    cwd: &'a Path,
+    tool_norm: String,
+    tool_is_edit: bool,
+    tool_is_browser: bool,
+    tool_is_computer: bool,
+    tool_name_chars: Option<Vec<char>>,
+    bash_command_chars: Option<Vec<char>>,
+    browser_login_call: Option<bool>,
+    path_targets: Option<Option<PathTargets>>,
+}
+
+impl<'a> ShadowEvalCtx<'a> {
+    fn new(tool_name: &'a str, input: &'a Value, cwd: &'a Path) -> Self {
+        Self {
+            tool_name,
+            input,
+            cwd,
+            tool_norm: crate::browser::norm_tool_name(tool_name),
+            tool_is_edit: is_edit_tool(tool_name),
+            tool_is_browser: crate::browser::is_browser_tool(tool_name),
+            tool_is_computer: crate::computer::is_computer_tool(tool_name),
+            tool_name_chars: None,
+            bash_command_chars: None,
+            browser_login_call: None,
+            path_targets: None,
+        }
+    }
+
+    fn tool_name_chars(&mut self) -> &[char] {
+        if self.tool_name_chars.is_none() {
+            self.tool_name_chars = Some(self.tool_name.chars().collect());
+        }
+        self.tool_name_chars.as_deref().unwrap_or(&[])
+    }
+
+    fn bash_command_chars(&mut self) -> &[char] {
+        if self.bash_command_chars.is_none() {
+            let command = self
+                .input
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            self.bash_command_chars = Some(command.trim().chars().collect());
+        }
+        self.bash_command_chars.as_deref().unwrap_or(&[])
+    }
+
+    fn browser_login_call(&mut self) -> bool {
+        if self.browser_login_call.is_none() {
+            self.browser_login_call = Some(browser_login_call(self.tool_name, self.input));
+        }
+        self.browser_login_call.unwrap_or(false)
+    }
+
+    fn path_targets(&mut self) -> Option<&PathTargets> {
+        if self.path_targets.is_none() {
+            self.path_targets = Some(
+                path_arg(self.input).map(|candidate| compute_path_targets(self.cwd, candidate)),
+            );
+        }
+        self.path_targets
+            .as_ref()
+            .and_then(|targets| targets.as_ref())
+    }
+}
+
+fn compiled_any_rule(rules: &[CompiledRule], ctx: &mut ShadowEvalCtx) -> bool {
+    let tool_name = ctx.tool_name;
+    let cwd = ctx.cwd;
+    let subs: Vec<Value> = match bash_parts(tool_name, ctx.input) {
+        Some(Some(parts)) if parts.len() > 1 => parts
+            .into_iter()
+            .map(|p| serde_json::json!({ "command": p }))
+            .collect(),
+        _ => Vec::new(),
+    };
+    rules.iter().any(|rule| {
+        rule.matches(ctx)
+            || subs.iter().any(|sub| {
+                let mut sub_ctx = ShadowEvalCtx::new(tool_name, sub, cwd);
+                rule.matches(&mut sub_ctx)
+            })
+    })
+}
+
+fn compiled_allow_covers(
+    allow: &[CompiledRule],
+    dynamic: &[Arc<CompiledRule>],
+    ctx: &mut ShadowEvalCtx,
+) -> bool {
+    let any_allow = |ctx: &mut ShadowEvalCtx| {
+        allow.iter().any(|r| r.matches(ctx)) || dynamic.iter().any(|r| r.matches(ctx))
+    };
+    let any_tool_level_allow = |ctx: &mut ShadowEvalCtx| {
+        allow.iter().any(|r| r.tool_level() && r.matches(ctx))
+            || dynamic.iter().any(|r| r.tool_level() && r.matches(ctx))
+    };
+    match bash_parts(ctx.tool_name, ctx.input) {
+        None => any_allow(ctx),
+        Some(None) => any_tool_level_allow(ctx),
+        Some(Some(parts)) if parts.len() <= 1 => any_allow(ctx),
+        Some(Some(parts)) => parts.iter().all(|part| {
+            let sub = serde_json::json!({ "command": part });
+            let mut sub_ctx = ShadowEvalCtx::new(ctx.tool_name, &sub, ctx.cwd);
+            any_allow(&mut sub_ctx)
+        }),
+    }
+}
+
+impl RulePermissions {
+    fn primary_rule_outcome(&self, tool_name: &str, input: &Value, cwd: &Path) -> RuleOutcome {
+        if any_rule(&self.deny, tool_name, input, cwd, RuleKind::Deny).is_some() {
+            RuleOutcome::Deny
+        } else if any_rule(&self.ask, tool_name, input, cwd, RuleKind::Ask).is_some() {
+            RuleOutcome::Ask
+        } else if allow_covers(&self.effective_allow(), tool_name, input, cwd) {
+            RuleOutcome::Allow
+        } else {
+            RuleOutcome::None
+        }
+    }
+
+    fn shadow_record(&self, tool_name: &str, input: &Value, cwd: &Path) -> Option<ShadowRecord> {
+        let shadow = self.shadow.as_ref()?;
+        let primary_start = Instant::now();
+        let primary = self.primary_rule_outcome(tool_name, input, cwd);
+        let primary_latency = primary_start.elapsed();
+        let shadow_start = Instant::now();
+        let shadow_outcome = shadow.outcome(tool_name, input, cwd);
+        let shadow_latency = shadow_start.elapsed();
+        Some(ShadowRecord {
+            tool_name: tool_name.to_string(),
+            primary,
+            shadow: shadow_outcome,
+            primary_latency,
+            shadow_latency,
+            input_hash: shadow_input_hash(input),
+        })
+    }
+}
+
 pub struct RulePermissions {
     /// The mode decisions are evaluated under. A Mutex (not a plain
     /// field) so `session/set_mode` can change it through the shared
@@ -633,6 +1417,7 @@ pub struct RulePermissions {
     pub classifier: zen_core::ClassifierSettings,
 
     dynamic_allow: Mutex<Vec<String>>,
+    shadow: Option<ShadowRuleMatcher>,
 }
 
 impl RulePermissions {
@@ -647,6 +1432,7 @@ impl RulePermissions {
         allow.extend(cli_allow);
         let mut deny = settings.deny.clone();
         deny.extend(cli_deny);
+        let shadow = ShadowRuleMatcher::from_env(&allow, &settings.ask, &deny);
         Self {
             mode: Mutex::new(mode),
             allow,
@@ -655,6 +1441,7 @@ impl RulePermissions {
             local_settings_path,
             classifier: settings.classifier.clone(),
             dynamic_allow: Mutex::new(Vec::new()),
+            shadow,
         }
     }
 
@@ -784,6 +1571,9 @@ impl RulePermissions {
                     &result.1.reason_code,
                 )
             );
+        }
+        if let Some(record) = self.shadow_record(tool_name, input, &ctx.cwd()) {
+            eprintln!("{}", format_shadow_record(&record));
         }
         result
     }
@@ -1214,6 +2004,9 @@ impl PermissionChecker for RulePermissions {
                 dyn_rules.push(rule.to_string());
             }
         }
+        if let Some(shadow) = &self.shadow {
+            shadow.add_dynamic_allow(rule);
+        }
         if let Some(path) = &self.local_settings_path
             && let Err(e) = persist_allow_rule(path, rule)
         {
@@ -1621,6 +2414,1165 @@ mod permission_tests {
             PermissionDecision::Deny(r) => r.clone(),
             other => panic!("expected Deny, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn fs_args_inside_workdir_strips_quotes_before_path_check() {
+        let dir = tmpdir("fsargs");
+        let ctx = ctx_for(&dir);
+        let p = perms(PermissionMode::Default, &[], &[], &[], None);
+        // Plain relative paths inside the workdir pass.
+        assert!(p.fs_args_inside_workdir("cat notes.txt", &ctx));
+        assert!(p.fs_args_inside_workdir("cat \"notes.txt\"", &ctx));
+        // Escapes fail whether quoted or not: quotes are stripped
+        // before the path check, so a quoted escape cannot hide
+        // behind its quote characters.
+        assert!(!p.fs_args_inside_workdir("cat ../escape.txt", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat \"../escape.txt\"", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat '../escape.txt'", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat \"/etc/passwd\"", &ctx));
+        // Every argument must be inside, not just the first.
+        assert!(!p.fs_args_inside_workdir("cp notes.txt ../escape.txt", &ctx));
+        // A --opt=value argument is checked by its value after '='.
+        assert!(!p.fs_args_inside_workdir("cp --target-directory=/etc notes.txt", &ctx));
+        assert!(p.fs_args_inside_workdir("cp --target-directory=. notes.txt", &ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_ask_maps_each_mode() {
+        let plan = perms(PermissionMode::Plan, &[], &[], &[], None);
+        assert_eq!(deny_reason(&plan.resolve_ask("why".into())), "plan mode");
+        let dont = perms(PermissionMode::DontAsk, &[], &[], &[], None);
+        assert_eq!(
+            deny_reason(&dont.resolve_ask("why".into())),
+            "why (dontAsk mode denies prompts)"
+        );
+        let bypass = perms(PermissionMode::BypassPermissions, &[], &[], &[], None);
+        assert!(is_allow(&bypass.resolve_ask("why".into())));
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::AskAll,
+        ] {
+            let p = perms(mode, &[], &[], &[], None);
+            assert!(is_ask(&p.resolve_ask("why".into())), "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn persist_allow_rule_handles_blank_and_existing_files() {
+        let dir = tmpdir("persist");
+        let allow_of = |path: &Path| -> Value {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            v["permissions"]["allow"].clone()
+        };
+        // Whitespace-only and empty files count as fresh settings.
+        let blank = dir.join("blank.json");
+        std::fs::write(&blank, "  \n\t ").unwrap();
+        persist_allow_rule(&blank, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&blank), json!(["Bash(ls)"]));
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, "").unwrap();
+        persist_allow_rule(&empty, "Bash(pwd)").unwrap();
+        assert_eq!(allow_of(&empty), json!(["Bash(pwd)"]));
+        // Existing valid settings survive and gain the new rule.
+        let existing = dir.join("existing.json");
+        std::fs::write(
+            &existing,
+            r#"{"permissions":{"allow":["Read(a.txt)"]},"other":1}"#,
+        )
+        .unwrap();
+        persist_allow_rule(&existing, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&existing), json!(["Read(a.txt)", "Bash(ls)"]));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(v["other"], json!(1));
+        // A rule already present is not duplicated.
+        persist_allow_rule(&existing, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&existing), json!(["Read(a.txt)", "Bash(ls)"]));
+        // Invalid JSON and non-object shapes fall back to fresh
+        // settings instead of failing.
+        let invalid = dir.join("invalid.json");
+        std::fs::write(&invalid, "not json").unwrap();
+        persist_allow_rule(&invalid, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&invalid), json!(["Bash(ls)"]));
+        let array = dir.join("array.json");
+        std::fs::write(&array, "[]").unwrap();
+        persist_allow_rule(&array, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&array), json!(["Bash(ls)"]));
+        let bad_perms = dir.join("bad-perms.json");
+        std::fs::write(&bad_perms, r#"{"permissions":"nope"}"#).unwrap();
+        persist_allow_rule(&bad_perms, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&bad_perms), json!(["Bash(ls)"]));
+        let bad_allow = dir.join("bad-allow.json");
+        std::fs::write(&bad_allow, r#"{"permissions":{"allow":"nope"}}"#).unwrap();
+        persist_allow_rule(&bad_allow, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&bad_allow), json!(["Bash(ls)"]));
+        // A missing file in a missing directory is created.
+        let nested = dir.join("sub/settings.json");
+        persist_allow_rule(&nested, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&nested), json!(["Bash(ls)"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggested_rules_single_command_uses_raw_command() {
+        // One segment: the raw command is suggested verbatim, not
+        // the trimmed segment split_compound would produce.
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "  ls -la  "})),
+            vec!["Bash(  ls -la  )".to_string()]
+        );
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "ls -la;"})),
+            vec!["Bash(ls -la;)".to_string()]
+        );
+        // Compound command: one rule per segment.
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "ls && pwd"})),
+            vec!["Bash(ls)".to_string(), "Bash(pwd)".to_string()]
+        );
+        // Non-Bash tools delegate to the single-rule suggestion.
+        assert_eq!(
+            suggested_rules("Read", &json!({"file_path": "a.txt"})),
+            vec!["Read(a.txt)".to_string()]
+        );
+    }
+
+    fn shadow_perms(allow: &[&str], ask: &[&str], deny: &[&str]) -> RulePermissions {
+        let mut perms = perms(PermissionMode::Default, allow, ask, deny, None);
+        let shadow = ShadowRuleMatcher::new(&perms.allow, &perms.ask, &perms.deny);
+        perms.shadow = Some(shadow);
+        perms
+    }
+
+    struct ShadowFixture {
+        rule: &'static str,
+        kind: RuleKind,
+        tool: &'static str,
+        input: Value,
+    }
+
+    fn shadow_fixtures() -> Vec<ShadowFixture> {
+        let cmd = |c: &str| json!({ "command": c });
+        let file = |p: &str| json!({ "file_path": p });
+        vec![
+            ShadowFixture {
+                rule: "Bash",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("ls"),
+            },
+            ShadowFixture {
+                rule: "Read",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("x"),
+            },
+            ShadowFixture {
+                rule: "Read",
+                kind: RuleKind::Allow,
+                tool: "Write",
+                input: file("x"),
+            },
+            ShadowFixture {
+                rule: "Bash(*)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("anything"),
+            },
+            ShadowFixture {
+                rule: "mcp__files",
+                kind: RuleKind::Allow,
+                tool: "mcp__files__read",
+                input: json!({}),
+            },
+            ShadowFixture {
+                rule: "mcp__files",
+                kind: RuleKind::Allow,
+                tool: "mcp__other__read",
+                input: json!({}),
+            },
+            ShadowFixture {
+                rule: "mcp__srv__*",
+                kind: RuleKind::Allow,
+                tool: "mcp__srv__query",
+                input: json!({}),
+            },
+            ShadowFixture {
+                rule: "mcp__srv__*",
+                kind: RuleKind::Deny,
+                tool: "mcp__other__query",
+                input: json!({}),
+            },
+            ShadowFixture {
+                rule: "Bash(npm run test)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("npm run test"),
+            },
+            ShadowFixture {
+                rule: "Bash(npm run test)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("npm run test --watch"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff *)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git diff HEAD"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff *)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git diff"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff *)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git diff-index"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff*)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git diff-index --cached"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff*)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git status"),
+            },
+            ShadowFixture {
+                rule: "Bash(git diff:*)",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("git diff HEAD"),
+            },
+            ShadowFixture {
+                rule: "Bash(echo *)",
+                kind: RuleKind::Ask,
+                tool: "Bash",
+                input: cmd("echo hi"),
+            },
+            ShadowFixture {
+                rule: "Read(./.env)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file(".env"),
+            },
+            ShadowFixture {
+                rule: "Read(./.env)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/.env"),
+            },
+            ShadowFixture {
+                rule: "Edit(src/**)",
+                kind: RuleKind::Allow,
+                tool: "Edit",
+                input: file("src/main.rs"),
+            },
+            ShadowFixture {
+                rule: "Edit(src/**)",
+                kind: RuleKind::Allow,
+                tool: "Edit",
+                input: file("tests/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Edit(src/**)",
+                kind: RuleKind::Allow,
+                tool: "Write",
+                input: file("src/new.rs"),
+            },
+            ShadowFixture {
+                rule: "Write(//etc/hosts)",
+                kind: RuleKind::Allow,
+                tool: "Write",
+                input: file("/etc/hosts"),
+            },
+            ShadowFixture {
+                rule: "Write(//etc/hosts)",
+                kind: RuleKind::Allow,
+                tool: "Write",
+                input: file("etc/hosts"),
+            },
+            ShadowFixture {
+                rule: "Read(~/notes.txt)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("~/notes.txt"),
+            },
+            ShadowFixture {
+                rule: "Read(src/**, tests/**)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/x"),
+            },
+            ShadowFixture {
+                rule: "Read(/src/**)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(/src/**)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("/src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(//src/**)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("/src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(.env)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("a/b/.env"),
+            },
+            ShadowFixture {
+                rule: "Read(.env)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("a/.envrc"),
+            },
+            ShadowFixture {
+                rule: "Read(*.log)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("logs/x.log"),
+            },
+            ShadowFixture {
+                rule: "Read(*.log)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("x.log"),
+            },
+            ShadowFixture {
+                rule: "Read(src/*.rs)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(src/*.rs)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/deep/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(./secrets/**)",
+                kind: RuleKind::Deny,
+                tool: "Edit",
+                input: file("secrets/k"),
+            },
+            ShadowFixture {
+                rule: "Read(./secrets/**)",
+                kind: RuleKind::Deny,
+                tool: "Grep",
+                input: json!({ "pattern": "x", "path": "secrets" }),
+            },
+            ShadowFixture {
+                rule: "Read(./secrets/**)",
+                kind: RuleKind::Deny,
+                tool: "Glob",
+                input: json!({ "pattern": "*", "path": "secrets/sub" }),
+            },
+            ShadowFixture {
+                rule: "Read(./secrets/**)",
+                kind: RuleKind::Deny,
+                tool: "Write",
+                input: file("src/k"),
+            },
+            ShadowFixture {
+                rule: "WebFetch(domain:*.example.com)",
+                kind: RuleKind::Allow,
+                tool: "WebFetch",
+                input: json!({ "url": "https://api.example.com/x" }),
+            },
+            ShadowFixture {
+                rule: "WebFetch(domain:*.example.com)",
+                kind: RuleKind::Allow,
+                tool: "WebFetch",
+                input: json!({ "url": "https://example.com/x" }),
+            },
+            ShadowFixture {
+                rule: "WebFetch(domain:*)",
+                kind: RuleKind::Allow,
+                tool: "WebFetch",
+                input: json!({ "url": "https://anything.test/" }),
+            },
+            ShadowFixture {
+                rule: "WebFetch(domain:*)",
+                kind: RuleKind::Allow,
+                tool: "WebFetch",
+                input: json!({ "url": "" }),
+            },
+            ShadowFixture {
+                rule: "BrowserNavigate(domain:example.com)",
+                kind: RuleKind::Allow,
+                tool: "browser_navigate",
+                input: json!({ "url": "https://example.com/page" }),
+            },
+            ShadowFixture {
+                rule: "BrowserNavigate(domain:example.com)",
+                kind: RuleKind::Allow,
+                tool: "browser_navigate",
+                input: json!({ "url": "https://other.test/page" }),
+            },
+            ShadowFixture {
+                rule: "BrowserLogin(domain:example.com)",
+                kind: RuleKind::Allow,
+                tool: "browser_click",
+                input: json!({ "url": "https://example.com/login", "selector": "input[type=password]" }),
+            },
+            ShadowFixture {
+                rule: "BrowserLogin(domain:example.com)",
+                kind: RuleKind::Allow,
+                tool: "browser_click",
+                input: json!({ "url": "https://example.com/page", "selector": "#ok" }),
+            },
+            ShadowFixture {
+                rule: "ComputerType(hello)",
+                kind: RuleKind::Allow,
+                tool: "computer_type",
+                input: json!({ "text": "hello" }),
+            },
+            ShadowFixture {
+                rule: "UnknownTool(spec)",
+                kind: RuleKind::Allow,
+                tool: "UnknownTool",
+                input: json!({}),
+            },
+            ShadowFixture {
+                rule: "",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("ls"),
+            },
+            ShadowFixture {
+                rule: "Bash(",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("ls"),
+            },
+            ShadowFixture {
+                rule: "Bash()",
+                kind: RuleKind::Allow,
+                tool: "Bash",
+                input: cmd("ls"),
+            },
+            ShadowFixture {
+                rule: "Read(src/**)",
+                kind: RuleKind::Deny,
+                tool: "Read",
+                input: file("src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Bash(rm *)",
+                kind: RuleKind::Deny,
+                tool: "Bash",
+                input: cmd("rm -rf /tmp/x"),
+            },
+            ShadowFixture {
+                rule: "Read(/)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("."),
+            },
+            ShadowFixture {
+                rule: "Read(/)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("src/a.rs"),
+            },
+            ShadowFixture {
+                rule: "Read(.)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("."),
+            },
+            ShadowFixture {
+                rule: "Read(.)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("x"),
+            },
+            ShadowFixture {
+                rule: "Edit(src/)",
+                kind: RuleKind::Allow,
+                tool: "Edit",
+                input: file("src"),
+            },
+            ShadowFixture {
+                rule: "Read(../secret)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("../secret"),
+            },
+            ShadowFixture {
+                rule: "Read(src/../secret)",
+                kind: RuleKind::Allow,
+                tool: "Read",
+                input: file("secret"),
+            },
+        ]
+    }
+
+    #[test]
+    fn shadow_compiled_matcher_matches_primary_on_fixtures() {
+        let cwd = PathBuf::from("/work/proj");
+        let mut divergences = Vec::new();
+        for fixture in shadow_fixtures() {
+            let primary = rule_matches_kind(
+                fixture.rule,
+                fixture.tool,
+                &fixture.input,
+                &cwd,
+                fixture.kind,
+            );
+            let compiled = CompiledRule::compile(fixture.rule, fixture.kind);
+            let mut ctx = ShadowEvalCtx::new(fixture.tool, &fixture.input, &cwd);
+            let shadow = compiled.matches(&mut ctx);
+            if primary != shadow {
+                divergences.push(format!(
+                    "rule {:?} kind {:?} tool {} input {} primary={} shadow={}",
+                    fixture.rule, fixture.kind, fixture.tool, fixture.input, primary, shadow
+                ));
+            }
+        }
+        assert!(
+            divergences.is_empty(),
+            "shadow divergences:\n{}",
+            divergences.join("\n")
+        );
+    }
+
+    #[test]
+    fn shadow_fixture_measurement_report() {
+        let cwd = PathBuf::from("/work/proj");
+        let fixtures = shadow_fixtures();
+        let mut primary_ns: Vec<u128> = Vec::new();
+        let mut shadow_ns: Vec<u128> = Vec::new();
+        let mut divergences = 0usize;
+        for fixture in &fixtures {
+            let compiled = CompiledRule::compile(fixture.rule, fixture.kind);
+            for _ in 0..120 {
+                let start = Instant::now();
+                let primary = rule_matches_kind(
+                    fixture.rule,
+                    fixture.tool,
+                    &fixture.input,
+                    &cwd,
+                    fixture.kind,
+                );
+                primary_ns.push(start.elapsed().as_nanos());
+                let start = Instant::now();
+                let mut ctx = ShadowEvalCtx::new(fixture.tool, &fixture.input, &cwd);
+                let shadow = compiled.matches(&mut ctx);
+                shadow_ns.push(start.elapsed().as_nanos());
+                if primary != shadow {
+                    divergences += 1;
+                }
+                std::hint::black_box((primary, shadow));
+            }
+        }
+        assert_eq!(divergences, 0);
+        fn percentile(values: &[u128], p: f64) -> u128 {
+            let mut sorted = values.to_vec();
+            sorted.sort_unstable();
+            let idx = ((p * sorted.len() as f64).ceil() as usize)
+                .saturating_sub(1)
+                .min(sorted.len() - 1);
+            sorted[idx]
+        }
+        println!(
+            "SHADOW_FIXTURE_MEASUREMENT fixtures={} samples={} divergences={} primary_p50_ns={} primary_p95_ns={} shadow_p50_ns={} shadow_p95_ns={}",
+            fixtures.len(),
+            primary_ns.len(),
+            divergences,
+            percentile(&primary_ns, 0.50),
+            percentile(&primary_ns, 0.95),
+            percentile(&shadow_ns, 0.50),
+            percentile(&shadow_ns, 0.95)
+        );
+    }
+
+    #[test]
+    fn shadow_rule_outcomes_match_primary() {
+        let dir = tmpdir("shadow-outcomes");
+        let cases: Vec<(RulePermissions, &str, Value, RuleOutcome)> = vec![
+            (
+                shadow_perms(&["Bash(echo *)"], &[], &["Bash(rm *)"]),
+                "Bash",
+                json!({ "command": "echo $(rm -rf ~)" }),
+                RuleOutcome::Deny,
+            ),
+            (
+                shadow_perms(&["Bash(echo *)", "Bash(ls *)"], &[], &[]),
+                "Bash",
+                json!({ "command": "echo hi && ls" }),
+                RuleOutcome::Allow,
+            ),
+            (
+                shadow_perms(&["Bash(echo *)"], &[], &[]),
+                "Bash",
+                json!({ "command": "echo hi && ls" }),
+                RuleOutcome::None,
+            ),
+            (
+                shadow_perms(&["Bash(ls *)"], &["Bash(ls *)"], &[]),
+                "Bash",
+                json!({ "command": "ls -la" }),
+                RuleOutcome::Ask,
+            ),
+            (
+                shadow_perms(&[], &[], &["Read(./secrets/**)"]),
+                "Edit",
+                json!({ "file_path": "secrets/k" }),
+                RuleOutcome::Deny,
+            ),
+            (
+                shadow_perms(&["Read(src/**)"], &[], &[]),
+                "Read",
+                json!({ "file_path": "src/a.rs" }),
+                RuleOutcome::Allow,
+            ),
+            (
+                shadow_perms(&[], &[], &[]),
+                "Read",
+                json!({ "file_path": "src/a.rs" }),
+                RuleOutcome::None,
+            ),
+        ];
+        for (perms, tool, input, expected) in cases {
+            let record = perms
+                .shadow_record(tool, &input, &dir)
+                .expect("shadow enabled in test helper");
+            assert_eq!(
+                record.primary, expected,
+                "primary outcome for {tool} {input}"
+            );
+            assert_eq!(record.shadow, expected, "shadow outcome for {tool} {input}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_does_not_change_primary_decision_or_log_input() {
+        let dir = tmpdir("shadow-primary");
+        let ctx = ctx_for(&dir);
+        let plain = perms(
+            PermissionMode::Default,
+            &["Bash(echo *)"],
+            &[],
+            &["Bash(rm *)"],
+            None,
+        );
+        let shadowed = shadow_perms(&["Bash(echo *)"], &[], &["Bash(rm *)"]);
+        for command in ["echo hi", "rm -rf /tmp/x", "echo $(rm -rf ~)", "ls"] {
+            let input = json!({ "command": command });
+            assert_eq!(
+                format!("{:?}", plain.check("Bash", &input, false, &ctx)),
+                format!("{:?}", shadowed.check("Bash", &input, false, &ctx)),
+                "shadow changed primary decision for {command}"
+            );
+        }
+        let record = shadowed
+            .shadow_record("Bash", &json!({ "command": "echo SECRET_VALUE" }), &dir)
+            .expect("shadow enabled in test helper");
+        let line = format_shadow_record(&record);
+        assert!(line.contains("primary_decision=allow"), "{line}");
+        assert!(line.contains("shadow_decision=allow"), "{line}");
+        assert!(line.contains("input_hash="), "{line}");
+        assert!(!line.contains("SECRET_VALUE"), "{line}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_dynamic_allow_rule_is_compiled_on_add() {
+        let dir = tmpdir("shadow-dynamic");
+        let perms = shadow_perms(&[], &[], &[]);
+        perms.add_allow_rule("Bash(echo *)");
+        let record = perms
+            .shadow_record("Bash", &json!({ "command": "echo hi" }), &dir)
+            .expect("shadow enabled in test helper");
+        assert_eq!(record.primary, RuleOutcome::Allow);
+        assert_eq!(record.shadow, RuleOutcome::Allow);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shadow_absolute_path_rule_matches_symlinked_parent() {
+        let root = tmpdir("shadow-link");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("hosts"), "x").unwrap();
+        std::os::unix::fs::symlink(&real, root.join("link")).unwrap();
+        let cwd = PathBuf::from("/work/proj");
+        let rule = format!("Write(//{}/hosts)", root.join("link").display());
+        let input = json!({ "file_path": format!("/{}/hosts", root.join("link").display()) });
+        let primary = rule_matches(&rule, "Write", &input, &cwd);
+        let compiled = CompiledRule::compile(&rule, RuleKind::Allow);
+        let mut ctx = ShadowEvalCtx::new("Write", &input, &cwd);
+        let shadow = compiled.matches(&mut ctx);
+        assert!(primary);
+        assert_eq!(primary, shadow);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn shadow_outcomes(
+        perms: &RulePermissions,
+        tool: &str,
+        input: &Value,
+        dir: &Path,
+    ) -> (RuleOutcome, RuleOutcome) {
+        let record = perms
+            .shadow_record(tool, input, dir)
+            .expect("shadow enabled in test helper");
+        (record.primary, record.shadow)
+    }
+
+    #[test]
+    fn shadow_env_gate_controls_from_env() {
+        let prior = std::env::var("ZEN_SHADOW_RULE_MATCHER").ok();
+        unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") };
+        assert!(!shadow_enabled_from_env());
+        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "1") };
+        assert!(shadow_enabled_from_env());
+        let matcher = ShadowRuleMatcher::from_env(&["Bash(ls *)".to_string()], &[], &[])
+            .expect("env gate on builds a matcher");
+        let dir = tmpdir("shadow-env");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
+            RuleOutcome::Allow
+        );
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", " YES ") };
+        assert!(shadow_enabled_from_env());
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "off") };
+        assert!(!shadow_enabled_from_env());
+        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        match prior {
+            Some(v) => unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", v) },
+            None => unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_input_hash_is_stable_hex() {
+        let a = shadow_input_hash(&json!({ "command": "ls" }));
+        assert_eq!(a.len(), 12, "{a}");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_eq!(a, shadow_input_hash(&json!({ "command": "ls" })));
+        assert_ne!(a, shadow_input_hash(&json!({ "command": "pwd" })));
+    }
+
+    #[test]
+    fn shadow_record_format_sanitizes_tool_name() {
+        let record = ShadowRecord {
+            tool_name: "a b\u{1}c".to_string(),
+            primary: RuleOutcome::Allow,
+            shadow: RuleOutcome::None,
+            primary_latency: Duration::from_micros(3),
+            shadow_latency: Duration::from_micros(4),
+            input_hash: "0123456789ab".to_string(),
+        };
+        let line = format_shadow_record(&record);
+        assert!(line.contains("tool=a_b_c "), "{line}");
+        assert!(line.contains("primary_decision=allow"), "{line}");
+        assert!(line.contains("shadow_decision=none"), "{line}");
+        assert!(line.contains("input_hash=0123456789ab"), "{line}");
+    }
+
+    #[test]
+    fn shadow_dynamic_allow_adds_distinct_rules() {
+        let dir = tmpdir("shadow-dynamic-distinct");
+        let matcher = ShadowRuleMatcher::new(&[], &[], &[]);
+        matcher.add_dynamic_allow("Bash(ls *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
+            RuleOutcome::Allow
+        );
+        matcher.add_dynamic_allow("Bash(echo *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "echo hi" }), &dir),
+            RuleOutcome::Allow
+        );
+        matcher.add_dynamic_allow("Bash(ls *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "pwd" }), &dir),
+            RuleOutcome::None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_bare_wildcard_kind_gate() {
+        let dir = tmpdir("shadow-bare-wildcard");
+        let deny = shadow_perms(&[], &[], &["Bash*"]);
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let allow = shadow_perms(&["Bash*"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let mcp = shadow_perms(&["mcp__files*"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&mcp, "mcp__files__read", &json!({}), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_tool_level_flags() {
+        assert!(CompiledRule::compile("Bash(*)", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash()", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash", RuleKind::Allow).tool_level());
+        assert!(!CompiledRule::compile("Bash(ls *)", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("mcp__files", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash*", RuleKind::Deny).tool_level());
+        assert!(CompiledRule::compile("", RuleKind::Allow).tool_level());
+    }
+
+    #[test]
+    fn shadow_deny_read_guard_only_for_deny_read() {
+        let dir = tmpdir("shadow-deny-read-guard");
+        let allow_read = shadow_perms(&["Read(src/**)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &allow_read,
+                "Edit",
+                &json!({ "file_path": "src/a.rs" }),
+                &dir
+            ),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let deny_read = shadow_perms(&[], &[], &["Read(src/**)"]);
+        assert_eq!(
+            shadow_outcomes(
+                &deny_read,
+                "Edit",
+                &json!({ "file_path": "src/a.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        assert_eq!(
+            shadow_outcomes(&deny_read, "Grep", &json!({ "path": "src/a.rs" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_edit_rule_does_not_cover_read() {
+        let dir = tmpdir("shadow-edit-rule");
+        let perms = shadow_perms(&["Edit(src/**)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Edit", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Write", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_browser_rule_requires_same_norm() {
+        let dir = tmpdir("shadow-browser-norm");
+        let perms = shadow_perms(&["BrowserNavigate(domain:example.com)"], &[], &[]);
+        let input = json!({ "url": "https://example.com/x" });
+        assert_eq!(
+            shadow_outcomes(&perms, "browser_navigate", &input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "browser_click", &input, &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_computer_rule_requires_same_norm() {
+        let dir = tmpdir("shadow-computer-norm");
+        let perms = shadow_perms(&["ComputerClick"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "computer_click", &json!({}), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "computer_type", &json!({}), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "x" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_wildcard_match_chars_cases() {
+        let m = |p: &str, t: &str| {
+            wildcard_match_chars(
+                &p.chars().collect::<Vec<_>>(),
+                &t.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("abc", "abc"));
+        assert!(!m("abc", "abd"));
+        assert!(m("a*c", "abc"));
+        assert!(m("a*c", "ac"));
+        assert!(m("*a", "ba"));
+        assert!(!m("a*", "ba"));
+        assert!(m("", ""));
+        assert!(m("*", ""));
+        assert!(!m("", "a"));
+        assert!(m("a*b*c", "axxbyyc"));
+        assert!(!m("a*b*c", "acb"));
+        assert!(m("*a*b*", "xxaybzz"));
+        assert!(m("*a*b", "aab"));
+        assert!(m("a*b*b", "abb"));
+        assert!(!m("a*b*b", "ab"));
+        assert!(m("*a*a*a*b", "aaab"));
+        assert!(!m("*a*a*a*b", "aaa"));
+        assert!(m("*a*b*c*d*e", "aabbbcccdde"));
+        assert!(!m("*a*b*c*d*e", "aabbbcccd"));
+        assert!(!m("a*b*c*d*e", "edcba"));
+    }
+
+    #[test]
+    fn shadow_wildcard_match_chars_terminates() {
+        // Hang mutants in the star/backtrack increments must fail this
+        // test quickly instead of spinning until the harness timeout.
+        let run = |p: &str, t: &str| -> bool {
+            let pattern: Vec<char> = p.chars().collect();
+            let text: Vec<char> = t.chars().collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(wildcard_match_chars(&pattern, &text));
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("wildcard_match_chars({p:?}, {t:?}) did not terminate"))
+        };
+        assert!(run("a*c", "abc"));
+        assert!(run("*a*b", "aab"));
+        assert!(run("a*", "a"));
+        assert!(run("*", "abc"));
+        assert!(!run("*a*b", "aa"));
+    }
+
+    #[test]
+    fn anchored_absolute_candidate_uses_cwd_drive_on_windows() {
+        assert_eq!(
+            anchored_absolute_candidate("C:/work/proj", "Users/x/a.rs", true),
+            Some("C:/Users/x/a.rs".to_string())
+        );
+        assert_eq!(
+            anchored_absolute_candidate("d:/a/zencore", "Users/x/a.rs", true),
+            Some("d:/Users/x/a.rs".to_string())
+        );
+        assert_eq!(
+            anchored_absolute_candidate("/work/proj", "Users/x/a.rs", true),
+            None
+        );
+        assert_eq!(
+            anchored_absolute_candidate("work/proj", "Users/x/a.rs", true),
+            None
+        );
+        assert_eq!(
+            anchored_absolute_candidate("C:/work/proj", "Users/x/a.rs", false),
+            None
+        );
+        assert_eq!(anchored_absolute_candidate("", "Users/x/a.rs", true), None);
+        assert_eq!(
+            anchored_absolute_candidate("1:/work", "Users/x/a.rs", true),
+            None
+        );
+    }
+
+    #[test]
+    fn shadow_path_glob_and_fallback_branches() {
+        let dir = tmpdir("shadow-path-branches");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "x").unwrap();
+
+        // Absolute specs are drive-less (`//Users/...`): build the spec
+        // from the slash-normalized, drive-stripped temp dir so the same
+        // rule text is valid on Windows and Unix. A raw `dir.display()`
+        // on Windows yields `//C:\\...`, which neither matcher accepts.
+        // The matchers anchor the drive-less pattern to the cwd drive,
+        // so this also holds when the process drive differs (CI
+        // runners build on D: while temp dirs live on C:).
+        let dir_slash = dir.to_string_lossy().replace('\\', "/");
+        let dir_abs = dir_slash.trim_start_matches('/');
+        let dir_abs = if dir_abs.len() >= 2 && dir_abs.as_bytes()[1] == b':' {
+            dir_abs[2..].trim_start_matches('/')
+        } else {
+            dir_abs
+        };
+
+        // Absolute: glob matches through a wildcard component while the
+        // literal fallback cannot.
+        let abs_glob = shadow_perms(&[&format!("Read(//{dir_abs}/s*c/a.rs)")], &[], &[]);
+        let abs_input = json!({ "file_path": format!("{}/src/a.rs", dir.display()) });
+        assert_eq!(
+            shadow_outcomes(&abs_glob, "Read", &abs_input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Absolute: invalid glob, literal fallback matches exactly.
+        let abs_fallback = shadow_perms(&[&format!("Read(//{dir_abs}/src/a[.rs)")], &[], &[]);
+        let abs_fb_input = json!({ "file_path": format!("{}/src/a[.rs", dir.display()) });
+        assert_eq!(
+            shadow_outcomes(&abs_fallback, "Read", &abs_fb_input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: glob matches, fallback does not.
+        let rel_glob = shadow_perms(&["Read(s*c/a.rs)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&rel_glob, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: invalid glob, exact fallback matches.
+        let rel_fallback = shadow_perms(&["Read(src/a[.rs)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &rel_fallback,
+                "Read",
+                &json!({ "file_path": "src/a[.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: invalid glob with dir hint, prefix fallback matches.
+        let rel_dir_fallback = shadow_perms(&["Read(src/a[/)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &rel_dir_fallback,
+                "Read",
+                &json!({ "file_path": "src/a[/x.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_relative_cwd_itself_flag() {
+        assert!(CompiledRelativePath::compile(".".to_string(), false).matches_cwd_itself);
+        assert!(CompiledRelativePath::compile(String::new(), false).matches_cwd_itself);
+        assert!(!CompiledRelativePath::compile("src".to_string(), false).matches_cwd_itself);
+        let dir = tmpdir("shadow-cwd-itself");
+        let perms = shadow_perms(&["Read(./.)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "." }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_drive_stripped_target_windows_gate() {
+        assert_eq!(
+            drive_stripped_target("/x", "C:/a", true),
+            Some("/a".to_string())
+        );
+        assert_eq!(
+            drive_stripped_target("C:/x", "C:/a", true),
+            Some("/a".to_string())
+        );
+        assert_eq!(drive_stripped_target("D:/x", "C:/a", true), None);
+        assert_eq!(drive_stripped_target("/x", "C:/a", false), None);
+        assert_eq!(drive_stripped_target("/x", "/a", true), None);
+        assert_eq!(drive_stripped_target("C:/x", "/a", true), None);
+    }
+
+    #[test]
+    fn shadow_single_part_command_uses_whole_evaluation() {
+        let dir = tmpdir("shadow-single-part");
+        let deny = shadow_perms(&[], &[], &["Bash(ls)"]);
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls;" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let allow = shadow_perms(&["Bash(ls *)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "ls;" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_unparseable_command_requires_tool_level() {
+        let dir = tmpdir("shadow-unparseable");
+        let specd = shadow_perms(&["Bash(ls *)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&specd, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let tool_level = shadow_perms(&["Bash"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&tool_level, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let dynamic_specd = shadow_perms(&[], &[], &[]);
+        dynamic_specd.add_allow_rule("Bash(ls *)");
+        assert_eq!(
+            shadow_outcomes(&dynamic_specd, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let dynamic_tool_level = shadow_perms(&[], &[], &[]);
+        dynamic_tool_level.add_allow_rule("Bash");
+        assert_eq!(
+            shadow_outcomes(
+                &dynamic_tool_level,
+                "Bash",
+                &json!({ "command": "ls &&" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

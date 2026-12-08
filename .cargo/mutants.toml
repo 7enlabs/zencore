@@ -906,4 +906,22 @@ exclude_re = [
   "replace <impl WindowBackend for MacWindowBackend>::(launch|launch_url|focus|close|unsaved_state|window_for_pid) ->",
   # Issue #684, agent_run.rs base_agent_config (line 714, col 9):
   # Issue #684, agent_run.rs base_agent_config (line 715, col 9):
+  # PR #725, permissions.rs persist_allow_rule (line 2025, col 21):
+  # replace match guard !text.trim().is_empty() with true.
+  # EQUIVALENT (proof by case split on the file text, verified
+  # 2026-12-08 by applying the mutant and running the zen-tools
+  # suite green): when the text is empty or whitespace-only the
+  # original falls to the catch-all arm and uses a fresh empty
+  # object; the mutant takes the parse arm, serde_json::from_str
+  # fails on whitespace-only input, and unwrap_or_else yields the
+  # same fresh empty object. When the text has any non-whitespace
+  # character both versions take the parse arm. The resulting
+  # root value is identical for every input, so no test can kill
+  # this mutant. The sibling guard mutants (with false, delete !)
+  # are killed by persist_allow_rule_handles_blank_and_existing_files.
+  # EXPIRY: if the parse arm stops falling back to a fresh empty
+  # object on parse failure, or the catch-all arm gains different
+  # behaviour, this mutant stops being equivalent: remove this
+  # exclusion and kill it with a whitespace-only settings file.
+  "permissions\\.rs:2025:21: replace match guard !text\\.trim\\(\\)\\.is_empty\\(\\) with true in persist_allow_rule",
 ]
