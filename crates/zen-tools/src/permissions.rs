@@ -3225,9 +3225,21 @@ mod permission_tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("src/a.rs"), "x").unwrap();
 
+        // Absolute specs are drive-less (`//Users/...`): build the spec
+        // from the slash-normalized, drive-stripped temp dir so the same
+        // rule text is valid on Windows and Unix. A raw `dir.display()`
+        // on Windows yields `//C:\\...`, which neither matcher accepts.
+        let dir_slash = dir.to_string_lossy().replace('\\', "/");
+        let dir_abs = dir_slash.trim_start_matches('/');
+        let dir_abs = if dir_abs.len() >= 2 && dir_abs.as_bytes()[1] == b':' {
+            dir_abs[2..].trim_start_matches('/')
+        } else {
+            dir_abs
+        };
+
         // Absolute: glob matches through a wildcard component while the
         // literal fallback cannot.
-        let abs_glob = shadow_perms(&[&format!("Read(//{}/s*c/a.rs)", dir.display())], &[], &[]);
+        let abs_glob = shadow_perms(&[&format!("Read(//{dir_abs}/s*c/a.rs)")], &[], &[]);
         let abs_input = json!({ "file_path": format!("{}/src/a.rs", dir.display()) });
         assert_eq!(
             shadow_outcomes(&abs_glob, "Read", &abs_input, &dir),
@@ -3235,8 +3247,7 @@ mod permission_tests {
         );
 
         // Absolute: invalid glob, literal fallback matches exactly.
-        let abs_fallback =
-            shadow_perms(&[&format!("Read(//{}/src/a[.rs)", dir.display())], &[], &[]);
+        let abs_fallback = shadow_perms(&[&format!("Read(//{dir_abs}/src/a[.rs)")], &[], &[]);
         let abs_fb_input = json!({ "file_path": format!("{}/src/a[.rs", dir.display()) });
         assert_eq!(
             shadow_outcomes(&abs_fallback, "Read", &abs_fb_input, &dir),
