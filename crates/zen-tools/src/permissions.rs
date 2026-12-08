@@ -979,29 +979,26 @@ impl CompiledBash {
 }
 
 fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star: Option<usize> = None;
-    let mut mark = 0usize;
-    while ti < text.len() {
-        if pi < pattern.len() && pattern[pi] == '*' {
-            star = Some(pi);
-            mark = ti;
-            pi += 1;
-        } else if pi < pattern.len() && pattern[pi] == text[ti] {
-            pi += 1;
-            ti += 1;
-        } else if let Some(s) = star {
-            pi = s + 1;
-            mark += 1;
-            ti = mark;
+    // Two-row dynamic programming over pattern x text. Bounded
+    // O(pattern * text) work with no backtracking loop, so the
+    // shadow matcher always terminates in predictable time.
+    let mut prev = vec![false; text.len() + 1];
+    prev[0] = true;
+    for &pc in pattern {
+        let mut cur = vec![false; text.len() + 1];
+        if pc == '*' {
+            cur[0] = prev[0];
+            for ti in 1..=text.len() {
+                cur[ti] = prev[ti] || cur[ti - 1];
+            }
         } else {
-            return false;
+            for ti in 1..=text.len() {
+                cur[ti] = prev[ti - 1] && pc == text[ti - 1];
+            }
         }
+        prev = cur;
     }
-    while pi < pattern.len() && pattern[pi] == '*' {
-        pi += 1;
-    }
-    pi == pattern.len()
+    prev[text.len()]
 }
 
 enum CompiledPathMatcher {
@@ -1198,11 +1195,8 @@ fn compute_path_targets(cwd: &Path, candidate: &str) -> PathTargets {
     let target = canonicalize_lenient(&resolve_path(cwd, candidate));
     let target_slash = slash_path(&target);
     let mut absolute = vec![target_slash.clone()];
-    let cwd_drive = drive_prefix_of(&cwd_slash);
-    let target_drive = drive_prefix_of(&target_slash);
-    if cfg!(windows) && target_drive.is_some() && (cwd_drive.is_none() || cwd_drive == target_drive)
-    {
-        absolute.push(target_slash[2..].to_string());
+    if let Some(stripped) = drive_stripped_target(&cwd_slash, &target_slash, cfg!(windows)) {
+        absolute.push(stripped);
     }
     let mut relative = Vec::new();
     for target in &absolute {
@@ -1213,6 +1207,16 @@ fn compute_path_targets(cwd: &Path, candidate: &str) -> PathTargets {
         }
     }
     PathTargets { absolute, relative }
+}
+
+fn drive_stripped_target(cwd_slash: &str, target_slash: &str, is_windows: bool) -> Option<String> {
+    let cwd_drive = drive_prefix_of(cwd_slash);
+    let target_drive = drive_prefix_of(target_slash);
+    if is_windows && target_drive.is_some() && (cwd_drive.is_none() || cwd_drive == target_drive) {
+        Some(target_slash[2..].to_string())
+    } else {
+        None
+    }
 }
 
 struct ShadowEvalCtx<'a> {
@@ -2959,6 +2963,409 @@ mod permission_tests {
         assert!(primary);
         assert_eq!(primary, shadow);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn shadow_outcomes(
+        perms: &RulePermissions,
+        tool: &str,
+        input: &Value,
+        dir: &Path,
+    ) -> (RuleOutcome, RuleOutcome) {
+        let record = perms
+            .shadow_record(tool, input, dir)
+            .expect("shadow enabled in test helper");
+        (record.primary, record.shadow)
+    }
+
+    #[test]
+    fn shadow_env_gate_controls_from_env() {
+        let prior = std::env::var("ZEN_SHADOW_RULE_MATCHER").ok();
+        unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") };
+        assert!(!shadow_enabled_from_env());
+        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "1") };
+        assert!(shadow_enabled_from_env());
+        let matcher = ShadowRuleMatcher::from_env(&["Bash(ls *)".to_string()], &[], &[])
+            .expect("env gate on builds a matcher");
+        let dir = tmpdir("shadow-env");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
+            RuleOutcome::Allow
+        );
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", " YES ") };
+        assert!(shadow_enabled_from_env());
+        unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "off") };
+        assert!(!shadow_enabled_from_env());
+        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        match prior {
+            Some(v) => unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", v) },
+            None => unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") },
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_input_hash_is_stable_hex() {
+        let a = shadow_input_hash(&json!({ "command": "ls" }));
+        assert_eq!(a.len(), 12, "{a}");
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_eq!(a, shadow_input_hash(&json!({ "command": "ls" })));
+        assert_ne!(a, shadow_input_hash(&json!({ "command": "pwd" })));
+    }
+
+    #[test]
+    fn shadow_record_format_sanitizes_tool_name() {
+        let record = ShadowRecord {
+            tool_name: "a b\u{1}c".to_string(),
+            primary: RuleOutcome::Allow,
+            shadow: RuleOutcome::None,
+            primary_latency: Duration::from_micros(3),
+            shadow_latency: Duration::from_micros(4),
+            input_hash: "0123456789ab".to_string(),
+        };
+        let line = format_shadow_record(&record);
+        assert!(line.contains("tool=a_b_c "), "{line}");
+        assert!(line.contains("primary_decision=allow"), "{line}");
+        assert!(line.contains("shadow_decision=none"), "{line}");
+        assert!(line.contains("input_hash=0123456789ab"), "{line}");
+    }
+
+    #[test]
+    fn shadow_dynamic_allow_adds_distinct_rules() {
+        let dir = tmpdir("shadow-dynamic-distinct");
+        let matcher = ShadowRuleMatcher::new(&[], &[], &[]);
+        matcher.add_dynamic_allow("Bash(ls *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
+            RuleOutcome::Allow
+        );
+        matcher.add_dynamic_allow("Bash(echo *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "echo hi" }), &dir),
+            RuleOutcome::Allow
+        );
+        matcher.add_dynamic_allow("Bash(ls *)");
+        assert_eq!(
+            matcher.outcome("Bash", &json!({ "command": "pwd" }), &dir),
+            RuleOutcome::None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_bare_wildcard_kind_gate() {
+        let dir = tmpdir("shadow-bare-wildcard");
+        let deny = shadow_perms(&[], &[], &["Bash*"]);
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let allow = shadow_perms(&["Bash*"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let mcp = shadow_perms(&["mcp__files*"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&mcp, "mcp__files__read", &json!({}), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_tool_level_flags() {
+        assert!(CompiledRule::compile("Bash(*)", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash()", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash", RuleKind::Allow).tool_level());
+        assert!(!CompiledRule::compile("Bash(ls *)", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("mcp__files", RuleKind::Allow).tool_level());
+        assert!(CompiledRule::compile("Bash*", RuleKind::Deny).tool_level());
+        assert!(CompiledRule::compile("", RuleKind::Allow).tool_level());
+    }
+
+    #[test]
+    fn shadow_deny_read_guard_only_for_deny_read() {
+        let dir = tmpdir("shadow-deny-read-guard");
+        let allow_read = shadow_perms(&["Read(src/**)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &allow_read,
+                "Edit",
+                &json!({ "file_path": "src/a.rs" }),
+                &dir
+            ),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let deny_read = shadow_perms(&[], &[], &["Read(src/**)"]);
+        assert_eq!(
+            shadow_outcomes(
+                &deny_read,
+                "Edit",
+                &json!({ "file_path": "src/a.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        assert_eq!(
+            shadow_outcomes(&deny_read, "Grep", &json!({ "path": "src/a.rs" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_edit_rule_does_not_cover_read() {
+        let dir = tmpdir("shadow-edit-rule");
+        let perms = shadow_perms(&["Edit(src/**)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Edit", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Write", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_browser_rule_requires_same_norm() {
+        let dir = tmpdir("shadow-browser-norm");
+        let perms = shadow_perms(&["BrowserNavigate(domain:example.com)"], &[], &[]);
+        let input = json!({ "url": "https://example.com/x" });
+        assert_eq!(
+            shadow_outcomes(&perms, "browser_navigate", &input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "browser_click", &input, &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_computer_rule_requires_same_norm() {
+        let dir = tmpdir("shadow-computer-norm");
+        let perms = shadow_perms(&["ComputerClick"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "computer_click", &json!({}), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "computer_type", &json!({}), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "x" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_wildcard_match_chars_cases() {
+        let m = |p: &str, t: &str| {
+            wildcard_match_chars(
+                &p.chars().collect::<Vec<_>>(),
+                &t.chars().collect::<Vec<_>>(),
+            )
+        };
+        assert!(m("abc", "abc"));
+        assert!(!m("abc", "abd"));
+        assert!(m("a*c", "abc"));
+        assert!(m("a*c", "ac"));
+        assert!(m("*a", "ba"));
+        assert!(!m("a*", "ba"));
+        assert!(m("", ""));
+        assert!(m("*", ""));
+        assert!(!m("", "a"));
+        assert!(m("a*b*c", "axxbyyc"));
+        assert!(!m("a*b*c", "acb"));
+        assert!(m("*a*b*", "xxaybzz"));
+        assert!(m("*a*b", "aab"));
+        assert!(m("a*b*b", "abb"));
+        assert!(!m("a*b*b", "ab"));
+        assert!(m("*a*a*a*b", "aaab"));
+        assert!(!m("*a*a*a*b", "aaa"));
+        assert!(m("*a*b*c*d*e", "aabbbcccdde"));
+        assert!(!m("*a*b*c*d*e", "aabbbcccd"));
+        assert!(!m("a*b*c*d*e", "edcba"));
+    }
+
+    #[test]
+    fn shadow_wildcard_match_chars_terminates() {
+        // Hang mutants in the star/backtrack increments must fail this
+        // test quickly instead of spinning until the harness timeout.
+        let run = |p: &str, t: &str| -> bool {
+            let pattern: Vec<char> = p.chars().collect();
+            let text: Vec<char> = t.chars().collect();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(wildcard_match_chars(&pattern, &text));
+            });
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("wildcard_match_chars({p:?}, {t:?}) did not terminate"))
+        };
+        assert!(run("a*c", "abc"));
+        assert!(run("*a*b", "aab"));
+        assert!(run("a*", "a"));
+        assert!(run("*", "abc"));
+        assert!(!run("*a*b", "aa"));
+    }
+
+    #[test]
+    fn shadow_path_glob_and_fallback_branches() {
+        let dir = tmpdir("shadow-path-branches");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.rs"), "x").unwrap();
+
+        // Absolute: glob matches through a wildcard component while the
+        // literal fallback cannot.
+        let abs_glob = shadow_perms(&[&format!("Read(//{}/s*c/a.rs)", dir.display())], &[], &[]);
+        let abs_input = json!({ "file_path": format!("{}/src/a.rs", dir.display()) });
+        assert_eq!(
+            shadow_outcomes(&abs_glob, "Read", &abs_input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Absolute: invalid glob, literal fallback matches exactly.
+        let abs_fallback =
+            shadow_perms(&[&format!("Read(//{}/src/a[.rs)", dir.display())], &[], &[]);
+        let abs_fb_input = json!({ "file_path": format!("{}/src/a[.rs", dir.display()) });
+        assert_eq!(
+            shadow_outcomes(&abs_fallback, "Read", &abs_fb_input, &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: glob matches, fallback does not.
+        let rel_glob = shadow_perms(&["Read(s*c/a.rs)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&rel_glob, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: invalid glob, exact fallback matches.
+        let rel_fallback = shadow_perms(&["Read(src/a[.rs)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &rel_fallback,
+                "Read",
+                &json!({ "file_path": "src/a[.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        // Relative: invalid glob with dir hint, prefix fallback matches.
+        let rel_dir_fallback = shadow_perms(&["Read(src/a[/)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(
+                &rel_dir_fallback,
+                "Read",
+                &json!({ "file_path": "src/a[/x.rs" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_relative_cwd_itself_flag() {
+        assert!(CompiledRelativePath::compile(".".to_string(), false).matches_cwd_itself);
+        assert!(CompiledRelativePath::compile(String::new(), false).matches_cwd_itself);
+        assert!(!CompiledRelativePath::compile("src".to_string(), false).matches_cwd_itself);
+        let dir = tmpdir("shadow-cwd-itself");
+        let perms = shadow_perms(&["Read(./.)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "." }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        assert_eq!(
+            shadow_outcomes(&perms, "Read", &json!({ "file_path": "src/a.rs" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_drive_stripped_target_windows_gate() {
+        assert_eq!(
+            drive_stripped_target("/x", "C:/a", true),
+            Some("/a".to_string())
+        );
+        assert_eq!(
+            drive_stripped_target("C:/x", "C:/a", true),
+            Some("/a".to_string())
+        );
+        assert_eq!(drive_stripped_target("D:/x", "C:/a", true), None);
+        assert_eq!(drive_stripped_target("/x", "C:/a", false), None);
+        assert_eq!(drive_stripped_target("/x", "/a", true), None);
+        assert_eq!(drive_stripped_target("C:/x", "/a", true), None);
+    }
+
+    #[test]
+    fn shadow_single_part_command_uses_whole_evaluation() {
+        let dir = tmpdir("shadow-single-part");
+        let deny = shadow_perms(&[], &[], &["Bash(ls)"]);
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls;" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&deny, "Bash", &json!({ "command": "ls" }), &dir),
+            (RuleOutcome::Deny, RuleOutcome::Deny)
+        );
+        let allow = shadow_perms(&["Bash(ls *)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "ls;" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        assert_eq!(
+            shadow_outcomes(&allow, "Bash", &json!({ "command": "" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shadow_unparseable_command_requires_tool_level() {
+        let dir = tmpdir("shadow-unparseable");
+        let specd = shadow_perms(&["Bash(ls *)"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&specd, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let tool_level = shadow_perms(&["Bash"], &[], &[]);
+        assert_eq!(
+            shadow_outcomes(&tool_level, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let dynamic_specd = shadow_perms(&[], &[], &[]);
+        dynamic_specd.add_allow_rule("Bash(ls *)");
+        assert_eq!(
+            shadow_outcomes(&dynamic_specd, "Bash", &json!({ "command": "ls &&" }), &dir),
+            (RuleOutcome::None, RuleOutcome::None)
+        );
+        let dynamic_tool_level = shadow_perms(&[], &[], &[]);
+        dynamic_tool_level.add_allow_rule("Bash");
+        assert_eq!(
+            shadow_outcomes(
+                &dynamic_tool_level,
+                "Bash",
+                &json!({ "command": "ls &&" }),
+                &dir
+            ),
+            (RuleOutcome::Allow, RuleOutcome::Allow)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
