@@ -58,10 +58,7 @@ fn rule_pattern_path(cwd: &Path, spec: &str) -> (PathBuf, bool) {
         // so an absolute pattern must be too: on macOS /etc is a
         // symlink to /private/etc, and //etc/hosts would never meet
         // the canonical target /private/etc/hosts (issue #156).
-        (
-            canonicalize_lenient(&PathBuf::from(format!("/{}", rest))),
-            dir_hint,
-        )
+        (absolute_pattern_path(cwd, rest), dir_hint)
     } else if let Some(rest) = spec.strip_prefix("~/") {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
         (home.join(rest), dir_hint)
@@ -89,6 +86,27 @@ fn drive_prefix_of(slash_path: &str) -> Option<&str> {
         Some(&slash_path[..2])
     } else {
         None
+    }
+}
+
+fn anchored_absolute_candidate(cwd_slash: &str, rest: &str, is_windows: bool) -> Option<String> {
+    if !is_windows {
+        return None;
+    }
+    drive_prefix_of(cwd_slash).map(|drive| format!("{drive}/{rest}"))
+}
+
+fn absolute_pattern_path(cwd: &Path, rest: &str) -> PathBuf {
+    // On Windows a drive-less absolute pattern canonicalizes against
+    // the process drive, which may differ from the cwd drive (CI
+    // runners build on D: while temp dirs live on C:), so the pattern
+    // would never meet the canonical target. Anchor it to the cwd
+    // drive: a drive-less spec only ever matches targets on the cwd
+    // drive (see path_rule_matches).
+    let cwd_slash = cwd.to_string_lossy().replace('\\', "/");
+    match anchored_absolute_candidate(&cwd_slash, rest, cfg!(windows)) {
+        Some(candidate) => canonicalize_lenient(&PathBuf::from(candidate)),
+        None => canonicalize_lenient(&PathBuf::from(format!("/{rest}"))),
     }
 }
 
@@ -1011,6 +1029,11 @@ struct CompiledAbsolutePath {
     fallback: PathBuf,
     dir_hint: bool,
     has_drive: bool,
+    // Drive-less `//` specs: the pattern must canonicalize against
+    // the evaluation cwd drive (see absolute_pattern_path), which is
+    // only known at match time, so the rest is kept and the matcher
+    // is built per evaluation like the primary path does.
+    rest: Option<String>,
 }
 
 struct CompiledRelativePath {
@@ -1025,8 +1048,13 @@ impl CompiledPathMatcher {
         let dir_hint = spec.ends_with('/') || spec.ends_with("/**");
         let trimmed = spec.trim_end_matches("/**").trim_end_matches('/');
         if let Some(rest) = trimmed.strip_prefix("//") {
-            let pattern_path = canonicalize_lenient(&PathBuf::from(format!("/{rest}")));
-            return Self::Absolute(CompiledAbsolutePath::compile(pattern_path, dir_hint));
+            return Self::Absolute(CompiledAbsolutePath {
+                matchers: Vec::new(),
+                fallback: PathBuf::new(),
+                dir_hint,
+                has_drive: false,
+                rest: Some(rest.to_string()),
+            });
         }
         if let Some(rest) = trimmed.strip_prefix("~/") {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
@@ -1053,11 +1081,23 @@ impl CompiledPathMatcher {
     }
 
     fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+        let cwd = ctx.cwd.to_path_buf();
         let Some(targets) = ctx.path_targets() else {
             return false;
         };
         match self {
             CompiledPathMatcher::Absolute(absolute) => {
+                let rebuilt;
+                let absolute = match &absolute.rest {
+                    Some(rest) => {
+                        rebuilt = CompiledAbsolutePath::compile(
+                            absolute_pattern_path(&cwd, rest),
+                            absolute.dir_hint,
+                        );
+                        &rebuilt
+                    }
+                    None => absolute,
+                };
                 let selected: &[String] = if absolute.has_drive {
                     &targets.absolute[..targets.absolute.len().min(1)]
                 } else {
@@ -1100,6 +1140,7 @@ impl CompiledAbsolutePath {
             fallback: PathBuf::from(&pattern_slash),
             dir_hint,
             has_drive: has_drive_prefix(&pattern_path),
+            rest: None,
         }
     }
 }
@@ -3220,6 +3261,35 @@ mod permission_tests {
     }
 
     #[test]
+    fn anchored_absolute_candidate_uses_cwd_drive_on_windows() {
+        assert_eq!(
+            anchored_absolute_candidate("C:/work/proj", "Users/x/a.rs", true),
+            Some("C:/Users/x/a.rs".to_string())
+        );
+        assert_eq!(
+            anchored_absolute_candidate("d:/a/zencore", "Users/x/a.rs", true),
+            Some("d:/Users/x/a.rs".to_string())
+        );
+        assert_eq!(
+            anchored_absolute_candidate("/work/proj", "Users/x/a.rs", true),
+            None
+        );
+        assert_eq!(
+            anchored_absolute_candidate("work/proj", "Users/x/a.rs", true),
+            None
+        );
+        assert_eq!(
+            anchored_absolute_candidate("C:/work/proj", "Users/x/a.rs", false),
+            None
+        );
+        assert_eq!(anchored_absolute_candidate("", "Users/x/a.rs", true), None);
+        assert_eq!(
+            anchored_absolute_candidate("1:/work", "Users/x/a.rs", true),
+            None
+        );
+    }
+
+    #[test]
     fn shadow_path_glob_and_fallback_branches() {
         let dir = tmpdir("shadow-path-branches");
         std::fs::create_dir_all(dir.join("src")).unwrap();
@@ -3229,6 +3299,9 @@ mod permission_tests {
         // from the slash-normalized, drive-stripped temp dir so the same
         // rule text is valid on Windows and Unix. A raw `dir.display()`
         // on Windows yields `//C:\\...`, which neither matcher accepts.
+        // The matchers anchor the drive-less pattern to the cwd drive,
+        // so this also holds when the process drive differs (CI
+        // runners build on D: while temp dirs live on C:).
         let dir_slash = dir.to_string_lossy().replace('\\', "/");
         let dir_abs = dir_slash.trim_start_matches('/');
         let dir_abs = if dir_abs.len() >= 2 && dir_abs.as_bytes()[1] == b':' {
