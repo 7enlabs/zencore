@@ -2416,6 +2416,129 @@ mod permission_tests {
         }
     }
 
+    #[test]
+    fn fs_args_inside_workdir_strips_quotes_before_path_check() {
+        let dir = tmpdir("fsargs");
+        let ctx = ctx_for(&dir);
+        let p = perms(PermissionMode::Default, &[], &[], &[], None);
+        // Plain relative paths inside the workdir pass.
+        assert!(p.fs_args_inside_workdir("cat notes.txt", &ctx));
+        assert!(p.fs_args_inside_workdir("cat \"notes.txt\"", &ctx));
+        // Escapes fail whether quoted or not: quotes are stripped
+        // before the path check, so a quoted escape cannot hide
+        // behind its quote characters.
+        assert!(!p.fs_args_inside_workdir("cat ../escape.txt", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat \"../escape.txt\"", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat '../escape.txt'", &ctx));
+        assert!(!p.fs_args_inside_workdir("cat \"/etc/passwd\"", &ctx));
+        // Every argument must be inside, not just the first.
+        assert!(!p.fs_args_inside_workdir("cp notes.txt ../escape.txt", &ctx));
+        // A --opt=value argument is checked by its value after '='.
+        assert!(!p.fs_args_inside_workdir("cp --target-directory=/etc notes.txt", &ctx));
+        assert!(p.fs_args_inside_workdir("cp --target-directory=. notes.txt", &ctx));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_ask_maps_each_mode() {
+        let plan = perms(PermissionMode::Plan, &[], &[], &[], None);
+        assert_eq!(deny_reason(&plan.resolve_ask("why".into())), "plan mode");
+        let dont = perms(PermissionMode::DontAsk, &[], &[], &[], None);
+        assert_eq!(
+            deny_reason(&dont.resolve_ask("why".into())),
+            "why (dontAsk mode denies prompts)"
+        );
+        let bypass = perms(PermissionMode::BypassPermissions, &[], &[], &[], None);
+        assert!(is_allow(&bypass.resolve_ask("why".into())));
+        for mode in [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::AskAll,
+        ] {
+            let p = perms(mode, &[], &[], &[], None);
+            assert!(is_ask(&p.resolve_ask("why".into())), "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn persist_allow_rule_handles_blank_and_existing_files() {
+        let dir = tmpdir("persist");
+        let allow_of = |path: &Path| -> Value {
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            v["permissions"]["allow"].clone()
+        };
+        // Whitespace-only and empty files count as fresh settings.
+        let blank = dir.join("blank.json");
+        std::fs::write(&blank, "  \n\t ").unwrap();
+        persist_allow_rule(&blank, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&blank), json!(["Bash(ls)"]));
+        let empty = dir.join("empty.json");
+        std::fs::write(&empty, "").unwrap();
+        persist_allow_rule(&empty, "Bash(pwd)").unwrap();
+        assert_eq!(allow_of(&empty), json!(["Bash(pwd)"]));
+        // Existing valid settings survive and gain the new rule.
+        let existing = dir.join("existing.json");
+        std::fs::write(
+            &existing,
+            r#"{"permissions":{"allow":["Read(a.txt)"]},"other":1}"#,
+        )
+        .unwrap();
+        persist_allow_rule(&existing, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&existing), json!(["Read(a.txt)", "Bash(ls)"]));
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&existing).unwrap()).unwrap();
+        assert_eq!(v["other"], json!(1));
+        // A rule already present is not duplicated.
+        persist_allow_rule(&existing, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&existing), json!(["Read(a.txt)", "Bash(ls)"]));
+        // Invalid JSON and non-object shapes fall back to fresh
+        // settings instead of failing.
+        let invalid = dir.join("invalid.json");
+        std::fs::write(&invalid, "not json").unwrap();
+        persist_allow_rule(&invalid, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&invalid), json!(["Bash(ls)"]));
+        let array = dir.join("array.json");
+        std::fs::write(&array, "[]").unwrap();
+        persist_allow_rule(&array, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&array), json!(["Bash(ls)"]));
+        let bad_perms = dir.join("bad-perms.json");
+        std::fs::write(&bad_perms, r#"{"permissions":"nope"}"#).unwrap();
+        persist_allow_rule(&bad_perms, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&bad_perms), json!(["Bash(ls)"]));
+        let bad_allow = dir.join("bad-allow.json");
+        std::fs::write(&bad_allow, r#"{"permissions":{"allow":"nope"}}"#).unwrap();
+        persist_allow_rule(&bad_allow, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&bad_allow), json!(["Bash(ls)"]));
+        // A missing file in a missing directory is created.
+        let nested = dir.join("sub/settings.json");
+        persist_allow_rule(&nested, "Bash(ls)").unwrap();
+        assert_eq!(allow_of(&nested), json!(["Bash(ls)"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suggested_rules_single_command_uses_raw_command() {
+        // One segment: the raw command is suggested verbatim, not
+        // the trimmed segment split_compound would produce.
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "  ls -la  "})),
+            vec!["Bash(  ls -la  )".to_string()]
+        );
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "ls -la;"})),
+            vec!["Bash(ls -la;)".to_string()]
+        );
+        // Compound command: one rule per segment.
+        assert_eq!(
+            suggested_rules("Bash", &json!({"command": "ls && pwd"})),
+            vec!["Bash(ls)".to_string(), "Bash(pwd)".to_string()]
+        );
+        // Non-Bash tools delegate to the single-rule suggestion.
+        assert_eq!(
+            suggested_rules("Read", &json!({"file_path": "a.txt"})),
+            vec!["Read(a.txt)".to_string()]
+        );
+    }
+
     fn shadow_perms(allow: &[&str], ask: &[&str], deny: &[&str]) -> RulePermissions {
         let mut perms = perms(PermissionMode::Default, allow, ask, deny, None);
         let shadow = ShadowRuleMatcher::new(&perms.allow, &perms.ask, &perms.deny);
