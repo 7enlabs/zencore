@@ -7354,9 +7354,15 @@ mod tests {
         let dir = tmpdir("xdg-open");
         let marker = dir.join("opened.txt");
         let script = dir.join("xdg-open");
+        let tmp_marker = dir.join("opened.txt.tmp");
         std::fs::write(
             &script,
-            format!("#!/bin/sh\nprintf %s \"$1\" > \"{}\"\n", marker.display()),
+            format!(
+                "#!/bin/sh\nprintf %s \"$1\" > \"{}\" && mv \"{}\" \"{}\"\n",
+                tmp_marker.display(),
+                tmp_marker.display(),
+                marker.display()
+            ),
         )
         .expect("write fake xdg-open");
         {
@@ -7369,10 +7375,23 @@ mod tests {
         X11WindowBackend
             .launch_url("https://example.com/zen")
             .expect("launch url");
+        // launch_url spawns xdg-open detached, so poll until the
+        // marker holds the URL. The fake script publishes the
+        // marker with an atomic rename, and the poll stops only
+        // on the expected content: a marker that exists but is
+        // not yet complete can never be read as an empty result.
+        // The deadline is generous so a loaded CI runner still
+        // finishes well inside it.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut seen = String::new();
-        for _ in 0..50 {
+        loop {
             if let Ok(text) = std::fs::read_to_string(&marker) {
                 seen = text;
+                if seen == "https://example.com/zen" {
+                    break;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
