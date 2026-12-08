@@ -3794,10 +3794,16 @@ mod model_picker_tests {
         assert!(!should_open_model_picker(false, &[]));
     }
 
-    /// Serialises the pty tests: swapping fd 0/2 is process-global, so
-    /// two such tests must never run at once.
+    /// Serialises every test that depends on the process stdin state:
+    /// swapping fd 0/2 is process-global, so a pty picker test must
+    /// never run beside another test whose slash path prompts on a
+    /// terminal (`/clear`, `/undo` check `is_terminal(stdin)` and then
+    /// block in `prompt_yes_no`). Without this, the prompt test sees
+    /// the picker's pty as its terminal, blocks forever in `read_line`
+    /// and steals the picker's keys (main CI run 47986560684 hung the
+    /// full 90-minute job timeout this way).
     #[cfg(unix)]
-    static PICKER_STDIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static PICKER_STDIN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     /// How long the key feeder waits for the picker to switch the
     /// slave to raw mode before writing the keys anyway.
     #[cfg(unix)]
@@ -7951,6 +7957,7 @@ esac
     // mutants (which take the "kept" branch on non-empty messages)
     // leave the messages in place.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: stdin lock held across await on purpose, fd 0/2 must not swap mid-test
     async fn clear_with_messages_clears_conversation_and_starts_new_session() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
@@ -7960,6 +7967,13 @@ esac
         let mut repl = make_repl(&mut session_id, &mut writer, &dir);
         repl.goal = Some("keep me".into());
         drop(_env);
+        // Hold the stdin lock across the slash call: a parallel pty
+        // picker test swaps fd 0/2 process-wide, and this path prompts
+        // when stdin looks like a terminal (see PICKER_STDIN_LOCK).
+        #[cfg(unix)]
+        let _stdin = super::model_picker_tests::PICKER_STDIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let action = handle_slash("/clear", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
             .await
             .unwrap();
@@ -8199,6 +8213,7 @@ esac
     // last turn's files, and `/undo --force` restores them even when
     // they changed again after the turn.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: stdin lock held across await on purpose, fd 0/2 must not swap mid-test
     async fn undo_restores_last_turn_files() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
@@ -8208,6 +8223,13 @@ esac
         std::fs::write(&file, "v1\n").unwrap();
         record_checkpoint_turn(&mut repl, &file, "v2\n");
         drop(_env);
+        // Hold the stdin lock across the slash call: a parallel pty
+        // picker test swaps fd 0/2 process-wide, and this path prompts
+        // when stdin looks like a terminal (see PICKER_STDIN_LOCK).
+        #[cfg(unix)]
+        let _stdin = super::model_picker_tests::PICKER_STDIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let action = handle_slash("/undo", &cli, &dir, None, &mut cfg, &mut repl, &mut agent)
             .await
             .unwrap();
@@ -8221,6 +8243,7 @@ esac
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: stdin lock held across await on purpose, fd 0/2 must not swap mid-test
     async fn undo_force_restores_files_modified_after_turn() {
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (mut cfg, mut agent, mut session_id, mut writer, dir, cli) =
@@ -8231,6 +8254,13 @@ esac
         record_checkpoint_turn(&mut repl, &file, "v2\n");
         std::fs::write(&file, "v3\n").unwrap();
         drop(_env);
+        // Hold the stdin lock across the slash call: a parallel pty
+        // picker test swaps fd 0/2 process-wide, and this path prompts
+        // when stdin looks like a terminal (see PICKER_STDIN_LOCK).
+        #[cfg(unix)]
+        let _stdin = super::model_picker_tests::PICKER_STDIN_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let action = handle_slash(
             "/undo --force",
             &cli,
