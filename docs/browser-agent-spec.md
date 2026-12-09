@@ -1,6 +1,9 @@
 # Browser Agent — Spec (Chặng 1)
 
-- Trạng thái: **spec + spike, chưa implement**. Leader review spec rồi mới giao implement.
+- Trạng thái: **spec + spike, chưa implement**. Leader đã review: spec **ĐẠT CÓ
+  ĐIỀU KIỆN** (tin Telegram 32706, 09/12/2026) — sửa 6 điểm (a)–(f) ở mục 3.3,
+  6.8, 2.5/6, 6, 1/4 và chốt mục 9 rồi Leader kiểm lại; implement chờ quyết
+  phạm vi tại nối ca 19:30 09/12/2026, không tự merge.
 - Nhánh: `dev/browser-agent-spec`, base `origin/main` tại `6986330` (27/11/2026).
 - Giao việc: ZC Leader tin Telegram 25353, 13:13:20 UTC 27/11/2026.
 - Thứ tự Zen đã chốt: **browser agent trước, computer-use sau**.
@@ -12,7 +15,8 @@
 ## 1. Hiện trạng
 
 ZenCore hiện chỉ có WebFetch/WebSearch đọc một chiều (`crates/zen-tools/src/builtin.rs`:
-`WebFetchTool` ở dòng 1471, `WebSearchTool` ở dòng 1619). Cả hai đều không thao tác
+`WebFetchTool`, `WebSearchTool` — spec chỉ ghi tên file và tên hàm/struct, không
+ghi số dòng tuyệt đối vì số dòng trôi theo mỗi lần sửa code). Cả hai đều không thao tác
 được trên web: không click, không điền form, không chạy JS, không đăng nhập, không đọc
 nội dung do JS render. WebFetch dùng reqwest, timeout 10s, cap 5MB, chặn private network
 qua `check_fetch_target`, chỉ nhận `http(s)`.
@@ -25,7 +29,7 @@ nhiều lệnh CDP.
 
 Sáu tool mới, đặt trong `zen-tools` cạnh WebFetch/WebSearch, cùng implement trait
 `zen_core::Tool` (`name`, `description`, `parameters_schema`, `is_read_only`, `call` —
-`crates/zen-core/src/lib.rs`, dòng ~701). Quy ước tên theo PascalCase như tool hiện có.
+`crates/zen-core/src/lib.rs`). Quy ước tên theo PascalCase như tool hiện có.
 
 ### 2.1 `browser_navigate` — đọc (read-only)
 
@@ -51,7 +55,8 @@ Luồng: `Runtime.evaluate` tìm element (`document.querySelector`), cuộn vào
 `Input.dispatchMouseEvent` click tại tâm bounding box. Trả về: selector, text của
 element đã click, URL sau click (nếu điều hướng). Lỗi: không tìm thấy element, element
 không nhìn thấy/không click được, timeout. Không click element `type=password` hay
-nút submit của form đăng nhập nếu chưa qua cổng quyền đăng nhập (mục 5).
+nút submit của form đăng nhập ở chặng 1 — gõ vào field password bị cấm hẳn ở
+chặng này (mục 5, Leader chốt mục 9), nên submit form đăng nhập cũng không chạy.
 
 ### 2.3 `browser_type` — đổi trạng thái (mutating)
 
@@ -64,8 +69,10 @@ nút submit của form đăng nhập nếu chưa qua cổng quyền đăng nhậ
 
 Luồng: focus element, `Input.insertText` (không gõ từng phím trừ khi trang yêu cầu
 sự kiện phím — lúc đó dùng `Input.dispatchKeyEvent`). Trả về: selector, độ dài đã gõ
-(không echo lại nội dung). **Không bao giờ log hay trả về nội dung đã gõ khi
-`type=password` hoặc khi selector trỏ field mật khẩu** (mục 6).
+(không echo lại nội dung). **Chặng 1 cấm hẳn gõ vào field password** (Leader chốt
+mục 9): selector trỏ tới `type=password` hoặc field mật khẩu thì tool từ chối
+thẳng, không qua lượt duyệt nào; và không bao giờ log hay trả về nội dung đã gõ
+(mục 6).
 
 ### 2.4 `browser_content` — đọc (read-only)
 
@@ -86,7 +93,10 @@ tìm thấy.
 
 Trả về: đường dẫn file PNG đã lưu trong thư mục làm việc của phiên (không nhúng
 base64 vào tool result — ảnh lớn làm tràn context), kèm kích thước file và kích
-thước viewport. Lỗi: target đóng, element không thấy.
+thước viewport. Lỗi: target đóng, element không thấy. **Thời hạn lưu**: screenshot
+chỉ sống trong thư mục phiên, bị xóa cùng session khi phiên agent kết thúc (cùng
+lúc xóa `--user-data-dir` tạm ở mục 3.3); không giữ screenshot qua phiên, không
+copy sang thư mục khác trừ khi người dùng yêu cầu rõ ràng.
 
 ### 2.6 `browser_wait` — đọc (read-only)
 
@@ -145,13 +155,22 @@ Nguồn: `docs.rs/crate/chromiumoxide_cdp/0.7.0` (mô tả API, fetcher, generat
 
 ### 3.3 Thiết kế client (implement sau)
 
-- Module mới, ví dụ `crates/zen-tools/src/browser.rs` (hoặc crate riêng nếu
-  Leader muốn tách): struct `BrowserSession` giữ `Child` (tiến trình Chromium),
-  `WebSocketStream`, `next_id`, buffer event.
+- Module mới tại `crates/zen-tools/src/browser.rs` (Leader chốt mục 9, tin
+  32706 — không tách crate riêng ở chặng này): struct `BrowserSession` giữ
+  `Child` (tiến trình Chromium), `WebSocketStream`, `next_id`, buffer event.
 - Khởi động: tìm binary theo thứ tự `CHROMIUM_BIN` (env) → `which chromium` →
-  `which google-chrome`; cờ: `--headless=new --no-sandbox --disable-gpu
+  `which google-chrome`; cờ: `--headless=new --disable-gpu
   --disable-dev-shm-usage --remote-debugging-port=<port trống> --user-data-dir=<temp riêng>`.
   Port trống lấy bằng cách bind `127.0.0.1:0` rồi thả.
+- **`--no-sandbox` — rủi ro lớn nhất, mặc định KHÔNG dùng** (điểm (a) review
+  Leader tin 32706): thử bỏ cờ trước; chỉ được thêm `--no-sandbox` khi chứng
+  minh được môi trường chạy bắt buộc phải có cờ này (sandbox khởi động thất bại
+  có log chứng minh), và khi giữ cờ thì phải ghi rõ lý do trong spec này đồng
+  thời ghi vào `docs/known-issues.md`; không chạy browser agent trên box có dữ
+  liệu nhạy cảm khi chưa vá A1. Kiểm chứng 09/12/2026 trên box `zencode`:
+  `chromium --headless=new --disable-gpu --disable-dev-shm-usage --dump-dom
+  about:blank` chạy exit 0 không cần `--no-sandbox` (Chromium 155.0.8059.79) —
+  box hiện tại không bắt buộc cờ này, nên implement bỏ cờ.
 - Bắt tay HTTP: poll `GET /json/version` tới khi 200 (tối đa 30s) → `PUT /json/new`
   tạo target → lấy `webSocketDebuggerUrl` → nối WebSocket.
 - Gửi lệnh: JSON `{id, method, params}`; chờ message cùng `id`; event (`method`, không
@@ -186,12 +205,12 @@ Nguồn: `docs.rs/crate/chromiumoxide_cdp/0.7.0` (mô tả API, fetcher, generat
 
 ## 4. Mô hình permissions: nối vào cổng permissions đang làm
 
-Cổng hiện có: `PermissionMode` 6 chế độ (`crates/zen-core/src/lib.rs` dòng 347):
+Cổng hiện có: `PermissionMode` 6 chế độ (`crates/zen-core/src/lib.rs`):
 `Default`, `AcceptEdits`, `Plan`, `BypassPermissions`, `DontAsk`, `AskAll`. ACP chỉ
 quảng cáo 4 chế độ (`Default`, `Plan`, `AcceptEdits`, `AskAll`); `bypassPermissions`
 và `dontAsk` không bao giờ được quảng cáo. Quyết định theo `RulePermissions`
 (`crates/zen-tools/src/permissions.rs`): `allow` / `ask` / `deny` + `is_edit_tool`
-(dòng 259) + `tool_is_read_only` (dòng 2772+ của `builtin.rs`, hiện liệt kê
+(`permissions.rs`) + `tool_is_read_only` (`builtin.rs`, hiện liệt kê
 `WebFetch`, `WebSearch` là read-only).
 
 Phân loại 6 tool mới:
@@ -208,7 +227,7 @@ Phân loại 6 tool mới:
 Quy tắc chi tiết:
 
 1. **Mode `Plan`**: mọi tool browser (kể cả read-only) bị chặn — plan mode không cho
-   chạy tool đổi trạng thái hay đọc ngoài, giống quy tắc ở `permissions.rs` dòng ~735.
+   chạy tool đổi trạng thái hay đọc ngoài, giống quy tắc hiện có ở `permissions.rs`.
 2. **Mode `AskAll`**: mọi tool browser đều hỏi, kể cả read-only.
 3. **Mode `AcceptEdits`**: `browser_click`/`browser_type` KHÔNG được tự cho phép —
    vẫn hỏi như ở mode `Default` (điểm 9 dưới đây). `AcceptEdits` chỉ miễn hỏi cho
@@ -241,11 +260,12 @@ Quy tắc chi tiết:
 
 ## 5. Đăng nhập và submit form (thao tác đổi trạng thái nhạy cảm)
 
-- **Không tự đăng nhập**: agent không tự điền credential vào form đăng nhập khi chưa
-  có quyết định rõ ràng của người dùng cho đúng trang đó. `browser_type` vào field
-  `type=password` và `browser_click` vào nút submit của form chứa field mật khẩu
-  luôn thuộc loại `BrowserLogin`: bắt buộc hỏi (ask) ở mọi mode, kể cả
-  `AcceptEdits` và `BypassPermissions` — chỉ người dùng duyệt tay mới chạy.
+- **Không tự đăng nhập — chặng 1 cấm hẳn gõ password** (Leader chốt mục 9, tin
+  32706): `browser_type` vào field `type=password` bị từ chối thẳng ở mọi mode,
+  không có lượt duyệt tay nào mở được ở chặng này; `browser_click` vào nút
+  submit của form chứa field mật khẩu cũng không chạy. Loại `BrowserLogin` giữ
+  trong bảng rule để người dùng ghi `deny BrowserLogin` chặn cứng, và để chặng
+  sau (nếu Leader quyết mở đăng nhập có duyệt) nối vào mà không đổi mặt tool.
 - Credential không nằm trong tool call: agent không nhận mật khẩu/token qua tham số
   tool. Nếu trang yêu cầu đăng nhập, tool trả lỗi hướng dẫn người dùng đăng nhập
   bằng tay rồi agent tiếp tục từ session đã đăng nhập đó (computer-use chặng sau
@@ -278,7 +298,10 @@ Quy tắc chi tiết:
    bất kỳ ở chặng này — chỉ các thao tác có cấu trúc ở mục 2. (Nếu sau này cần,
    đó là quyết định riêng của Leader vì JS tùy ý = thực thi mã trên trang.)
 8. **CDP chỉ loopback**: remote-debugging bind `127.0.0.1`, port ngẫu nhiên, không
-   expose.
+   expose. **Không chạy browser session trên box có tiến trình không tin cậy
+   chạy cùng lúc** (điểm (b) review Leader tin 32706): CDP loopback vẫn bị tiến
+   trình local khác chạm tới được, nên box đang chạy mã không tin cậy thì không
+   mở browser session trên box đó.
 9. **Kiểm soát request mạng toàn phiên**: chỉ kiểm tra URL ban đầu ở
    `browser_navigate` là chưa đủ — redirect và request phụ (script, XHR/fetch,
    ảnh) vẫn có thể đi tới mạng riêng. Bật chặn ở tầng CDP cho toàn bộ phiên ngay
@@ -290,6 +313,15 @@ Quy tắc chi tiết:
    `navigate` gặp redirect, mỗi URL đích đều kiểm tra lại trước khi theo.
 10. **Serialize selector an toàn** (xem mục 3.4): không bao giờ ghép chuỗi
     JavaScript với dữ liệu agent cung cấp.
+11. **Xử lý download** (điểm (d) review Leader tin 32706): mặc định chặn download
+    từ trang (click link tải file không ghi file ra đĩa của người dùng). Chỉ khi
+    người dùng duyệt riêng cho đúng lần tải đó mới cho tải vào thư mục phiên, có
+    cap kích thước file (mặc định 50MB, vượt cap thì hủy tải và báo lỗi rõ ràng);
+    file đã tải xóa cùng session như screenshot (mục 2.5), không tự mở/chạy file
+    đã tải, tool result chỉ trả tên file + kích thước + đường dẫn trong thư mục
+    phiên.
+12. **Screenshot xóa cùng session** (điểm (c) review Leader tin 32706): xem thời
+    hạn lưu ở mục 2.5 — screenshot không sống qua phiên agent.
 
 ## 7. Lộ trình implement (để Leader giao sau)
 
@@ -298,8 +330,10 @@ Quy tắc chi tiết:
 2. 4 tool read-only (`navigate`, `content`, `screenshot`, `wait`) + test trên trang
    JS công khai.
 3. 2 tool mutating (`click`, `type`) + nối cổng permissions theo mục 4 + test xin quyền.
-4. `BrowserLogin` gate + redaction log (mục 5, 6) + test regression: gõ vào field
-   password không lọt vào log.
+4. Cấm gõ password chặng 1 + `BrowserLogin` deny rule + redaction log (mục 5, 6)
+   + test regression: `browser_type` vào field password bị từ chối thẳng và
+   không lọt vào log; download bị chặn mặc định, tải có duyệt thì vào thư mục
+   phiên có cap và xóa cùng session.
 5. Kiểm soát request mạng toàn phiên (mục 6 điểm 9) + serialize selector an toàn
    (mục 3.4) + test regression: request tới IP riêng bị abort, selector chứa
    quote không phá được expression.
@@ -351,10 +385,13 @@ lâu dài, multi-tab, chạy JS tùy ý.
   Chi tiết đầy đủ trong `examples/browser-cdp-spike/RUN_LOG.md`.
 - Trang spike chỉ là trang công khai, không credential, không đăng nhập.
 
-## 9. Câu hỏi chờ Leader quyết
+## 9. Quyết của Leader (tin Telegram 32706, 09/12/2026)
 
-1. Module browser đặt ở `crates/zen-tools/src/browser.rs` hay crate riêng mới?
-2. Có cho `browser_type` gõ vào field password khi người dùng duyệt tay từng lần
-   (như mục 5) hay cấm hẳn ở chặng này?
-3. Screenshot lưu trong thư mục phiên hay thư mục tạm hệ thống?
-4. Có cần `browser_evaluate` (chạy JS tùy ý) ở chặng sau không, hay giữ cấm?
+1. Module browser đặt ở `crates/zen-tools/src/browser.rs` (không tách crate
+   riêng ở chặng này).
+2. **Cấm gõ vào field password ở chặng 1** — không có duyệt tay từng lần
+   (mục 2.3, mục 5).
+3. Screenshot lưu trong thư mục phiên và xóa cùng session (mục 2.5, mục 6
+   điểm 12).
+4. `browser_evaluate` (chạy JS tùy ý) **giữ cấm** — không có tool này ở chặng 1
+   (mục 6 điểm 7).
