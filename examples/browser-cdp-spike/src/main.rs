@@ -7,7 +7,7 @@
 //   4. capture a real PNG screenshot via Page.captureScreenshot.
 //
 // Public page only, no credentials, no login. Companion to
-// docs/browser-agent-spec.md (Chặng 1, spec + spike, no feature implementation).
+// docs/browser-agent-spec.md (Stage 1, spec + spike, no feature implementation).
 //
 // Run: cargo run --release [-- <url>] [--out <png path>]
 // Defaults: url https://quotes.toscrape.com/js/, out ./screenshot.png
