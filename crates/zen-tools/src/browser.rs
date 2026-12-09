@@ -978,9 +978,7 @@ impl BrowserSession {
             .cdp
             .call("Page.navigate", json!({"url": url}), timeout_dur)
             .await?;
-        if let Some(err_text) = nav.get("errorText").and_then(Value::as_str)
-            && !err_text.is_empty()
-        {
+        if let Some(err_text) = nav_error_text(nav.get("errorText").and_then(Value::as_str)) {
             if let Some(b) = self.cdp.blocked.first() {
                 bail!("blocked request to {}: {}", b.host, b.reason);
             }
@@ -1567,6 +1565,13 @@ fn tool_err(tool: &str, msg: String) -> ToolOutput {
 /// Validate a browser_navigate target (spec section 2.1): an
 /// absolute http(s) URL with a host. http is upgraded to https like
 /// WebFetch. Returns the URL to navigate to.
+/// CDP reports a failed navigation through a non-empty
+/// `errorText`; an absent or empty value means the navigation
+/// started and the load wait decides the outcome.
+fn nav_error_text(err_text: Option<&str>) -> Option<&str> {
+    err_text.filter(|t| !t.is_empty())
+}
+
 fn validate_navigate_url(raw: &str) -> Result<String, String> {
     let url = crate::builtin::upgrade_scheme(raw.trim());
     let parsed = reqwest::Url::parse(&url).map_err(|e| format!("invalid URL {url}: {e}"))?;
@@ -1913,6 +1918,16 @@ impl Tool for BrowserTypeTool {
 mod tests {
     use super::*;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn nav_error_text_only_non_empty() {
+        assert_eq!(nav_error_text(None), None);
+        assert_eq!(nav_error_text(Some("")), None);
+        assert_eq!(
+            nav_error_text(Some("net::ERR_FAILED")),
+            Some("net::ERR_FAILED")
+        );
+    }
 
     #[test]
     fn validate_selector_accepts_valid() {
