@@ -1,8 +1,8 @@
 # RUN_LOG — browser-cdp-spike
 
-Chạy thật trên box `zencode`, 27/11/2026 ~20:40 Asia/Saigon (13:40 UTC).
+Real run on box `zencode`, 27/11/2026 ~20:40 Asia/Saigon (13:40 UTC).
 
-## Lệnh
+## Command
 
 ```sh
 cd examples/browser-cdp-spike
@@ -10,12 +10,12 @@ cargo build --release
 ./target/release/browser-cdp-spike
 ```
 
-## Kết quả build
+## Build result
 
 - `Finished release profile [optimized] target(s) in 29.73s`, exit 0.
-- Lần build lại sau sửa code: 2.91s.
+- Rebuild after the code fix: 2.91s.
 
-## Kết quả chạy (exit 0)
+## Run result (exit 0)
 
 ```text
 chromium: /usr/bin/chromium (Chromium 155.0.8059.79 built on Debian GNU/Linux 13 (trixie))
@@ -44,42 +44,42 @@ screenshot: screenshot.png (75878 bytes)
 OK: navigate + JS text + screenshot all worked
 ```
 
-## Screenshot thật
+## Real screenshot
 
-- Đường dẫn (trong repo): `examples/browser-cdp-spike/screenshot.png`
-- Kích thước: **75878 bytes**, PNG 1280x713, 8-bit/color RGB
+- Path (in repo): `examples/browser-cdp-spike/screenshot.png`
+- Size: **75878 bytes**, PNG 1280x713, 8-bit/color RGB
 - SHA256: `e03d93385e708c609110fb4f9c6380f656b0478a81e7e842467b44feb1f6b33d`
-- Kiểm chứng nội dung (decode PNG bằng Python stdlib, không dùng thư viện ngoài):
-  10098 pixel mẫu, 184 màu khác nhau, 760 pixel không phải trắng — ảnh render thật,
-  không phải trang trắng.
-- Đối chiếu: HTML thô của trang (5808 bytes, `curl`) không chứa element `.quote` nào
-  được render — chuỗi `class='quote'` duy nhất nằm trong JS `document.write`
-  (dòng 167). Đếm được 10 `.quote` sau khi load = JS đã chạy thật.
+- Content verification (PNG decoded with the Python stdlib, no external library):
+  10098 sampled pixels, 184 distinct colors, 760 non-white pixels — a real render,
+  not a blank page.
+- Cross-check: the page's raw HTML (5808 bytes, `curl`) contains no rendered `.quote`
+  element — the only `class='quote'` string sits in JS `document.write`
+  (line 167). Counting 10 `.quote` after load = JS really ran.
 
-## Lỗi gặp trong lúc làm spike (đã sửa, ghi để khỏi lặp lại)
+## Bugs hit while building the spike (fixed, recorded so they are not repeated)
 
-1. Lần chạy đầu: `JS-rendered quotes found: 0`. Nguyên nhân là bug trong `eval()`:
-   đọc `result.result.result.value` thừa một tầng (`call()` đã trả `msg["result"]`).
-   Sửa thành `result.result.value` thì đếm được 10 quote.
-2. `grep -c "class=.quote."` trên HTML thô trả 1 — đó là chuỗi JS, không phải element
-   đã render (đã đối chiếu ở trên).
+1. First run: `JS-rendered quotes found: 0`. The cause was a bug in `eval()`:
+   it read `result.result.result.value`, one level too deep (`call()` already returns `msg["result"]`).
+   Fixing it to `result.result.value` counted 10 quotes.
+2. `grep -c "class=.quote."` on the raw HTML returns 1 — that is the JS string, not a rendered
+   element (cross-checked above).
 
-## Chạy lại sau review (27/11/2026 ~21:26 Asia/Saigon, 14:26 UTC)
+## Re-run after review (27/11/2026 ~21:26 Asia/Saigon, 14:26 UTC)
 
-Sửa theo review Z Tester (tin Telegram 25382) / Leader giao sửa (tin 25385):
-`cargo fmt` cho `src/main.rs`, chạy lại spike, ghi rõ Chromium.
+Fixes per the Z Tester review (Telegram message 25382) / Leader fix assignment (message 25385):
+`cargo fmt` for `src/main.rs`, re-run the spike, state Chromium explicitly.
 
-## Lệnh
+## Command
 
 ```sh
 cd examples/browser-cdp-spike
 cargo fmt && cargo fmt --check
 cargo build --release
 ./target/release/browser-cdp-spike
-./target/release/browser-cdp-spike   # chạy lần 2, kiểm tra tái tạo
+./target/release/browser-cdp-spike   # second run, reproducibility check
 ```
 
-## Kết quả chạy lại (exit 0, cả 2 lần giống hệt nhau)
+## Re-run result (exit 0, both runs identical)
 
 ```text
 chromium: /usr/bin/chromium (Chromium 155.0.8059.79 built on Debian GNU/Linux 13 (trixie))
@@ -93,13 +93,13 @@ screenshot: screenshot.png (75878 bytes)
 OK: navigate + JS text + screenshot all worked
 ```
 
-- Chromium lúc chạy lại: `155.0.8059.79` (gói `155.0.8059.79-1~deb13u1`, chưa nâng;
-  `chromium --version` + dòng `CDP: browser=Chrome/155.0.8059.79` khớp nhau).
-- Screenshot tái tạo: **75878 bytes**, SHA256
-  `e03d93385e708c609110fb4f9c6380f656b0478a81e7e842467b44feb1f6b33d` — khớp ảnh đã
-  commit, chạy 2 lần đều giống. Không có ảnh mới để commit: ảnh trong commit đã đúng
-  với Chromium này.
-- Z Tester chạy lại ra 77077 byte, SHA256
-  `5988988d1a6b2cbf34c4b881f785eef4b7ea77273ff24379e5ff5b4b2ca3708e`, với Chromium
-  `154.0.8037.57` (máy khác): ảnh chụp phụ thuộc phiên bản Chromium, SHA chỉ có nghĩa
-  khi đi kèm đúng phiên bản. Nâng Chromium thì chạy lại spike và cập nhật SHA mới.
+- Chromium at re-run: `155.0.8059.79` (package `155.0.8059.79-1~deb13u1`, not upgraded;
+  `chromium --version` + the `CDP: browser=Chrome/155.0.8059.79` line agree).
+- Reproduced screenshot: **75878 bytes**, SHA256
+  `e03d93385e708c609110fb4f9c6380f656b0478a81e7e842467b44feb1f6b33d` — matches the
+  committed image, identical across 2 runs. No new image to commit: the committed image is already correct
+  for this Chromium.
+- Z Tester re-ran and got 77077 bytes, SHA256
+  `5988988d1a6b2cbf34c4b881f785eef4b7ea77273ff24379e5ff5b4b2ca3708e`, with Chromium
+  `154.0.8037.57` (another machine): screenshots depend on the Chromium version, a SHA is meaningful
+  only together with the exact version. On a Chromium upgrade, re-run the spike and update to the new SHA.
