@@ -1,30 +1,31 @@
 # browser-cdp-spike
 
-Spike cho `docs/browser-agent-spec.md` (Chặng 1, spec + spike, không implement tính năng).
+Spike for `docs/browser-agent-spec.md` (Stage 1, spec + spike, no feature implementation).
 
-Chứng minh từ Rust lái headless Chromium qua CDP thô (WebSocket, `tokio-tungstenite`
-0.26.2): navigate tới trang công khai có JS, đọc text sau khi JS chạy, chụp
-screenshot PNG thật. Không credential, không đăng nhập.
+Proves that Rust can drive headless Chromium over raw CDP (WebSocket,
+`tokio-tungstenite` 0.26.2): navigate to a public page with JS, read text after
+JS runs, capture a real PNG screenshot. No credentials, no login.
 
-## Chạy
+## Run
 
 ```sh
 cargo run --release [-- <url>] [--out <png path>]
 ```
 
-Mặc định: url `https://quotes.toscrape.com/js/`, ảnh `./screenshot.png`.
+Defaults: url `https://quotes.toscrape.com/js/`, image `./screenshot.png`.
 
-## Môi trường đã kiểm chứng (box `zencode`, 27/11/2026)
+## Verified environment (box `zencode`, 27/11/2026)
 
-- Chromium hệ thống `155.0.8059.79` (gói Debian `155.0.8059.79-1~deb13u1`,
+- System Chromium `155.0.8059.79` (Debian package `155.0.8059.79-1~deb13u1`,
   `sudo apt install chromium`), CDP protocol 1.3, V8 15.5.35.23.
-- SHA screenshot gắn với đúng phiên bản Chromium này: chạy lại 27/11/2026 trên box
-  (vẫn `155.0.8059.79`) tái tạo đúng 75878 byte, SHA256 `e03d9338...`; Z Tester chạy
-  trên Chromium `154.0.8037.57` ra 77077 byte, SHA256 `5988988d...` — khác phiên
-  bản thì ảnh khác, không phải ảnh commit sai. Xem `RUN_LOG.md`.
+- The screenshot SHA is tied to exactly this Chromium version: a re-run on
+  27/11/2026 on the box (still `155.0.8059.79`) reproduced exactly 75878 bytes,
+  SHA256 `e03d9338...`; Z Tester ran on Chromium `154.0.8037.57` and got 77077
+  bytes, SHA256 `5988988d...` — a different version gives a different image; the
+  committed image is not wrong. See `RUN_LOG.md`.
 - cargo 1.99.0, rustc 1.99.0.
-- Crate độc lập (`[workspace]` riêng), không thuộc workspace ZenCore.
+- Standalone crate (its own `[workspace]`), not part of the ZenCore workspace.
 
-## Kết quả chạy
+## Run results
 
-Xem `RUN_LOG.md` (log chạy thật trên box, gồm đường dẫn + kích thước screenshot).
+See `RUN_LOG.md` (the real run log on the box, including the screenshot path + size).
