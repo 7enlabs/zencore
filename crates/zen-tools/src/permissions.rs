@@ -89,6 +89,25 @@ fn drive_prefix_of(slash_path: &str) -> Option<&str> {
     }
 }
 
+/// A Windows drive-qualified spec (`C:/...`, `/C:/...`, or the
+/// backslash spellings) names an absolute path on that drive. The
+/// compiled matcher must classify it Absolute: the primary matcher
+/// reaches the same path through `cwd.join`, which replaces the cwd
+/// for a drive-qualified rest, while a Relative compiled matcher
+/// would compare the full drive path against cwd-relative targets
+/// and never match (PR #735 windows-check: deny rules silently
+/// skipped). Drive-relative specs (`C:foo`) stay relative.
+fn drive_qualified_spec(spec: &str, is_windows: bool) -> Option<String> {
+    if !is_windows {
+        return None;
+    }
+    let slash = spec.replace('\\', "/");
+    let body = slash.strip_prefix('/').unwrap_or(&slash);
+    drive_prefix_of(body)
+        .filter(|_| body.len() == 2 || body.as_bytes()[2] == b'/')
+        .map(|_| body.to_string())
+}
+
 fn anchored_absolute_candidate(cwd_slash: &str, rest: &str, is_windows: bool) -> Option<String> {
     if !is_windows {
         return None;
@@ -696,6 +715,10 @@ fn shadow_input_hash(input: &Value) -> String {
     format!("{:012x}", hasher.finish() & 0xffff_ffff_ffff)
 }
 
+fn shadow_diverged(record: &ShadowRecord) -> bool {
+    record.primary != record.shadow
+}
+
 fn format_shadow_record(record: &ShadowRecord) -> String {
     let tool: String = record
         .tool_name
@@ -1075,6 +1098,12 @@ impl CompiledPathMatcher {
         if let Some(rest) = trimmed.strip_prefix("~/") {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
             return Self::Absolute(CompiledAbsolutePath::compile(home.join(rest), dir_hint));
+        }
+        if let Some(drive_path) = drive_qualified_spec(trimmed, cfg!(windows)) {
+            return Self::Absolute(CompiledAbsolutePath::compile(
+                canonicalize_lenient(&PathBuf::from(drive_path)),
+                dir_hint,
+            ));
         }
         let relative = if let Some(rest) = trimmed
             .strip_prefix("./")
@@ -1612,7 +1641,7 @@ impl RulePermissions {
             );
         }
         if let Some(record) = self.shadow_record(tool_name, input, &ctx.cwd())
-            && record.primary != record.shadow
+            && shadow_diverged(&record)
         {
             eprintln!("{}", format_shadow_record(&record));
         }
@@ -3413,6 +3442,52 @@ mod permission_tests {
         assert!(line.contains("primary_decision=allow"), "{line}");
         assert!(line.contains("shadow_decision=none"), "{line}");
         assert!(line.contains("input_hash=0123456789ab"), "{line}");
+    }
+
+    #[test]
+    fn shadow_diverged_only_when_outcomes_differ() {
+        let base = ShadowRecord {
+            tool_name: "Read".to_string(),
+            primary: RuleOutcome::Allow,
+            shadow: RuleOutcome::Allow,
+            primary_latency: Duration::from_micros(1),
+            shadow_latency: Duration::from_micros(1),
+            input_hash: "0123456789ab".to_string(),
+        };
+        assert!(!shadow_diverged(&base));
+        let diverged = ShadowRecord {
+            shadow: RuleOutcome::Deny,
+            ..base
+        };
+        assert!(shadow_diverged(&diverged));
+        let diverged_back = ShadowRecord {
+            primary: RuleOutcome::None,
+            shadow: RuleOutcome::Allow,
+            ..diverged
+        };
+        assert!(shadow_diverged(&diverged_back));
+    }
+
+    #[test]
+    fn drive_qualified_spec_windows_only() {
+        assert_eq!(
+            drive_qualified_spec("/C:\\Users\\x", true),
+            Some("C:/Users/x".to_string())
+        );
+        assert_eq!(
+            drive_qualified_spec("C:/proj", true),
+            Some("C:/proj".to_string())
+        );
+        assert_eq!(
+            drive_qualified_spec("/D:/a/b", true),
+            Some("D:/a/b".to_string())
+        );
+        assert_eq!(drive_qualified_spec("C:foo", true), None);
+        assert_eq!(drive_qualified_spec("src/main.rs", true), None);
+        assert_eq!(drive_qualified_spec("/etc/hosts", true), None);
+        assert_eq!(drive_qualified_spec("CC:/x", true), None);
+        assert_eq!(drive_qualified_spec("/C:/x", false), None);
+        assert_eq!(drive_qualified_spec("C:/x", false), None);
     }
 
     #[test]
