@@ -906,7 +906,7 @@ exclude_re = [
   "replace <impl WindowBackend for MacWindowBackend>::(launch|launch_url|focus|close|unsaved_state|window_for_pid) ->",
   # Issue #684, agent_run.rs base_agent_config (line 714, col 9):
   # Issue #684, agent_run.rs base_agent_config (line 715, col 9):
-  # PR #725, permissions.rs persist_allow_rule (line 2025, col 21):
+  # PR #725, permissions.rs persist_allow_rule (line 2064, col 21):
   # replace match guard !text.trim().is_empty() with true.
   # EQUIVALENT (proof by case split on the file text, verified
   # 2026-12-08 by applying the mutant and running the zen-tools
@@ -923,5 +923,5 @@ exclude_re = [
   # object on parse failure, or the catch-all arm gains different
   # behaviour, this mutant stops being equivalent: remove this
   # exclusion and kill it with a whitespace-only settings file.
-  "permissions\\.rs:2025:21: replace match guard !text\\.trim\\(\\)\\.is_empty\\(\\) with true in persist_allow_rule",
+  "permissions\\.rs:2064:21: replace match guard !text\\.trim\\(\\)\\.is_empty\\(\\) with true in persist_allow_rule",
 ]

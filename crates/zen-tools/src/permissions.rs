@@ -89,6 +89,25 @@ fn drive_prefix_of(slash_path: &str) -> Option<&str> {
     }
 }
 
+/// A Windows drive-qualified spec (`C:/...`, `/C:/...`, or the
+/// backslash spellings) names an absolute path on that drive. The
+/// compiled matcher must classify it Absolute: the primary matcher
+/// reaches the same path through `cwd.join`, which replaces the cwd
+/// for a drive-qualified rest, while a Relative compiled matcher
+/// would compare the full drive path against cwd-relative targets
+/// and never match (PR #735 windows-check: deny rules silently
+/// skipped). Drive-relative specs (`C:foo`) stay relative.
+fn drive_qualified_spec(spec: &str, is_windows: bool) -> Option<String> {
+    if !is_windows {
+        return None;
+    }
+    let slash = spec.replace('\\', "/");
+    let body = slash.strip_prefix('/').unwrap_or(&slash);
+    drive_prefix_of(body)
+        .filter(|_| body.len() == 2 || body.as_bytes()[2] == b'/')
+        .map(|_| body.to_string())
+}
+
 fn anchored_absolute_candidate(cwd_slash: &str, rest: &str, is_windows: bool) -> Option<String> {
     if !is_windows {
         return None;
@@ -640,11 +659,15 @@ pub(crate) fn bash_parts(tool_name: &str, input: &Value) -> Option<Option<Vec<St
     })
 }
 
-// Shadow-traffic pilot (Leader tin 32100): a read-only compiled rule
-// matcher evaluated beside the primary matcher when
-// ZEN_SHADOW_RULE_MATCHER=1. The primary decision is returned
-// unchanged; the shadow only logs rule-layer decisions and latencies.
-// It never enforces a decision, writes a rule, or persists anything.
+// Compiled rule matcher (B-724): the compiled matcher is the
+// primary rule-layer decision path in `evaluate_full_inner`. It was
+// promoted from the shadow-traffic pilot (Leader tin 32100) after
+// fixture and live-model measurements showed zero divergences
+// against the legacy string matcher. With
+// ZEN_SHADOW_RULE_MATCHER=1 the legacy matcher still runs as a
+// read-only witness beside it and any divergence is logged; the
+// witness never changes the decision, writes a rule, or persists
+// anything.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RuleOutcome {
@@ -692,6 +715,10 @@ fn shadow_input_hash(input: &Value) -> String {
     format!("{:012x}", hasher.finish() & 0xffff_ffff_ffff)
 }
 
+fn shadow_diverged(record: &ShadowRecord) -> bool {
+    record.primary != record.shadow
+}
+
 fn format_shadow_record(record: &ShadowRecord) -> String {
     let tool: String = record
         .tool_name
@@ -715,22 +742,14 @@ fn format_shadow_record(record: &ShadowRecord) -> String {
     )
 }
 
-struct ShadowRuleMatcher {
+struct CompiledRuleSet {
     allow: Vec<CompiledRule>,
     ask: Vec<CompiledRule>,
     deny: Vec<CompiledRule>,
     dynamic_allow: Mutex<Vec<Arc<CompiledRule>>>,
 }
 
-impl ShadowRuleMatcher {
-    fn from_env(allow: &[String], ask: &[String], deny: &[String]) -> Option<Self> {
-        if shadow_enabled_from_env() {
-            Some(Self::new(allow, ask, deny))
-        } else {
-            None
-        }
-    }
-
+impl CompiledRuleSet {
     fn new(allow: &[String], ask: &[String], deny: &[String]) -> Self {
         Self {
             allow: compile_rules(allow, RuleKind::Allow),
@@ -741,14 +760,34 @@ impl ShadowRuleMatcher {
     }
 
     fn add_dynamic_allow(&self, rule: &str) {
-        let mut dynamic = lock_or_recover(&self.dynamic_allow, "shadow_dynamic_allow");
+        let mut dynamic = lock_or_recover(&self.dynamic_allow, "compiled_dynamic_allow");
         if !dynamic.iter().any(|r| r.source == rule) {
             dynamic.push(Arc::new(CompiledRule::compile(rule, RuleKind::Allow)));
         }
     }
 
+    /// Source text of the first deny rule matching the call, in the
+    /// same order the legacy `any_rule` reported it (whole input,
+    /// then Bash parts), so deny messages keep naming the rule.
+    fn deny_match(&self, tool_name: &str, input: &Value, cwd: &Path) -> Option<&str> {
+        let mut ctx = CompiledEvalCtx::new(tool_name, input, cwd);
+        compiled_first_rule(&self.deny, &mut ctx).map(|r| r.source.as_str())
+    }
+
+    fn ask_match(&self, tool_name: &str, input: &Value, cwd: &Path) -> Option<&str> {
+        let mut ctx = CompiledEvalCtx::new(tool_name, input, cwd);
+        compiled_first_rule(&self.ask, &mut ctx).map(|r| r.source.as_str())
+    }
+
+    fn allow_covers(&self, tool_name: &str, input: &Value, cwd: &Path) -> bool {
+        let mut ctx = CompiledEvalCtx::new(tool_name, input, cwd);
+        let dynamic: Vec<Arc<CompiledRule>> =
+            lock_or_recover(&self.dynamic_allow, "compiled_dynamic_allow").clone();
+        compiled_allow_covers(&self.allow, &dynamic, &mut ctx)
+    }
+
     fn outcome(&self, tool_name: &str, input: &Value, cwd: &Path) -> RuleOutcome {
-        let mut ctx = ShadowEvalCtx::new(tool_name, input, cwd);
+        let mut ctx = CompiledEvalCtx::new(tool_name, input, cwd);
         if compiled_any_rule(&self.deny, &mut ctx) {
             return RuleOutcome::Deny;
         }
@@ -756,7 +795,7 @@ impl ShadowRuleMatcher {
             return RuleOutcome::Ask;
         }
         let dynamic: Vec<Arc<CompiledRule>> =
-            lock_or_recover(&self.dynamic_allow, "shadow_dynamic_allow").clone();
+            lock_or_recover(&self.dynamic_allow, "compiled_dynamic_allow").clone();
         if compiled_allow_covers(&self.allow, &dynamic, &mut ctx) {
             RuleOutcome::Allow
         } else {
@@ -846,7 +885,7 @@ impl CompiledRule {
         }
     }
 
-    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+    fn matches(&self, ctx: &mut CompiledEvalCtx) -> bool {
         match &self.matcher {
             CompiledRuleMatcher::Never => false,
             CompiledRuleMatcher::BareWildcard(pattern) => {
@@ -868,7 +907,7 @@ impl CompiledRule {
 }
 
 impl CompiledNormalRule {
-    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+    fn matches(&self, ctx: &mut CompiledEvalCtx) -> bool {
         let name_ok = self.rule_tool.eq_ignore_ascii_case(ctx.tool_name)
             || (self.rule_tool_is_edit && ctx.tool_is_edit)
             || (self.deny_read_guard
@@ -905,7 +944,7 @@ impl CompiledSpec {
         }
     }
 
-    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+    fn matches(&self, ctx: &mut CompiledEvalCtx) -> bool {
         match self {
             CompiledSpec::Bash(bash) => bash.matches(ctx.bash_command_chars()),
             CompiledSpec::Browser(host_spec) => {
@@ -1060,6 +1099,12 @@ impl CompiledPathMatcher {
             let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("~"));
             return Self::Absolute(CompiledAbsolutePath::compile(home.join(rest), dir_hint));
         }
+        if let Some(drive_path) = drive_qualified_spec(trimmed, cfg!(windows)) {
+            return Self::Absolute(CompiledAbsolutePath::compile(
+                canonicalize_lenient(&PathBuf::from(drive_path)),
+                dir_hint,
+            ));
+        }
         let relative = if let Some(rest) = trimmed
             .strip_prefix("./")
             .or_else(|| trimmed.strip_prefix('/'))
@@ -1080,7 +1125,7 @@ impl CompiledPathMatcher {
         Self::Relative(CompiledRelativePath::compile(relative, dir_hint))
     }
 
-    fn matches(&self, ctx: &mut ShadowEvalCtx) -> bool {
+    fn matches(&self, ctx: &mut CompiledEvalCtx) -> bool {
         let cwd = ctx.cwd.to_path_buf();
         let Some(targets) = ctx.path_targets() else {
             return false;
@@ -1260,7 +1305,7 @@ fn drive_stripped_target(cwd_slash: &str, target_slash: &str, is_windows: bool) 
     }
 }
 
-struct ShadowEvalCtx<'a> {
+struct CompiledEvalCtx<'a> {
     tool_name: &'a str,
     input: &'a Value,
     cwd: &'a Path,
@@ -1274,7 +1319,7 @@ struct ShadowEvalCtx<'a> {
     path_targets: Option<Option<PathTargets>>,
 }
 
-impl<'a> ShadowEvalCtx<'a> {
+impl<'a> CompiledEvalCtx<'a> {
     fn new(tool_name: &'a str, input: &'a Value, cwd: &'a Path) -> Self {
         Self {
             tool_name,
@@ -1329,7 +1374,10 @@ impl<'a> ShadowEvalCtx<'a> {
     }
 }
 
-fn compiled_any_rule(rules: &[CompiledRule], ctx: &mut ShadowEvalCtx) -> bool {
+fn compiled_first_rule<'a>(
+    rules: &'a [CompiledRule],
+    ctx: &mut CompiledEvalCtx,
+) -> Option<&'a CompiledRule> {
     let tool_name = ctx.tool_name;
     let cwd = ctx.cwd;
     let subs: Vec<Value> = match bash_parts(tool_name, ctx.input) {
@@ -1339,24 +1387,28 @@ fn compiled_any_rule(rules: &[CompiledRule], ctx: &mut ShadowEvalCtx) -> bool {
             .collect(),
         _ => Vec::new(),
     };
-    rules.iter().any(|rule| {
+    rules.iter().find(|rule| {
         rule.matches(ctx)
             || subs.iter().any(|sub| {
-                let mut sub_ctx = ShadowEvalCtx::new(tool_name, sub, cwd);
+                let mut sub_ctx = CompiledEvalCtx::new(tool_name, sub, cwd);
                 rule.matches(&mut sub_ctx)
             })
     })
 }
 
+fn compiled_any_rule(rules: &[CompiledRule], ctx: &mut CompiledEvalCtx) -> bool {
+    compiled_first_rule(rules, ctx).is_some()
+}
+
 fn compiled_allow_covers(
     allow: &[CompiledRule],
     dynamic: &[Arc<CompiledRule>],
-    ctx: &mut ShadowEvalCtx,
+    ctx: &mut CompiledEvalCtx,
 ) -> bool {
-    let any_allow = |ctx: &mut ShadowEvalCtx| {
+    let any_allow = |ctx: &mut CompiledEvalCtx| {
         allow.iter().any(|r| r.matches(ctx)) || dynamic.iter().any(|r| r.matches(ctx))
     };
-    let any_tool_level_allow = |ctx: &mut ShadowEvalCtx| {
+    let any_tool_level_allow = |ctx: &mut CompiledEvalCtx| {
         allow.iter().any(|r| r.tool_level() && r.matches(ctx))
             || dynamic.iter().any(|r| r.tool_level() && r.matches(ctx))
     };
@@ -1366,14 +1418,16 @@ fn compiled_allow_covers(
         Some(Some(parts)) if parts.len() <= 1 => any_allow(ctx),
         Some(Some(parts)) => parts.iter().all(|part| {
             let sub = serde_json::json!({ "command": part });
-            let mut sub_ctx = ShadowEvalCtx::new(ctx.tool_name, &sub, ctx.cwd);
+            let mut sub_ctx = CompiledEvalCtx::new(ctx.tool_name, &sub, ctx.cwd);
             any_allow(&mut sub_ctx)
         }),
     }
 }
 
 impl RulePermissions {
-    fn primary_rule_outcome(&self, tool_name: &str, input: &Value, cwd: &Path) -> RuleOutcome {
+    /// Legacy string-matcher outcome, kept only as the reverse-shadow
+    /// witness (B-724). Decisions never read this.
+    fn legacy_rule_outcome(&self, tool_name: &str, input: &Value, cwd: &Path) -> RuleOutcome {
         if any_rule(&self.deny, tool_name, input, cwd, RuleKind::Deny).is_some() {
             RuleOutcome::Deny
         } else if any_rule(&self.ask, tool_name, input, cwd, RuleKind::Ask).is_some() {
@@ -1385,13 +1439,19 @@ impl RulePermissions {
         }
     }
 
+    /// Reverse shadow (B-724): with ZEN_SHADOW_RULE_MATCHER=1 the
+    /// legacy matcher runs beside the compiled primary so divergences
+    /// can be logged. `primary` is the compiled outcome that decided;
+    /// `shadow` is the legacy witness outcome.
     fn shadow_record(&self, tool_name: &str, input: &Value, cwd: &Path) -> Option<ShadowRecord> {
-        let shadow = self.shadow.as_ref()?;
+        if !self.shadow_legacy {
+            return None;
+        }
         let primary_start = Instant::now();
-        let primary = self.primary_rule_outcome(tool_name, input, cwd);
+        let primary = self.compiled.outcome(tool_name, input, cwd);
         let primary_latency = primary_start.elapsed();
         let shadow_start = Instant::now();
-        let shadow_outcome = shadow.outcome(tool_name, input, cwd);
+        let shadow_outcome = self.legacy_rule_outcome(tool_name, input, cwd);
         let shadow_latency = shadow_start.elapsed();
         Some(ShadowRecord {
             tool_name: tool_name.to_string(),
@@ -1417,7 +1477,14 @@ pub struct RulePermissions {
     pub classifier: zen_core::ClassifierSettings,
 
     dynamic_allow: Mutex<Vec<String>>,
-    shadow: Option<ShadowRuleMatcher>,
+    /// Compiled rule matcher: the primary rule-layer decision path
+    /// (B-724). Always built; `add_allow_rule` compiles into it
+    /// immediately.
+    compiled: CompiledRuleSet,
+    /// Reverse-shadow witness switch (ZEN_SHADOW_RULE_MATCHER=1):
+    /// run the legacy string matcher beside the compiled primary and
+    /// log divergences. Never affects decisions.
+    shadow_legacy: bool,
 }
 
 impl RulePermissions {
@@ -1432,7 +1499,7 @@ impl RulePermissions {
         allow.extend(cli_allow);
         let mut deny = settings.deny.clone();
         deny.extend(cli_deny);
-        let shadow = ShadowRuleMatcher::from_env(&allow, &settings.ask, &deny);
+        let compiled = CompiledRuleSet::new(&allow, &settings.ask, &deny);
         Self {
             mode: Mutex::new(mode),
             allow,
@@ -1441,7 +1508,8 @@ impl RulePermissions {
             local_settings_path,
             classifier: settings.classifier.clone(),
             dynamic_allow: Mutex::new(Vec::new()),
-            shadow,
+            compiled,
+            shadow_legacy: shadow_enabled_from_env(),
         }
     }
 
@@ -1572,7 +1640,9 @@ impl RulePermissions {
                 )
             );
         }
-        if let Some(record) = self.shadow_record(tool_name, input, &ctx.cwd()) {
+        if let Some(record) = self.shadow_record(tool_name, input, &ctx.cwd())
+            && shadow_diverged(&record)
+        {
             eprintln!("{}", format_shadow_record(&record));
         }
         result
@@ -1591,7 +1661,7 @@ impl RulePermissions {
     ) -> (PermissionDecision, GateInfo) {
         let cwd = ctx.cwd();
         let mode = self.current_mode();
-        let allowed = allow_covers(&self.effective_allow(), tool_name, input, &cwd);
+        let allowed = self.compiled.allow_covers(tool_name, input, &cwd);
         let classification = if self.classifier.enabled {
             Some(crate::classifier::classify(
                 tool_name,
@@ -1616,7 +1686,7 @@ impl RulePermissions {
         };
 
         // 1. Deny rules: the highest layer, unchanged.
-        if let Some(rule) = any_rule(&self.deny, tool_name, input, &cwd, RuleKind::Deny) {
+        if let Some(rule) = self.compiled.deny_match(tool_name, input, &cwd) {
             return (
                 PermissionDecision::Deny(format!("Denied by rule '{}'", rule)),
                 GateInfo {
@@ -1816,7 +1886,7 @@ impl RulePermissions {
         }
 
         // 4. Ask rules.
-        if let Some(rule) = any_rule(&self.ask, tool_name, input, &cwd, RuleKind::Ask) {
+        if let Some(rule) = self.compiled.ask_match(tool_name, input, &cwd) {
             let decision = self.resolve_ask(format!("Ask rule '{}' matches", rule));
             let info = match &decision {
                 PermissionDecision::Allow => GateInfo {
@@ -1986,7 +2056,9 @@ impl PermissionChecker for RulePermissions {
     }
 
     fn ask_rule_matches(&self, tool_name: &str, input: &Value, ctx: &ToolContext) -> bool {
-        any_rule(&self.ask, tool_name, input, &ctx.cwd(), RuleKind::Ask).is_some()
+        self.compiled
+            .ask_match(tool_name, input, &ctx.cwd())
+            .is_some()
     }
 
     fn set_mode(&self, mode: PermissionMode) {
@@ -2004,9 +2076,7 @@ impl PermissionChecker for RulePermissions {
                 dyn_rules.push(rule.to_string());
             }
         }
-        if let Some(shadow) = &self.shadow {
-            shadow.add_dynamic_allow(rule);
-        }
+        self.compiled.add_dynamic_allow(rule);
         if let Some(path) = &self.local_settings_path
             && let Err(e) = persist_allow_rule(path, rule)
         {
@@ -2541,8 +2611,7 @@ mod permission_tests {
 
     fn shadow_perms(allow: &[&str], ask: &[&str], deny: &[&str]) -> RulePermissions {
         let mut perms = perms(PermissionMode::Default, allow, ask, deny, None);
-        let shadow = ShadowRuleMatcher::new(&perms.allow, &perms.ask, &perms.deny);
-        perms.shadow = Some(shadow);
+        perms.shadow_legacy = true;
         perms
     }
 
@@ -2939,7 +3008,7 @@ mod permission_tests {
                 fixture.kind,
             );
             let compiled = CompiledRule::compile(fixture.rule, fixture.kind);
-            let mut ctx = ShadowEvalCtx::new(fixture.tool, &fixture.input, &cwd);
+            let mut ctx = CompiledEvalCtx::new(fixture.tool, &fixture.input, &cwd);
             let shadow = compiled.matches(&mut ctx);
             if primary != shadow {
                 divergences.push(format!(
@@ -2975,7 +3044,7 @@ mod permission_tests {
                 );
                 primary_ns.push(start.elapsed().as_nanos());
                 let start = Instant::now();
-                let mut ctx = ShadowEvalCtx::new(fixture.tool, &fixture.input, &cwd);
+                let mut ctx = CompiledEvalCtx::new(fixture.tool, &fixture.input, &cwd);
                 let shadow = compiled.matches(&mut ctx);
                 shadow_ns.push(start.elapsed().as_nanos());
                 if primary != shadow {
@@ -3122,7 +3191,7 @@ mod permission_tests {
         let input = json!({ "file_path": format!("/{}/hosts", root.join("link").display()) });
         let primary = rule_matches(&rule, "Write", &input, &cwd);
         let compiled = CompiledRule::compile(&rule, RuleKind::Allow);
-        let mut ctx = ShadowEvalCtx::new("Write", &input, &cwd);
+        let mut ctx = CompiledEvalCtx::new("Write", &input, &cwd);
         let shadow = compiled.matches(&mut ctx);
         assert!(primary);
         assert_eq!(primary, shadow);
@@ -3142,29 +3211,210 @@ mod permission_tests {
     }
 
     #[test]
-    fn shadow_env_gate_controls_from_env() {
+    fn shadow_env_gate_controls_legacy_witness() {
         let prior = std::env::var("ZEN_SHADOW_RULE_MATCHER").ok();
+        let dir = tmpdir("shadow-env");
         unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") };
         assert!(!shadow_enabled_from_env());
-        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        let off = perms(PermissionMode::Default, &["Bash(ls *)"], &[], &[], None);
+        assert!(
+            off.shadow_record("Bash", &json!({ "command": "ls -la" }), &dir)
+                .is_none()
+        );
         unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "1") };
         assert!(shadow_enabled_from_env());
-        let matcher = ShadowRuleMatcher::from_env(&["Bash(ls *)".to_string()], &[], &[])
-            .expect("env gate on builds a matcher");
-        let dir = tmpdir("shadow-env");
-        assert_eq!(
-            matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
-            RuleOutcome::Allow
-        );
+        let on = perms(PermissionMode::Default, &["Bash(ls *)"], &[], &[], None);
+        let record = on
+            .shadow_record("Bash", &json!({ "command": "ls -la" }), &dir)
+            .expect("env gate on records a witness pair");
+        assert_eq!(record.primary, RuleOutcome::Allow);
+        assert_eq!(record.shadow, RuleOutcome::Allow);
         unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", " YES ") };
         assert!(shadow_enabled_from_env());
         unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", "off") };
         assert!(!shadow_enabled_from_env());
-        assert!(ShadowRuleMatcher::from_env(&[], &[], &[]).is_none());
+        let off_again = perms(PermissionMode::Default, &["Bash(ls *)"], &[], &[], None);
+        assert!(
+            off_again
+                .shadow_record("Bash", &json!({ "command": "ls -la" }), &dir)
+                .is_none()
+        );
         match prior {
             Some(v) => unsafe { std::env::set_var("ZEN_SHADOW_RULE_MATCHER", v) },
             None => unsafe { std::env::remove_var("ZEN_SHADOW_RULE_MATCHER") },
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // B-724 smoke: end-to-end decisions through evaluate_full with
+    // the compiled matcher as the primary rule-layer path. Reason
+    // codes pin which layer decided, so a pass cannot come from a
+    // fallback layer covering for a broken rule layer.
+
+    #[test]
+    fn b724_smoke_read_allow_rule_decides() {
+        let dir = tmpdir("b724-read-allow");
+        let ok = dir.join("ok.txt");
+        std::fs::write(&ok, "x").unwrap();
+        let rule = format!("Read(/{})", ok.display());
+        let p = perms(PermissionMode::Default, &[&rule], &[], &[], None);
+        let ctx = ctx_for(&dir);
+        let (d, info) = p.gate_decision(
+            "Read",
+            &json!({ "file_path": ok.to_str().unwrap() }),
+            true,
+            &ctx,
+        );
+        assert!(is_allow(&d), "{d:?}");
+        assert_eq!(info.reason_code, "rule.allow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b724_smoke_deny_beats_allow() {
+        let dir = tmpdir("b724-deny");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "x").unwrap();
+        let deny = format!("Read(/{})", secret.display());
+        let p = perms(PermissionMode::Default, &["Read"], &[], &[&deny], None);
+        let ctx = ctx_for(&dir);
+        let (d, info) = p.gate_decision(
+            "Read",
+            &json!({ "file_path": secret.to_str().unwrap() }),
+            true,
+            &ctx,
+        );
+        assert!(is_deny(&d), "{d:?}");
+        assert_eq!(info.reason_code, format!("rule:{deny}"));
+        let ok = dir.join("ok.txt");
+        let (d2, info2) = p.gate_decision(
+            "Read",
+            &json!({ "file_path": ok.to_str().unwrap() }),
+            true,
+            &ctx,
+        );
+        assert!(is_allow(&d2), "{d2:?}");
+        assert_eq!(info2.reason_code, "rule.allow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn b724_smoke_read_symlink_to_denied_target() {
+        let dir = tmpdir("b724-symlink");
+        let secret = dir.join("secret.txt");
+        std::fs::write(&secret, "x").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&secret, &link).unwrap();
+        let deny = format!("Read(/{})", secret.display());
+        let p = perms(PermissionMode::Default, &["Read"], &[], &[&deny], None);
+        let ctx = ctx_for(&dir);
+        let (d, info) = p.gate_decision(
+            "Read",
+            &json!({ "file_path": link.to_str().unwrap() }),
+            true,
+            &ctx,
+        );
+        assert!(is_deny(&d), "{d:?}");
+        assert_eq!(info.reason_code, format!("rule:{deny}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b724_smoke_bash_single_and_compound() {
+        let dir = tmpdir("b724-bash");
+        let ctx = ctx_for(&dir);
+        let p = perms(PermissionMode::Default, &["Bash(ls *)"], &[], &[], None);
+        let (d, info) = p.gate_decision("Bash", &json!({ "command": "ls -la" }), false, &ctx);
+        assert!(is_allow(&d), "{d:?}");
+        assert_eq!(info.reason_code, "rule.allow");
+        // Compound: every part must be covered; pwd is not.
+        let (d2, _) = p.gate_decision("Bash", &json!({ "command": "ls -la && pwd" }), false, &ctx);
+        assert!(is_ask(&d2), "{d2:?}");
+        let p2 = perms(
+            PermissionMode::Default,
+            &["Bash(ls *)", "Bash(pwd)"],
+            &[],
+            &[],
+            None,
+        );
+        let (d3, info3) =
+            p2.gate_decision("Bash", &json!({ "command": "ls -la && pwd" }), false, &ctx);
+        assert!(is_allow(&d3), "{d3:?}");
+        assert_eq!(info3.reason_code, "rule.allow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b724_smoke_bash_substitution_deny_and_allow() {
+        let dir = tmpdir("b724-subst");
+        let ctx = ctx_for(&dir);
+        let p = perms(
+            PermissionMode::Default,
+            &["Bash(echo *)"],
+            &[],
+            &["Bash(rm *)"],
+            None,
+        );
+        // The deny rule reaches inside the substitution body.
+        let (d, info) = p.gate_decision(
+            "Bash",
+            &json!({ "command": "echo $(rm secret.txt)" }),
+            false,
+            &ctx,
+        );
+        assert!(is_deny(&d), "{d:?}");
+        assert_eq!(info.reason_code, "rule:Bash(rm *)");
+        // A benign substitution is not covered by a spec allow rule.
+        let (d2, _) = p.gate_decision("Bash", &json!({ "command": "echo $(pwd)" }), false, &ctx);
+        assert!(is_ask(&d2), "{d2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b724_smoke_ask_rule_beats_allow() {
+        let dir = tmpdir("b724-ask");
+        let ctx = ctx_for(&dir);
+        let p = perms(
+            PermissionMode::Default,
+            &["Bash(git *)"],
+            &["Bash(git push *)"],
+            &[],
+            None,
+        );
+        let (d, info) = p.gate_decision(
+            "Bash",
+            &json!({ "command": "git push origin main" }),
+            false,
+            &ctx,
+        );
+        assert!(is_ask(&d), "{d:?}");
+        assert_eq!(info.reason_code, "rule:Bash(git push *)");
+        let (d2, info2) = p.gate_decision("Bash", &json!({ "command": "git status" }), false, &ctx);
+        assert!(is_allow(&d2), "{d2:?}");
+        assert_eq!(info2.reason_code, "rule.allow");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b724_smoke_dynamic_allow_rule_takes_effect_immediately() {
+        let dir = tmpdir("b724-dynamic");
+        let ctx = ctx_for(&dir);
+        let target = dir.join("out.txt");
+        let p = perms(PermissionMode::Default, &[], &[], &[], None);
+        let input = json!({ "file_path": target.to_str().unwrap(), "content": "x" });
+        let (d, _) = p.gate_decision("Write", &input, false, &ctx);
+        assert!(is_ask(&d), "{d:?}");
+        p.add_allow_rule(&format!("Write(/{})", target.display()));
+        let (d2, info2) = p.gate_decision("Write", &input, false, &ctx);
+        assert!(is_allow(&d2), "{d2:?}");
+        assert_eq!(info2.reason_code, "rule.allow");
+        let other = json!({
+            "file_path": dir.join("other.txt").to_str().unwrap(),
+            "content": "x"
+        });
+        let (d3, _) = p.gate_decision("Write", &other, false, &ctx);
+        assert!(is_ask(&d3), "{d3:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3195,9 +3445,55 @@ mod permission_tests {
     }
 
     #[test]
+    fn shadow_diverged_only_when_outcomes_differ() {
+        let base = ShadowRecord {
+            tool_name: "Read".to_string(),
+            primary: RuleOutcome::Allow,
+            shadow: RuleOutcome::Allow,
+            primary_latency: Duration::from_micros(1),
+            shadow_latency: Duration::from_micros(1),
+            input_hash: "0123456789ab".to_string(),
+        };
+        assert!(!shadow_diverged(&base));
+        let diverged = ShadowRecord {
+            shadow: RuleOutcome::Deny,
+            ..base
+        };
+        assert!(shadow_diverged(&diverged));
+        let diverged_back = ShadowRecord {
+            primary: RuleOutcome::None,
+            shadow: RuleOutcome::Allow,
+            ..diverged
+        };
+        assert!(shadow_diverged(&diverged_back));
+    }
+
+    #[test]
+    fn drive_qualified_spec_windows_only() {
+        assert_eq!(
+            drive_qualified_spec("/C:\\Users\\x", true),
+            Some("C:/Users/x".to_string())
+        );
+        assert_eq!(
+            drive_qualified_spec("C:/proj", true),
+            Some("C:/proj".to_string())
+        );
+        assert_eq!(
+            drive_qualified_spec("/D:/a/b", true),
+            Some("D:/a/b".to_string())
+        );
+        assert_eq!(drive_qualified_spec("C:foo", true), None);
+        assert_eq!(drive_qualified_spec("src/main.rs", true), None);
+        assert_eq!(drive_qualified_spec("/etc/hosts", true), None);
+        assert_eq!(drive_qualified_spec("CC:/x", true), None);
+        assert_eq!(drive_qualified_spec("/C:/x", false), None);
+        assert_eq!(drive_qualified_spec("C:/x", false), None);
+    }
+
+    #[test]
     fn shadow_dynamic_allow_adds_distinct_rules() {
         let dir = tmpdir("shadow-dynamic-distinct");
-        let matcher = ShadowRuleMatcher::new(&[], &[], &[]);
+        let matcher = CompiledRuleSet::new(&[], &[], &[]);
         matcher.add_dynamic_allow("Bash(ls *)");
         assert_eq!(
             matcher.outcome("Bash", &json!({ "command": "ls -la" }), &dir),
