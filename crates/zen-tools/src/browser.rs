@@ -306,11 +306,22 @@ struct Intercept {
     pinned: Arc<crate::builtin::PinnedResolver>,
 }
 
+/// One request the session network guard refused (spec section 6.9).
+/// Recorded so the running tool can report the host and the reason
+/// instead of failing silently or with a bare timeout.
+#[derive(Debug, Clone)]
+struct BlockedRequest {
+    host: String,
+    reason: String,
+}
+
 struct CdpClient {
     ws: Ws,
     next_id: u64,
     events: VecDeque<Value>,
     intercept: Option<Arc<Intercept>>,
+    /// Requests blocked by the network guard since the last drain.
+    blocked: Vec<BlockedRequest>,
     /// Default JS execution context of the main frame, learned from
     /// `Runtime.executionContextCreated` events (spec section 3.4):
     /// real Chromium rejects `Runtime.callFunctionOn` without it.
@@ -330,6 +341,7 @@ impl CdpClient {
             next_id: 1,
             events: VecDeque::new(),
             intercept,
+            blocked: Vec::new(),
             exec_ctx: None,
             main_frame: None,
         })
@@ -467,21 +479,21 @@ impl CdpClient {
             .and_then(Value::as_str)
             .unwrap_or("");
         let is_http = url.starts_with("http://") || url.starts_with("https://");
-        let allowed = if !is_http {
-            true
+        let verdict = if !is_http {
+            Ok(())
         } else {
-            crate::builtin::check_fetch_target(url, ic.allow_private, &ic.pinned)
-                .await
-                .is_ok()
+            crate::builtin::check_fetch_target(url, ic.allow_private, &ic.pinned).await
         };
-        let (method, req_params) = if allowed {
-            ("Fetch.continueRequest", json!({"requestId": request_id}))
-        } else {
-            eprintln!("[browser] blocked request to {url} (non-public target)");
+        let (method, req_params) = if let Err(reason) = verdict {
+            let (host, _port) = crate::builtin::url_host_port(url);
+            eprintln!("[browser] blocked request to {host}: {reason}");
+            self.blocked.push(BlockedRequest { host, reason });
             (
                 "Fetch.failRequest",
                 json!({"requestId": request_id, "errorReason": "BlockedByClient"}),
             )
+        } else {
+            ("Fetch.continueRequest", json!({"requestId": request_id}))
         };
         // Fire-and-forget: the reply arrives later with an id nobody
         // waits for, and the pump loop skips it. Awaiting it here would
@@ -699,25 +711,84 @@ async fn free_port() -> Result<u16> {
     Ok(l.local_addr()?.port())
 }
 
-fn launch_chromium(bin: &str, port: u16, profile: &Path) -> Result<Child> {
+/// Chromium launch flags (spec section 3.3). The sandbox stays on by
+/// default: --no-sandbox is added only for the retry after a proven
+/// sandbox startup failure (see sandbox_failure).
+fn chromium_args(port: u16, profile: &Path, no_sandbox: bool) -> Vec<String> {
+    let mut args = vec!["--headless=new".to_string()];
+    if no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
+    args.extend([
+        "--disable-gpu".to_string(),
+        "--disable-dev-shm-usage".to_string(),
+        "--hide-scrollbars".to_string(),
+        "--window-size=1280,800".to_string(),
+        format!("--remote-debugging-port={port}"),
+        format!("--user-data-dir={}", profile.display()),
+        "about:blank".to_string(),
+    ]);
+    args
+}
+
+/// True when Chromium stderr proves the sandbox cannot start in this
+/// environment (spec section 3.3 point (a)): only then may the launch
+/// retry with --no-sandbox.
+fn sandbox_failure(stderr_log: &str) -> bool {
+    let lower = stderr_log.to_ascii_lowercase();
+    lower.contains("no usable sandbox")
+        || lower.contains("without --no-sandbox")
+        || lower.contains("failed to move to new namespace")
+}
+
+fn launch_chromium(
+    bin: &str,
+    port: u16,
+    profile: &Path,
+    no_sandbox: bool,
+    stderr_log: &Path,
+) -> Result<Child> {
+    let log = std::fs::File::create(stderr_log)
+        .with_context(|| format!("create Chromium stderr log {}", stderr_log.display()))?;
     Command::new(bin)
-        .args([
-            "--headless=new",
-            "--no-sandbox",
-            "--disable-gpu",
-            "--disable-dev-shm-usage",
-            "--hide-scrollbars",
-            "--window-size=1280,800",
-            &format!("--remote-debugging-port={port}"),
-            &format!("--user-data-dir={}", profile.display()),
-            "about:blank",
-        ])
+        .args(chromium_args(port, profile, no_sandbox))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+        .stderr(log)
         .kill_on_drop(true)
         .spawn()
         .with_context(|| format!("failed to launch {bin}"))
+}
+
+/// Poll the debugging endpoint, create the tab, connect CDP, and
+/// enable the domains plus session-wide network interception.
+async fn connect_browser(
+    client: &reqwest::Client,
+    port: u16,
+    allow_private_network: bool,
+    pinned: &Arc<crate::builtin::PinnedResolver>,
+) -> Result<CdpClient> {
+    let _version = wait_for_version(client, port).await?;
+    let ws_url = create_target(client, port).await?;
+    let intercept = Arc::new(Intercept {
+        allow_private: allow_private_network,
+        pinned: pinned.clone(),
+    });
+    let mut cdp = CdpClient::connect(&ws_url, Some(intercept)).await?;
+    cdp.call("Page.enable", json!({}), Duration::from_secs(30))
+        .await?;
+    // Runtime.enable replays the execution-context-created events for
+    // the existing contexts, so the default context id is learned
+    // before the first function call.
+    cdp.call("Runtime.enable", json!({}), Duration::from_secs(30))
+        .await?;
+    cdp.call(
+        "Fetch.enable",
+        json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+        Duration::from_secs(30),
+    )
+    .await?;
+    Ok(cdp)
 }
 
 async fn wait_for_version(client: &reqwest::Client, port: u16) -> Result<Value> {
@@ -771,35 +842,31 @@ impl BrowserSession {
             .unwrap_or(0);
         let profile =
             std::env::temp_dir().join(format!("zen-browser-{}-{nanos}", std::process::id()));
-        let mut child = launch_chromium(&bin, port, &profile)?;
+        std::fs::create_dir_all(&profile)
+            .with_context(|| format!("create Chromium profile dir {}", profile.display()))?;
+        let stderr_log = profile.join("chromium-stderr.log");
+        let mut child = launch_chromium(&bin, port, &profile, false, &stderr_log)?;
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?;
         let pinned = Arc::new(crate::builtin::PinnedResolver::default());
-        let res = async {
-            let _version = wait_for_version(&client, port).await?;
-            let ws_url = create_target(&client, port).await?;
-            let intercept = Arc::new(Intercept {
-                allow_private: allow_private_network,
-                pinned: pinned.clone(),
-            });
-            let mut cdp = CdpClient::connect(&ws_url, Some(intercept)).await?;
-            cdp.call("Page.enable", json!({}), Duration::from_secs(30))
-                .await?;
-            // Runtime.enable replays `Runtime.executionContextCreated`
-            // for the existing contexts, so the default context id is
-            // learned before the first `Runtime.callFunctionOn`.
-            cdp.call("Runtime.enable", json!({}), Duration::from_secs(30))
-                .await?;
-            cdp.call(
-                "Fetch.enable",
-                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
-                Duration::from_secs(30),
-            )
-            .await?;
-            Ok::<CdpClient, anyhow::Error>(cdp)
+        let mut res = connect_browser(&client, port, allow_private_network, &pinned).await;
+        if res.is_err() {
+            // Spec section 3.3 point (a): --no-sandbox only when the
+            // environment provably requires it. The stderr log is the
+            // proof; any other startup failure keeps the sandbox on
+            // and reports the original error.
+            let log_text = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+            if sandbox_failure(&log_text) {
+                eprintln!(
+                    "[browser] Chromium sandbox cannot start here, retrying with --no-sandbox (see docs/known-issues.md KI-5)"
+                );
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                child = launch_chromium(&bin, port, &profile, true, &stderr_log)?;
+                res = connect_browser(&client, port, allow_private_network, &pinned).await;
+            }
         }
-        .await;
         match res {
             Ok(cdp) => Ok(Self {
                 cdp,
@@ -906,21 +973,42 @@ impl BrowserSession {
         crate::builtin::check_fetch_target(url, self.allow_private_network, &self.pinned)
             .await
             .map_err(|e| anyhow!(e))?;
-        self.cdp
+        self.cdp.blocked.clear();
+        let nav = self
+            .cdp
             .call("Page.navigate", json!({"url": url}), timeout_dur)
             .await?;
-        self.cdp
+        if let Some(err_text) = nav_error_text(nav.get("errorText").and_then(Value::as_str)) {
+            if let Some(b) = self.cdp.blocked.first() {
+                bail!("blocked request to {}: {}", b.host, b.reason);
+            }
+            bail!("navigation failed: {err_text}");
+        }
+        let load = self
+            .cdp
             .wait_event("Page.loadEventFired", timeout_dur)
-            .await?;
+            .await;
+        if let Err(e) = load {
+            if let Some(b) = self.cdp.blocked.first() {
+                bail!("blocked request to {}: {}", b.host, b.reason);
+            }
+            return Err(e);
+        }
         if wait_until == "networkidle" {
             self.wait_network_idle(timeout_dur).await?;
         }
         let info = self.nav_info(timeout_dur).await?;
+        self.current_url = info.url.clone();
+        self.refresh_page_state(timeout_dur).await;
+        // Spec section 6.9: a blocked request (redirect hop or
+        // sub-resource) makes the tool return a clear error naming
+        // the host and the block reason; no other route is tried.
+        if let Some(b) = self.cdp.blocked.first() {
+            bail!("blocked request to {}: {}", b.host, b.reason);
+        }
         if info.status >= 400 {
             bail!("page returned HTTP {}", info.status);
         }
-        self.current_url = info.url.clone();
-        self.refresh_page_state(timeout_dur).await;
         Ok(info)
     }
 
@@ -1474,6 +1562,39 @@ fn tool_err(tool: &str, msg: String) -> ToolOutput {
     ToolOutput::err(format!("Error: {tool}: {msg}"))
 }
 
+/// Validate a browser_navigate target (spec section 2.1): an
+/// absolute http(s) URL with a host. http is upgraded to https like
+/// WebFetch. Returns the URL to navigate to.
+/// CDP reports a failed navigation through a non-empty
+/// `errorText`; an absent or empty value means the navigation
+/// started and the load wait decides the outcome.
+fn nav_error_text(err_text: Option<&str>) -> Option<&str> {
+    err_text.filter(|t| !t.is_empty())
+}
+
+fn validate_navigate_url(raw: &str) -> Result<String, String> {
+    let url = crate::builtin::upgrade_scheme(raw.trim());
+    let parsed = reqwest::Url::parse(&url).map_err(|e| format!("invalid URL {url}: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "unsupported URL {url}: only http(s) can be navigated to"
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(format!("invalid URL {url}: missing host"));
+    }
+    Ok(url)
+}
+
+/// Parse the browser_navigate wait_until parameter (spec 2.1).
+fn parse_wait_until(raw: Option<&str>) -> Result<&str, String> {
+    match raw {
+        None | Some("load") => Ok("load"),
+        Some("networkidle") => Ok("networkidle"),
+        Some(other) => Err(format!("unsupported wait_until {other}")),
+    }
+}
+
 fn clamp_timeout(v: Option<i64>, default: u64, max: u64) -> Duration {
     match v {
         Some(n) if n > 0 => Duration::from_millis((n as u64).min(max)),
@@ -1517,17 +1638,14 @@ impl Tool for BrowserNavigateTool {
         let Some(url) = arg_str_opt(&args, "url") else {
             return missing("url");
         };
-        let url = crate::builtin::upgrade_scheme(&url);
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return tool_err(BROWSER_NAVIGATE, format!("unsupported URL {url}"));
-        }
-        let wait_until = arg_str_opt(&args, "wait_until").unwrap_or_else(|| "load".to_string());
-        if wait_until != "load" && wait_until != "networkidle" {
-            return tool_err(
-                BROWSER_NAVIGATE,
-                format!("unsupported wait_until {wait_until}"),
-            );
-        }
+        let url = match validate_navigate_url(&url) {
+            Ok(u) => u,
+            Err(e) => return tool_err(BROWSER_NAVIGATE, e),
+        };
+        let wait_until = match parse_wait_until(arg_str_opt(&args, "wait_until").as_deref()) {
+            Ok(w) => w.to_string(),
+            Err(e) => return tool_err(BROWSER_NAVIGATE, e),
+        };
         let timeout_dur = clamp_timeout(arg_i64(&args, "timeout_ms"), 30_000, 120_000);
         let session = match session_for(ctx).await {
             Ok(s) => s,
@@ -1802,6 +1920,16 @@ mod tests {
     use tokio::sync::oneshot;
 
     #[test]
+    fn nav_error_text_only_non_empty() {
+        assert_eq!(nav_error_text(None), None);
+        assert_eq!(nav_error_text(Some("")), None);
+        assert_eq!(
+            nav_error_text(Some("net::ERR_FAILED")),
+            Some("net::ERR_FAILED")
+        );
+    }
+
+    #[test]
     fn validate_selector_accepts_valid() {
         for sel in [
             "#main",
@@ -1972,6 +2100,15 @@ mod tests {
         seen: Arc<StdMutex<Vec<Value>>>,
         net_idle_changing: bool,
     ) {
+        run_fake_server_mode(addr_tx, seen, net_idle_changing, true).await
+    }
+
+    async fn run_fake_server_mode(
+        addr_tx: oneshot::Sender<String>,
+        seen: Arc<StdMutex<Vec<Value>>>,
+        net_idle_changing: bool,
+        block_private: bool,
+    ) {
         let net_idle_n = StdMutex::new(3u64);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2007,13 +2144,15 @@ mod tests {
             let resp = json!({"id": id, "result": result});
             let _ = sink.send(Message::Text(resp.to_string().into())).await;
             if method == "Page.navigate" {
-                sleep(Duration::from_millis(30)).await;
-                let paused_private = json!({"method": "Fetch.requestPaused",
-                    "params": {"requestId": "r-private",
-                               "request": {"url": "http://127.0.0.1:9/x.png"}}});
-                let _ = sink
-                    .send(Message::Text(paused_private.to_string().into()))
-                    .await;
+                if block_private {
+                    sleep(Duration::from_millis(30)).await;
+                    let paused_private = json!({"method": "Fetch.requestPaused",
+                        "params": {"requestId": "r-private",
+                                   "request": {"url": "http://127.0.0.1:9/x.png"}}});
+                    let _ = sink
+                        .send(Message::Text(paused_private.to_string().into()))
+                        .await;
+                }
                 sleep(Duration::from_millis(30)).await;
                 let paused_public = json!({"method": "Fetch.requestPaused",
                     "params": {"requestId": "r-public",
@@ -2044,12 +2183,25 @@ mod tests {
         Arc<StdMutex<Vec<Value>>>,
         tokio::task::JoinHandle<()>,
     ) {
-        fake_session_mode(key, false).await
+        fake_session_mode(key, false, true).await
+    }
+
+    /// Fake session whose page loads no private sub-resource, so
+    /// navigate succeeds (spec section 6.9 error path not triggered).
+    async fn fake_session_clean(
+        key: &str,
+    ) -> (
+        BrowserSession,
+        Arc<StdMutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        fake_session_mode(key, false, false).await
     }
 
     async fn fake_session_mode(
         key: &str,
         net_idle_changing: bool,
+        block_private: bool,
     ) -> (
         BrowserSession,
         Arc<StdMutex<Vec<Value>>>,
@@ -2058,7 +2210,12 @@ mod tests {
         let seen: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
         let (tx, rx) = oneshot::channel();
         let seen2 = seen.clone();
-        let handle = tokio::spawn(run_fake_server(tx, seen2, net_idle_changing));
+        let handle = tokio::spawn(run_fake_server_mode(
+            tx,
+            seen2,
+            net_idle_changing,
+            block_private,
+        ));
         let ws_url = rx.await.expect("fake server address");
         let dir = std::env::temp_dir().join(format!("zen-browser-fake-{key}"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2189,7 +2346,7 @@ mod tests {
     /// Seed a fake session into the global registry so tool `call` fns use it
     /// instead of launching a real Chromium.
     async fn seeded_tool_ctx(key: &str) -> (ToolContext, tokio::task::JoinHandle<()>) {
-        let (session, _seen, handle) = fake_session(key).await;
+        let (session, _seen, handle) = fake_session_clean(key).await;
         let arc = Arc::new(tokio::sync::Mutex::new(session));
         {
             let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2236,13 +2393,18 @@ mod tests {
     #[tokio::test]
     async fn fake_navigate_content_wait_screenshot() {
         let (mut s, seen, handle) = fake_session("fake-nav-1").await;
-        let info = s
+        // The fake page loads a private sub-resource: spec section
+        // 6.9 makes navigate return a clear error naming the host
+        // and the block reason (the page itself still loaded).
+        let err = s
             .navigate("https://8.8.8.8/page", "load", Duration::from_secs(3))
             .await
-            .expect("navigate");
-        assert_eq!(info.url, "https://example.com/page");
-        assert_eq!(info.status, 200);
-        assert_eq!(info.title, "Example");
+            .expect_err("blocked sub-resource must fail navigate");
+        assert!(
+            err.to_string().contains("blocked request to 127.0.0.1"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("non-public"), "{err}");
         sleep(Duration::from_millis(300)).await;
         assert!(
             has_verdict(&seen, "Fetch.failRequest", "r-private"),
@@ -2347,6 +2509,166 @@ mod tests {
             "selector must travel as a JSON argument value, never inside the JS source"
         );
         handle.abort();
+    }
+
+    // ---- Slice 1 (browser_navigate) hardening ----
+
+    #[test]
+    fn validate_navigate_url_upgrades_and_rejects() {
+        assert_eq!(
+            validate_navigate_url("http://example.com/x").unwrap(),
+            "https://example.com/x"
+        );
+        assert_eq!(
+            validate_navigate_url("https://example.com").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            validate_navigate_url("  https://example.com/a  ").unwrap(),
+            "https://example.com/a"
+        );
+        let err = validate_navigate_url("ftp://example.com/x").unwrap_err();
+        assert!(err.contains("unsupported URL"), "{err}");
+        let err = validate_navigate_url("file:///etc/passwd").unwrap_err();
+        assert!(err.contains("unsupported URL"), "{err}");
+        let err = validate_navigate_url("https://").unwrap_err();
+        assert!(err.contains("invalid URL"), "{err}");
+        let err = validate_navigate_url("not a url").unwrap_err();
+        assert!(err.contains("invalid URL"), "{err}");
+        let err = validate_navigate_url("").unwrap_err();
+        assert!(err.contains("invalid URL"), "{err}");
+    }
+
+    #[test]
+    fn parse_wait_until_defaults_and_rejects() {
+        assert_eq!(parse_wait_until(None).unwrap(), "load");
+        assert_eq!(parse_wait_until(Some("load")).unwrap(), "load");
+        assert_eq!(
+            parse_wait_until(Some("networkidle")).unwrap(),
+            "networkidle"
+        );
+        let err = parse_wait_until(Some("domcontentloaded")).unwrap_err();
+        assert!(err.contains("unsupported wait_until"), "{err}");
+        let err = parse_wait_until(Some("")).unwrap_err();
+        assert!(err.contains("unsupported wait_until"), "{err}");
+    }
+
+    #[test]
+    fn chromium_args_keep_sandbox_by_default() {
+        let profile = Path::new("/tmp/zen-browser-test-profile");
+        let args = chromium_args(9222, profile, false);
+        assert!(
+            !args.iter().any(|a| a == "--no-sandbox"),
+            "sandbox must stay on by default: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--headless=new"));
+        assert!(args.iter().any(|a| a == "--remote-debugging-port=9222"));
+        assert!(
+            args.iter()
+                .any(|a| a.starts_with("--user-data-dir=/tmp/zen-browser-test-profile"))
+        );
+        let args = chromium_args(9222, profile, true);
+        assert!(args.iter().any(|a| a == "--no-sandbox"));
+    }
+
+    #[test]
+    fn sandbox_failure_needs_proving_log_lines() {
+        assert!(sandbox_failure(
+            "[123:456] Running as root without --no-sandbox is not supported. See https://crbug.com/638180."
+        ));
+        assert!(sandbox_failure(
+            "No usable sandbox! Update your kernel or see https://chromium.googlesource.com/chromium/src/+/HEAD/docs/linux/suid_sandbox_development.md"
+        ));
+        assert!(sandbox_failure(
+            "Failed to move to new namespace: Operation not permitted"
+        ));
+        assert!(!sandbox_failure(
+            "DevTools listening on ws://127.0.0.1:9222/"
+        ));
+        assert!(!sandbox_failure("GPU process exited unexpectedly"));
+        assert!(!sandbox_failure(""));
+    }
+
+    #[tokio::test]
+    async fn navigate_blocks_private_initial_url_before_loading() {
+        let (mut s, seen, handle) = fake_session_clean("fake-block-init-1").await;
+        let err = s
+            .navigate("http://127.0.0.1:9/", "load", Duration::from_secs(3))
+            .await
+            .expect_err("private initial URL must be blocked");
+        assert!(err.to_string().contains("127.0.0.1"), "{err}");
+        assert!(err.to_string().contains("non-public"), "{err}");
+        let navigated = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.get("method").and_then(Value::as_str) == Some("Page.navigate"));
+        assert!(!navigated, "blocked URL must never reach Page.navigate");
+        let err = s
+            .navigate("http://localhost:9/", "load", Duration::from_secs(3))
+            .await
+            .expect_err("localhost must be blocked");
+        assert!(err.to_string().contains("non-public"), "{err}");
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn navigate_clean_page_returns_status_title_text_len() {
+        let (mut s, _seen, handle) = fake_session_clean("fake-clean-nav-1").await;
+        let info = s
+            .navigate("https://8.8.8.8/page", "load", Duration::from_secs(3))
+            .await
+            .expect("clean navigate");
+        assert_eq!(info.url, "https://example.com/page");
+        assert_eq!(info.status, 200);
+        assert_eq!(info.title, "Example");
+        assert!(info.text_len > 0);
+        let info = s
+            .navigate(
+                "https://8.8.8.8/page",
+                "networkidle",
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("networkidle navigate");
+        assert_eq!(info.status, 200);
+        handle.abort();
+    }
+
+    #[tokio::test]
+    #[ignore] // floor-guard: live test needs system Chromium + network; run explicitly with --ignored
+    async fn live_navigate_example_and_private_block() {
+        // Needs system Chromium + network. Run:
+        // cargo test -p zen-tools --lib browser::tests::live_ -- --ignored
+        let dir = std::env::temp_dir().join("zen-browser-live-lat1");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut s = BrowserSession::launch("live-lat1".to_string(), false, dir.clone())
+            .await
+            .expect("launch chromium");
+        let info = s
+            .navigate("https://example.com", "load", Duration::from_secs(60))
+            .await
+            .expect("navigate example.com");
+        assert_eq!(info.status, 200);
+        assert!(info.title.contains("Example"), "title: {}", info.title);
+        assert!(info.text_len > 0, "innerText length must be > 0");
+        assert!(info.url.starts_with("https://example.com"), "{}", info.url);
+        let info = s
+            .navigate(
+                "https://example.com",
+                "networkidle",
+                Duration::from_secs(60),
+            )
+            .await
+            .expect("navigate example.com networkidle");
+        assert_eq!(info.status, 200);
+        let err = s
+            .navigate("http://127.0.0.1:9/", "load", Duration::from_secs(10))
+            .await
+            .expect_err("private URL must be blocked before loading");
+        assert!(err.to_string().contains("127.0.0.1"), "{err}");
+        assert!(err.to_string().contains("non-public"), "{err}");
+        s.close().await;
     }
 
     #[tokio::test]
@@ -2995,7 +3317,7 @@ mod tests {
 
     #[tokio::test]
     async fn navigate_request_ids_increase_and_load_skips_idle_wait() {
-        let (mut s, seen, handle) = fake_session("fake-ids-1").await;
+        let (mut s, seen, handle) = fake_session_clean("fake-ids-1").await;
         let info = s
             .navigate("https://8.8.8.8/page", "load", Duration::from_secs(3))
             .await
@@ -3145,7 +3467,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_network_idle_never_stable_times_out() {
-        let (mut s, _seen, handle) = fake_session_mode("fake-idle-2", true).await;
+        let (mut s, _seen, handle) = fake_session_mode("fake-idle-2", true, true).await;
         let err = s
             .wait_network_idle(Duration::from_secs(1))
             .await
