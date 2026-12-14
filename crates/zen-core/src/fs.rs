@@ -799,15 +799,11 @@ mod tests {
             FILE_TYPE_UNKNOWN
         );
         assert_eq!(get_file_type(INVALID_HANDLE_VALUE), FILE_TYPE_UNKNOWN);
-        // A closed descriptor fails fstat and reports unknown.
+        // Do not assert on a just-closed descriptor: a parallel test can
+        // open a regular file that reuses the same fd number, and then
+        // get_file_type correctly reports FILE_TYPE_DISK for it.
         unsafe {
             libc::close(fds[0]);
-        }
-        assert_eq!(
-            get_file_type(fds[0] as *mut std::ffi::c_void),
-            FILE_TYPE_UNKNOWN
-        );
-        unsafe {
             libc::close(fds[1]);
         }
     }
