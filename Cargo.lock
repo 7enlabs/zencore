@@ -1753,7 +1753,7 @@ dependencies = [
  "log",
  "simd_cesu8",
  "thiserror 2.0.21",
- "walkdir",
+ "walkdir 2.5.1",
  "windows-link 0.2.1",
 ]
 
@@ -4142,6 +4142,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "walkdir"
+version = "3.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d99cfc326f8bdfc7d9b8db9c2f02873a493eb56853f75a568893b4a9eaa843c2"
+dependencies = [
+ "cc",
+ "libc",
+ "same-file",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "want"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4995,7 +5007,7 @@ dependencies = [
  "sha2 0.11.3",
  "tokio",
  "uuid",
- "walkdir",
+ "walkdir 3.1.1",
  "winresource",
  "zen-agent",
  "zen-core",
@@ -5024,7 +5036,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tokio",
- "walkdir",
+ "walkdir 3.1.1",
 ]
 
 [[package]]
@@ -5081,7 +5093,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "uuid",
- "walkdir",
+ "walkdir 3.1.1",
  "zen-core",
  "zen-tools",
 ]
@@ -5105,7 +5117,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tungstenite",
- "walkdir",
+ "walkdir 3.1.1",
  "x11rb 0.14.0",
  "xcap",
  "zen-core",
