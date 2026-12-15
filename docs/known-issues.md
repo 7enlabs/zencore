@@ -33,3 +33,12 @@ Remove an entry when it is fixed, and say so in the PR.
 - **Tip:** rerun the Windows job once; a repeat failure means it is real.
 - **Why:** not proven. The test creates two sessions 30 ms apart; a timing or file-time effect on Windows is a guess, not a finding.
 - **What to do:** if it fails again, reproduce on a Windows runner and fix the test or the code. Delete this entry once resolved.
+
+## KI-5: Browser tools may retry Chromium with --no-sandbox on sandbox-less hosts
+
+- **Where:** the browser tools (browser_navigate and friends) on Linux hosts where the Chromium sandbox cannot start, for example running as root in a container without user namespaces.
+- **What you see:** one stderr line from the agent: the Chromium sandbox cannot start here, retrying with --no-sandbox. The browser tools then work normally.
+- **What is not affected:** hosts with a working sandbox (including the team box zencode, verified 09/12/2026) never get the flag; the first launch always keeps the sandbox on.
+- **Tip:** run the agent as a non-root user, or enable unprivileged user namespaces, and the retry disappears.
+- **Why:** spec section 3.3 point (a) bans --no-sandbox by default and allows it only when the environment provably requires it. The proof is the Chromium stderr log inside the session profile dir (chromium-stderr.log): the retry fires only on sandbox startup lines such as "No usable sandbox" or "Running as root without --no-sandbox". Any other startup failure reports the original error with the sandbox still on. With --no-sandbox the renderer loses its OS-level isolation, so do not run browser sessions on a host holding sensitive data in that state.
+- **What to do:** nothing on sandbox-capable hosts. On sandbox-less hosts, treat browser sessions as lower-trust: keep the private-network block on and do not open browser sessions next to untrusted processes (spec section 6 point 8).
