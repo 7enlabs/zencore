@@ -4308,8 +4308,7 @@ mod model_picker_tests {
         // config, and a later route (which resets the key to the home
         // key, None here) would look like a key change and rebuild the
         // client (core-perfect C1: box runs with ZEN_API_KEY set).
-        let _env_guards =
-            EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL", "ZEN_API_KEY", "OPENAI_API_KEY"]);
+        let _env_guards = EnvGuard::remove_many(crate::settings::CONFIG_ENV);
         let cli = crate::cli::Cli::parse_from(["zen"]);
         let dir = std::env::temp_dir().join(format!("zen_model400_cfg_{}", uuid::Uuid::new_v4()));
         let home = std::env::temp_dir().join(format!("zen_model400_home_{}", uuid::Uuid::new_v4()));
@@ -4907,12 +4906,11 @@ mod model_picker_tests {
     #[test]
     fn model_switch_persists_to_local_settings() {
         use clap::Parser;
-        let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_env, _guards) = crate::settings::hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_model_persist_{}", uuid::Uuid::new_v4()));
         let home =
             std::env::temp_dir().join(format!("zen_model_persist_home_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
         // Pin: the saved id is what the next run starts on.
         let path = save_model_choice(
             &dir,
@@ -5548,8 +5546,7 @@ mod pr208_mutant_tests {
         // Caller holds ENV_LOCK; isolate from ambient model/base-url/key
         // env so the resolved config is the plain default one (same
         // contract as the test_cfg helper above).
-        let _env_guards =
-            EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL", "ZEN_API_KEY", "OPENAI_API_KEY"]);
+        let _env_guards = EnvGuard::remove_many(crate::settings::CONFIG_ENV);
         let cli = crate::cli::Cli::parse_from(["zen"]);
         let dir = temp_dir("zen_pr208_cfg");
         let home = temp_dir("zen_pr208_home");
