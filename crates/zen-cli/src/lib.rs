@@ -1621,6 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, ZEN_API_KEY must not leak mid-test
     async fn run_with_home_init_or_maintenance_require_print() {
         // Pins the `(cli.init || cli.maintenance) && !cli.print` guard
         // in run_with_home, one row per side of each operator:
@@ -1636,13 +1637,11 @@ mod tests {
         // code. The temp home/cwd keep the run hermetic, and the key
         // env vars are cleared so a developer's shell cannot smuggle
         // a key into the fall-through path.
-        // Hold ENV_LOCK while mutating env and asserting on the result,
-        // but release it across each await: no MutexGuard may be held
-        // over an await point (clippy::await_holding_lock). The guards
-        // stay alive across the await, so the key vars stay cleared
-        // while run_with_home runs, and restore the old values on drop
-        // even if a row panics.
-        let mut env_lock = Some(crate::settings::env_lock());
+        // Hold ENV_LOCK for the whole test, across each await, so the
+        // guards restoring the key vars cannot race another test that
+        // holds the lock and observes a half-restored env. The guards
+        // restore the old values on drop even if a row panics.
+        let _env_lock = crate::settings::env_lock();
         let _env_guards = crate::settings::EnvGuard::remove_many(&["ZEN_API_KEY", "ZEN_BASE_URL"]);
         // (init, maintenance, print, expect_validation)
         let cases = [
@@ -1666,16 +1665,12 @@ mod tests {
                 args.push("-p");
             }
             let cli = Cli::parse_from(args);
-            // Release the lock before the await; re-acquire it before
-            // the assertions below.
-            drop(env_lock.take());
             let result = tokio::time::timeout(
                 Duration::from_secs(30),
                 run_with_home(cli, &dir, Some(&dir)),
             )
             .await
             .expect("run_with_home must not hang");
-            env_lock = Some(crate::settings::env_lock());
             if expect_validation {
                 assert_eq!(
                     result.unwrap(),

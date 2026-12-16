@@ -34,9 +34,10 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 ///
 /// Callers must still hold [`env_lock`] for the whole mutation +
 /// assertion window: the guard restores the value, it does not
-/// serialize access. The guard itself holds no lock, so it is safe
-/// to keep across an `await` in async tests. Async tests release the
-/// lock across `.await` points and re-acquire it before asserting.
+/// serialize access. Async tests that keep a guard alive across an
+/// `.await` hold [`env_lock`] across it too (with
+/// `#[allow(clippy::await_holding_lock)]`), so no other test can
+/// acquire the lock and observe a half-restored env.
 ///
 #[cfg(test)]
 #[must_use = "a guard dropped immediately restores the var at once; bind it for the whole test"]
@@ -82,10 +83,9 @@ impl EnvGuard {
 #[cfg(test)]
 impl Drop for EnvGuard {
     fn drop(&mut self) {
-        // SAFETY: same as `set` above; Drop runs on the test thread,
-        // which normally still holds env_lock. The async tests that
-        // release the lock across an await restore without it only
-        // when they panic mid-await.
+        // SAFETY: same as `set` above; Drop runs on the test thread
+        // while it still holds env_lock (async tests hold it across
+        // their awaits too), so the restore is serialized.
         unsafe {
             match self.old.take() {
                 Some(v) => std::env::set_var(self.key, v),

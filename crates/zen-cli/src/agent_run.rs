@@ -2320,17 +2320,16 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, VERIFY_TIMEOUT_SECS must not leak mid-test
     async fn run_verify_command_timeout() {
-        // Hold the shared env lock while setting the var, then release
-        // it across the await (clippy::await_holding_lock) and
-        // re-acquire it before asserting. The guard stays alive across
-        // the await, so VERIFY_TIMEOUT_SECS keeps its test value while
-        // the command runs; no other test touches this var.
-        let mut env_lock = Some(crate::settings::env_lock());
+        // Hold the shared env lock for the whole test: the guard stays
+        // alive across the await so VERIFY_TIMEOUT_SECS keeps its test
+        // value while the command runs, and no other test can acquire
+        // env_lock and observe a half-restored env.
+        let _env_lock = crate::settings::env_lock();
         let env = std::collections::HashMap::new();
 
         let _env_guard = crate::settings::EnvGuard::set("VERIFY_TIMEOUT_SECS", "1");
-        drop(env_lock.take());
         // A cancel path in another test calls kill_new_descendants, which
         // SIGTERMs every descendant of this test binary, this child included.
         // Ignoring SIGTERM keeps the child alive so only the verify timeout
@@ -2343,7 +2342,6 @@ mod verify_tests {
             &off_sandbox(&std::env::temp_dir()),
         )
         .await;
-        let _env_lock = crate::settings::env_lock();
         assert!(o.timed_out);
         assert!(!o.success());
     }
