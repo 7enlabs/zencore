@@ -54,22 +54,7 @@ jobs:
       - name: Install xcap system libraries (Linux)
         timeout-minutes: 14
         shell: bash
-        run: |
-          # apt-get normally finishes in 11-34s but has hung for
-          # 673-722s on some shards (CI study 2026-12-02). Cap each
-          # command at 120s and retry up to 3 attempts; a real
-          # failure after the last attempt still fails the step.
-          for attempt in 1 2 3; do
-            if sudo timeout 120 apt-get update && sudo timeout 120 apt-get install -y pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::apt-get failed after 3 attempts"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in 15s"
-            sleep 15
-          done
+        run: bash ci/runner/install-xcap-deps.sh
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with: { toolchain: "stable", components: "rustfmt, clippy" }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -136,22 +121,7 @@ jobs:
       - name: Install xcap system libraries (Linux)
         timeout-minutes: 14
         shell: bash
-        run: |
-          # apt-get normally finishes in 11-34s but has hung for
-          # 673-722s on some shards (CI study 2026-12-02). Cap each
-          # command at 120s and retry up to 3 attempts; a real
-          # failure after the last attempt still fails the step.
-          for attempt in 1 2 3; do
-            if sudo timeout 120 apt-get update && sudo timeout 120 apt-get install -y pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::apt-get failed after 3 attempts"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in 15s"
-            sleep 15
-          done
+        run: bash ci/runner/install-xcap-deps.sh
       - name: zen eval (mock provider, pass rate must be 100%)
         shell: bash
         run: |
@@ -347,22 +317,7 @@ jobs:
         if: ${{ needs.changes.outputs.rust == 'true' }}
         timeout-minutes: 14
         shell: bash
-        run: |
-          # apt-get normally finishes in 11-34s but has hung for
-          # 673-722s on some shards (CI study 2026-12-02). Cap each
-          # command at 120s and retry up to 3 attempts; a real
-          # failure after the last attempt still fails the step.
-          for attempt in 1 2 3; do
-            if sudo timeout 120 apt-get update && sudo timeout 120 apt-get install -y pkg-config libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev libdrm-dev; then
-              break
-            fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "::error::apt-get failed after 3 attempts"
-              exit 1
-            fi
-            echo "apt-get attempt $attempt failed; retrying in 15s"
-            sleep 15
-          done
+        run: bash ci/runner/install-xcap-deps.sh
       - name: Diff against the PR base
         if: ${{ needs.changes.outputs.rust == 'true' }}
         run: git diff ${{ github.event.pull_request.base.sha }}...HEAD > mutants.diff
