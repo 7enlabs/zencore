@@ -924,14 +924,12 @@ mod tests {
 
     #[cfg(not(windows))]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, ZEN_API_KEY must not leak mid-test
     async fn run_check_command_strips_provider_keys() {
         // Issue #694: /done runs project test commands; provider
         // keys in the inherited env must not reach them.
-        let mut lock = Some(crate::settings::env_lock());
+        let _lock = crate::settings::env_lock();
         let _guard = crate::settings::EnvGuard::set("ZEN_API_KEY", "sk-secret");
-        // Release the lock across the await (clippy::await_holding_lock);
-        // the EnvGuard keeps the var set while the command runs.
-        drop(lock.take());
         let d = tmpdir("checkscrub");
         let mut env = std::collections::HashMap::new();
         env.insert("MY694_KEY".to_string(), "sk-custom".to_string());
@@ -951,7 +949,6 @@ mod tests {
             &sandbox,
         )
         .await;
-        let _lock = crate::settings::env_lock();
         assert!(ok, "{detail}");
         assert!(detail.contains("A=[]"), "{detail}");
         assert!(detail.contains("C=absent"), "{detail}");
