@@ -1264,42 +1264,44 @@ pub fn folder_trusted(cli: &Cli, cwd: &std::path::Path, home: Option<&std::path:
     cli.trust_folder || zen_ext::trust_env_set() || zen_ext::is_folder_trusted(cwd, home)
 }
 
+/// Every env var that can change what `resolve_config*` returns.
+/// Tests must start from none of them set, otherwise the ambient
+/// shell (or a CI job that exports ZEN_*) decides the result.
+#[cfg(test)]
+pub(crate) const CONFIG_ENV: &[&str] = &[
+    "ZEN_MODEL",
+    "ZEN_BASE_URL",
+    "ZEN_PROVIDER",
+    "ZEN_API_KEY",
+    "ZEN_TRUST_FOLDER",
+    "ZEN_REQUEST_TIMEOUT",
+    "ZEN_IDLE_TIMEOUT",
+    "ZEN_SETTINGS",
+    "OLLAMA_HOST",
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GOOGLE_API_KEY",
+    "ZAI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DEEPSEEK_API_KEY",
+];
+
+/// Take the process-wide env lock and clear every config env var.
+/// Drop order matters: the guards (second binding) drop first, so the
+/// ambient values come back while the lock is still held.
+#[cfg(test)]
+pub(crate) fn hermetic_env() -> (std::sync::MutexGuard<'static, ()>, Vec<EnvGuard>) {
+    let lock = env_lock();
+    (lock, EnvGuard::remove_many(CONFIG_ENV))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::Cli;
     use clap::Parser;
     use std::fs;
-
-    /// Every env var that can change what `resolve_config*` returns.
-    /// Tests must start from none of them set, otherwise the ambient
-    /// shell (or a CI job that exports ZEN_*) decides the result.
-    const CONFIG_ENV: &[&str] = &[
-        "ZEN_MODEL",
-        "ZEN_BASE_URL",
-        "ZEN_PROVIDER",
-        "ZEN_API_KEY",
-        "ZEN_TRUST_FOLDER",
-        "ZEN_REQUEST_TIMEOUT",
-        "ZEN_IDLE_TIMEOUT",
-        "ZEN_SETTINGS",
-        "OLLAMA_HOST",
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "ANTHROPIC_API_KEY",
-        "GOOGLE_API_KEY",
-        "ZAI_API_KEY",
-        "MOONSHOT_API_KEY",
-        "DEEPSEEK_API_KEY",
-    ];
-
-    /// Take the process-wide env lock and clear every config env var.
-    /// Drop order matters: the guards (second binding) drop first, so the
-    /// ambient values come back while the lock is still held.
-    fn hermetic_env() -> (std::sync::MutexGuard<'static, ()>, Vec<EnvGuard>) {
-        let lock = env_lock();
-        (lock, EnvGuard::remove_many(CONFIG_ENV))
-    }
 
     // The shared process-wide env lock lives at module level
     // (super::env_lock); the local one used to shadow it, so each

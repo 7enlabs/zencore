@@ -94,10 +94,10 @@ jobs:
       - name: Self-test the hermetic-env checker
         run: python3 -m unittest scripts/test_check_hermetic_env.py
       - run: cargo test --workspace
-      # The settings suite used to pass only because a clean runner exports no
+      # The zen-cli suite used to pass only because a clean runner exports no
       # ZEN_* vars. Run it again with the environment deliberately polluted so
       # a regression to ambient reads fails here instead of on a dev machine.
-      - name: Settings tests stay green with a polluted environment
+      - name: zen-cli tests stay green with a polluted environment
         run: |
           ZEN_MODEL=gpt-5 \
           ZEN_BASE_URL=https://polluted.example.com/v1 \
@@ -105,7 +105,7 @@ jobs:
           ZEN_API_KEY=sk-polluted \
           ZEN_TRUST_FOLDER=/tmp/polluted \
           OPENAI_API_KEY=sk-polluted \
-          cargo test -p zen-cli --lib settings
+          cargo test -p zen-cli --lib
   install-hash:
     # Provenance gate for install.ps1 (bug hunt P1-2): the SHA-256 pinned
     # in install.ps1 must match the zen.exe inside the live release asset.
