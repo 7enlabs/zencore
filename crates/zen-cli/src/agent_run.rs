@@ -2331,8 +2331,12 @@ mod verify_tests {
 
         let _env_guard = crate::settings::EnvGuard::set("VERIFY_TIMEOUT_SECS", "1");
         drop(env_lock.take());
+        // A cancel path in another test calls kill_new_descendants, which
+        // SIGTERMs every descendant of this test binary, this child included.
+        // Ignoring SIGTERM keeps the child alive so only the verify timeout
+        // can end it; that path SIGKILLs, which cannot be ignored.
         let o = run_verify_command(
-            "sleep 30",
+            "trap '' TERM; sleep 30",
             &std::env::temp_dir(),
             &env,
             None,
