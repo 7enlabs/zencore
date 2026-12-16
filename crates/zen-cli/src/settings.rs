@@ -1271,6 +1271,36 @@ mod tests {
     use clap::Parser;
     use std::fs;
 
+    /// Every env var that can change what `resolve_config*` returns.
+    /// Tests must start from none of them set, otherwise the ambient
+    /// shell (or a CI job that exports ZEN_*) decides the result.
+    const CONFIG_ENV: &[&str] = &[
+        "ZEN_MODEL",
+        "ZEN_BASE_URL",
+        "ZEN_PROVIDER",
+        "ZEN_API_KEY",
+        "ZEN_TRUST_FOLDER",
+        "ZEN_REQUEST_TIMEOUT",
+        "ZEN_IDLE_TIMEOUT",
+        "ZEN_SETTINGS",
+        "OLLAMA_HOST",
+        "OPENAI_API_KEY",
+        "OPENROUTER_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_API_KEY",
+        "ZAI_API_KEY",
+        "MOONSHOT_API_KEY",
+        "DEEPSEEK_API_KEY",
+    ];
+
+    /// Take the process-wide env lock and clear every config env var.
+    /// Drop order matters: the guards (second binding) drop first, so the
+    /// ambient values come back while the lock is still held.
+    fn hermetic_env() -> (std::sync::MutexGuard<'static, ()>, Vec<EnvGuard>) {
+        let lock = env_lock();
+        (lock, EnvGuard::remove_many(CONFIG_ENV))
+    }
+
     // The shared process-wide env lock lives at module level
     // (super::env_lock); the local one used to shadow it, so each
     // test module serialized only against itself (core-perfect C1).
@@ -1281,7 +1311,7 @@ mod tests {
 
     #[test]
     fn env_guard_restores_value_and_absence_on_panic() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         // Absent before: still absent after a panic inside the guard.
         assert!(std::env::var("ZEN_GUARD_PROBE").is_err());
         let _ = std::panic::catch_unwind(|| {
@@ -1302,7 +1332,7 @@ mod tests {
 
     #[test]
     fn config_precedence_model_cli_over_env_over_default() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let mut cli = base_cli();
         cli.model = Some("cli-model".into());
 
@@ -1356,7 +1386,7 @@ mod tests {
 
     #[test]
     fn config_precedence_env_over_default_when_no_cli() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = base_cli();
         let _env_guard = EnvGuard::set("ZEN_MODEL", "env-model");
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
@@ -1365,9 +1395,8 @@ mod tests {
 
     #[test]
     fn config_default_model() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = base_cli();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
         // Isolate from the real user settings file as well as the ambient
         // env: defaults must hold with no user/project/local layer at all.
         let dir = std::env::temp_dir().join(format!("zen_cfg_def_{}", std::process::id()));
@@ -1392,10 +1421,8 @@ mod tests {
     fn default_cfg_without_key() -> ResolvedConfig {
         // Resolve the plain default config with no key in the env, so
         // the route is the default gateway (A1).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = base_cli();
-        let _env_guards =
-            EnvGuard::remove_many(&["ZEN_API_KEY", "OPENAI_API_KEY", "ZEN_MODEL", "ZEN_BASE_URL"]);
         let dir = std::env::temp_dir().join(format!("zen_cfg_key_{}", std::process::id()));
         let home = std::env::temp_dir().join(format!("zen_cfg_key_home_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1459,7 +1486,7 @@ mod tests {
         // Issue #700: an http:// base URL would send the API key in
         // plaintext, so a remote one must be refused with a clear
         // error; http stays allowed for localhost/loopback only.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::remove("ZEN_BASE_URL");
         let mut cli = base_cli();
         cli.base_url = Some("http://example.com/v1".to_string());
@@ -1487,7 +1514,7 @@ mod tests {
         // `foo.localhost` exercises the `.localhost` arm alone and
         // `[::1]` the `::1` arm alone; replacing any `||` with `&&`
         // refuses both.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::remove("ZEN_BASE_URL");
         let mut cli = base_cli();
         cli.base_url = Some("http://foo.localhost:8080/v1".to_string());
@@ -1527,7 +1554,7 @@ mod tests {
 
     #[test]
     fn base_url_is_normalized_from_every_source() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let mut cli = base_cli();
         cli.base_url = Some(" https://openrouter.ai/api/v1/ ".to_string());
         assert_eq!(
@@ -1562,7 +1589,7 @@ mod tests {
 
     #[test]
     fn model_id_is_trimmed_and_blank_means_unset() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::remove("ZEN_MODEL");
         let mut cli = base_cli();
         cli.model = Some("  padded-model  ".to_string());
@@ -1594,7 +1621,7 @@ mod tests {
         // any more. What remains: a same-provider catalog id is
         // kept (translated to its gateway id), and an unknown id
         // passes through trimmed, with no warning.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard_set = EnvGuard::set("ZEN_MODEL", "custom-main-model");
         let _env_guard_removed = EnvGuard::remove("ZEN_BASE_URL");
         // Main model deliberately differs from every btw candidate below,
@@ -1644,7 +1671,7 @@ mod tests {
 
     #[test]
     fn config_permission_mode_precedence() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let mut cli = base_cli();
         cli.permission_mode = Some(PermissionMode::Plan);
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
@@ -1653,7 +1680,7 @@ mod tests {
 
     #[test]
     fn config_default_mode_plan_from_settings_file() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_plan_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1673,7 +1700,7 @@ mod tests {
         // Issue #282: a project file asking for bypassPermissions must
         // not get it (a repo cannot grant itself bypass), but the
         // downgrade must be reported, not silent.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_bypass_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1716,7 +1743,7 @@ mod tests {
     fn config_default_mode_bypass_from_user_settings_applies() {
         // Issue #282 control case: the same value in user settings is
         // the user's own choice and applies normally, with no warning.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir =
             std::env::temp_dir().join(format!("zen_cfg_test_bypass_user_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1745,7 +1772,7 @@ mod tests {
 
     #[test]
     fn config_settings_file_merge() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1758,7 +1785,6 @@ mod tests {
         // Env overrides beat files, so a ZEN_MODEL/ZEN_BASE_URL left in the
         // ambient environment would mask the project file. Resolve against
         // an empty user home so the real user settings file cannot leak in.
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
         let home = std::env::temp_dir().join(format!("zen_cfg_test_home_{}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         fs::create_dir_all(&home).unwrap();
@@ -1775,7 +1801,7 @@ mod tests {
 
     #[test]
     fn config_loop_stuck_k_cli_overrides_file() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_k_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1802,8 +1828,7 @@ mod tests {
         // Issue #389: in an untrusted folder the project layer's
         // rateGate / loopStuckK / maxBudgetUsd are stripped, so the
         // user/default guards apply and the strip is reported.
-        let _env = env_lock();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL", "ZEN_TRUST_FOLDER"]);
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_389_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1840,8 +1865,7 @@ mod tests {
     fn config_file_loop_stuck_k_zero_is_clamped_to_one() {
         // Issue #389: even a trusted settings file must never disable
         // the loop guard - loopStuckK 0 resolves to MIN_LOOP_STUCK_K.
-        let _env = env_lock();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL", "ZEN_TRUST_FOLDER"]);
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test_389b_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1859,7 +1883,7 @@ mod tests {
 
     #[test]
     fn config_cli_model_overrides_settings() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_test2_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1883,8 +1907,7 @@ mod tests {
     // is no catalog allowlist.
     #[test]
     fn config_rejects_malformed_model_with_exit_4() {
-        let _env = env_lock();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_badmodel_{}", std::process::id()));
         let home =
             std::env::temp_dir().join(format!("zen_cfg_badmodel_home_{}", std::process::id()));
@@ -1920,8 +1943,7 @@ mod tests {
 
     #[test]
     fn config_accepts_wellformed_unknown_model() {
-        let _env = env_lock();
-        let _env_guards = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_okmodel_{}", std::process::id()));
         let home =
             std::env::temp_dir().join(format!("zen_cfg_okmodel_home_{}", std::process::id()));
@@ -1941,7 +1963,7 @@ mod tests {
 
     #[test]
     fn c1_3_env_model_overrides_settings_and_flag_overrides_env() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_c13_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -1971,7 +1993,7 @@ mod tests {
 
     #[test]
     fn c2_11_settings_mode_aliases() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_c211_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -2021,7 +2043,7 @@ mod tests {
 
     #[test]
     fn config_allowed_tools_split_and_dedup() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = Cli::parse_from([
             "zen",
             "--allowedTools",
@@ -2038,7 +2060,7 @@ mod tests {
 
     #[test]
     fn config_deny_dedup() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = Cli::parse_from([
             "zen",
             "--disallowedTools",
@@ -2052,7 +2074,7 @@ mod tests {
 
     #[test]
     fn config_no_settings_file_ok() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = base_cli();
         let dir = std::env::temp_dir().join(format!("zen_cfg_empty_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2088,7 +2110,7 @@ mod tests {
 
     #[test]
     fn lsp_setting_flows_into_resolved_config() {
-        let env_guard = env_lock();
+        let (env_guard, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_lsp_{}", std::process::id()));
         let home = dir.join("home");
         let proj = dir.join("proj");
@@ -2127,7 +2149,7 @@ mod tests {
 
     #[test]
     fn config_setting_sources_filter() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let cli = Cli::parse_from(["zen", "--setting-sources", ""]);
         assert!(cli.setting_sources.is_some());
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
@@ -2136,7 +2158,7 @@ mod tests {
 
     #[test]
     fn folder_trust_gates_project_hooks_and_allow_rules() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_trust_{}", std::process::id()));
         let home = dir.join("home");
         let proj = dir.join("proj");
@@ -2192,7 +2214,7 @@ mod tests {
         // Issue #328: an untrusted project layer must not turn the
         // sandbox off; the resolved mode falls back to the platform
         // default instead.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_sandbox_{}", std::process::id()));
         let home = dir.join("home");
         let proj = dir.join("proj");
@@ -2240,7 +2262,7 @@ mod tests {
 
     #[test]
     fn c3_1_disable_all_hooks_clears_hooks() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_nohooks_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".zen")).unwrap();
@@ -2272,7 +2294,7 @@ mod tests {
     fn folder_trust_gates_disable_all_hooks() {
         // Issue #329: an untrusted project layer must not switch all
         // hooks off; user-layer hooks survive, and the skip is reported.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let dir = std::env::temp_dir().join(format!("zen_cfg_nohooks329_{}", std::process::id()));
         let home = dir.join("home");
         let proj = dir.join("proj");
@@ -2417,8 +2439,7 @@ mod tests {
     }
     #[test]
     fn provider_routing_default_model_untouched_without_key() {
-        let _env = env_lock();
-        let _env_guards = EnvGuard::remove_many(&["GOOGLE_API_KEY", "ZEN_MODEL"]);
+        let (_env, _guards) = hermetic_env();
         let cli = base_cli();
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
         assert_eq!(cfg.model, DEFAULT_MODEL);
@@ -2432,7 +2453,7 @@ mod tests {
 
     #[test]
     fn provider_routing_direct_when_key_set() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::set("ZAI_API_KEY", "test-key-zai");
         let cli = Cli::parse_from(["zen", "--model", "zai/glm-5.2"]);
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
@@ -2443,7 +2464,7 @@ mod tests {
 
     #[test]
     fn provider_routing_warns_without_key() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::remove("MOONSHOT_API_KEY");
         let cli = Cli::parse_from(["zen", "--model", "moonshot/kimi-k2.7"]);
         let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
@@ -2461,7 +2482,7 @@ mod tests {
 
     #[test]
     fn provider_routing_explicit_base_url_wins() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::set("DEEPSEEK_API_KEY", "test-key-ds");
         let cli = Cli::parse_from([
             "zen",
@@ -2482,12 +2503,11 @@ mod tests {
         // catalog entry, but its `google/` prefix is also a registry
         // provider, so ModelSpec::parse used to strip it and route_direct
         // sent it to the paid API. Catalog ids must win.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guards_set = EnvGuard::set_many(&[
             ("GOOGLE_API_KEY", "test-key-google"),
             ("OPENROUTER_API_KEY", "test-key-or"),
         ]);
-        let _env_guards_removed = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
         let cli = Cli::parse_from(["zen", "--model", "google/gemma-4-31b-it:free"]);
         let mut cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
         // resolve_config alone must keep the full catalog id on the
@@ -2514,7 +2534,7 @@ mod tests {
         // default base, so no catalog fallback is foreign any more
         // and all of them stay (the drop branch only triggers for a
         // future second provider).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let mut cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
         cfg.model = DEFAULT_MODEL.to_string();
         cfg.base_url = DEFAULT_BASE_URL.to_string();
@@ -2535,7 +2555,7 @@ mod tests {
         // the free pool, so a same-provider fallback stays and a
         // non-catalog id stays too (there is no foreign catalog
         // provider left to drop).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::set("OPENROUTER_API_KEY", "or-key");
         let mut cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
         cfg.model = "google/gemma-4-31b-it:free".to_string();
@@ -2556,7 +2576,7 @@ mod tests {
     fn route_to_catalog_entry_routes_cross_provider_pin() {
         // The default base IS the free pool now, so the cross-provider
         // pin starts from a custom base URL instead.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::set("OPENROUTER_API_KEY", "or-key");
         let mut cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
         cfg.model = DEFAULT_MODEL.to_string();
@@ -2575,7 +2595,7 @@ mod tests {
         // still not rewrite it, and the catalog router must keep it on the
         // default base (the provider of the entry IS the default now) instead of
         // silently sending the id to the paid API.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard_set = EnvGuard::set("GOOGLE_API_KEY", "test-key-google");
         let _env_guards_removed =
             EnvGuard::remove_many(&["OPENROUTER_API_KEY", "ZEN_MODEL", "ZEN_BASE_URL"]);
@@ -2596,7 +2616,7 @@ mod tests {
 
     #[test]
     fn route_to_catalog_entry_pin_wins_over_explicit_base_url() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::set("OPENROUTER_API_KEY", "or-key");
         let mut cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
         cfg.model = DEFAULT_MODEL.to_string();
@@ -2610,7 +2630,7 @@ mod tests {
 
     #[test]
     fn route_to_catalog_entry_missing_key_errors_without_mutating() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _env_guard = EnvGuard::remove("OPENROUTER_API_KEY");
         let mut cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
         cfg.model = DEFAULT_MODEL.to_string();
@@ -2634,7 +2654,7 @@ mod tests {
 
     #[test]
     fn ollama_model_prefix_routes_to_local() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.model = Some("ollama/qwen3-coder:30b".into());
@@ -2647,7 +2667,7 @@ mod tests {
 
     #[test]
     fn ollama_provider_flag_routes_without_prefix() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.provider = Some("ollama".into());
@@ -2660,7 +2680,7 @@ mod tests {
 
     #[test]
     fn model_auto_defaults_on_and_pin_turns_it_off() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         // No model chosen anywhere: auto is on by default.
         let cli = base_cli();
@@ -2687,7 +2707,7 @@ mod tests {
 
     #[test]
     fn ollama_provider_env_routes() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         unsafe { std::env::set_var("ZEN_PROVIDER", "ollama") };
         let mut cli = base_cli();
@@ -2700,7 +2720,7 @@ mod tests {
 
     #[test]
     fn ollama_host_env_overrides_default() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         unsafe { std::env::set_var("OLLAMA_HOST", "192.168.1.5:11434") };
         let mut cli = base_cli();
@@ -2713,7 +2733,7 @@ mod tests {
 
     #[test]
     fn ollama_explicit_base_url_wins_over_default() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.model = Some("ollama/qwen3-coder:30b".into());
@@ -2728,7 +2748,7 @@ mod tests {
 
     #[test]
     fn ollama_empty_model_name_rejected() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.model = Some("ollama/".into());
@@ -2738,7 +2758,7 @@ mod tests {
 
     #[test]
     fn unknown_provider_rejected() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.provider = Some("wat".into());
@@ -2751,7 +2771,7 @@ mod tests {
 
     #[test]
     fn openrouter_provider_flag_accepted() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.provider = Some("openrouter".into());
@@ -2762,7 +2782,7 @@ mod tests {
 
     #[test]
     fn openrouter_provider_flag_routes_direct_model_to_free_pool() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("OPENAI_API_KEY", "test-key");
         // A bare non-catalog id routes direct to its own provider when
@@ -2786,7 +2806,7 @@ mod tests {
         // filter (line 829): a non-empty ZEN_PROVIDER must reach the
         // provider routing, so naming openrouter via env brings a
         // direct-routed model back to the free pool.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("OPENAI_API_KEY", "test-key");
         let _provider = EnvGuard::set("ZEN_PROVIDER", "openrouter");
@@ -2802,7 +2822,7 @@ mod tests {
         // Kills the same line-829 mutant from the other side: an empty
         // ZEN_PROVIDER must be ignored, not treated as an unknown
         // provider name.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _provider = EnvGuard::set("ZEN_PROVIDER", "");
         let cfg = resolve_config(&base_cli(), std::env::temp_dir().as_path()).unwrap();
@@ -2814,7 +2834,7 @@ mod tests {
         // Kills the mutant that deletes `!` in the OPENROUTER_API_KEY
         // empty filter (line 862): a set key must survive as the
         // resolved api_key instead of being dropped.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("OPENROUTER_API_KEY", "sk-test-key");
         let mut cli = base_cli();
@@ -2828,7 +2848,7 @@ mod tests {
         // Issue #668: base_url is OpenRouter, OPENROUTER_API_KEY is set,
         // and ZEN_API_KEY holds another provider's key. The provider's
         // own key must win; ZEN_API_KEY is a fallback, not an override.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _zen_key = EnvGuard::set("ZEN_API_KEY", "sk-usF-fake-tokenrouter-key");
         let _or_key = EnvGuard::set("OPENROUTER_API_KEY", "sk-or-fake-openrouter-key");
@@ -2851,7 +2871,7 @@ mod tests {
         // fail with a clear error naming ZEN_API_KEY and
         // OPENROUTER_API_KEY, instead of succeeding and dying with a
         // bare 401 at the first prompt.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _zen_key = EnvGuard::set("ZEN_API_KEY", "sk-usF-fake-tokenrouter-key");
         let _or_key = EnvGuard::remove("OPENROUTER_API_KEY");
@@ -2976,7 +2996,7 @@ mod tests {
 
     #[test]
     fn provider_names_are_case_insensitive() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.provider = Some("OpenRouter".into());
@@ -2991,7 +3011,7 @@ mod tests {
 
     #[test]
     fn removed_provider_rejected_with_real_list() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         // experientiallabs is gone since #289; "wat" never was a
         // provider. anthropic/openai are registry providers since
@@ -3014,7 +3034,7 @@ mod tests {
     fn provider_anthropic_accepted_with_env_key() {
         // B-655 acceptance: `zen --provider anthropic` resolves to the
         // Anthropic endpoint and reads its key from ANTHROPIC_API_KEY.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         let mut cli = base_cli();
@@ -3029,7 +3049,7 @@ mod tests {
         // Without the key the provider is still accepted (the missing
         // key is an auth failure at require_api_key_for_route time,
         // not a validation error at --provider time).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::remove("ANTHROPIC_API_KEY");
         let mut cli = base_cli();
@@ -3048,7 +3068,7 @@ mod tests {
         // is NOT read here: with an explicit base URL the registry
         // branch is skipped entirely, so the key stays whatever the
         // model/config resolution produced (none in this test).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         let mut cli = base_cli();
@@ -3065,7 +3085,7 @@ mod tests {
         // base URL, so --provider still routes to the registry
         // endpoint. Kills the mutant that drops the emptiness check
         // on the ZEN_BASE_URL leg of base_url_explicit.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         let _zen_base = EnvGuard::set("ZEN_BASE_URL", "");
@@ -3084,7 +3104,7 @@ mod tests {
         // base_url_explicit disjunction into a conjunction (with
         // only the settings URL set, the mutant makes the explicit
         // check false and the registry branch overwrites it).
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         let home = std::env::temp_dir().join(format!("zen_cfg_prov_home_{}", std::process::id()));
@@ -3112,7 +3132,7 @@ mod tests {
         // as explicit, so --provider still routes to the registry
         // endpoint. Kills the mutant that drops the emptiness check
         // on the merged-settings leg of base_url_explicit.
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "sk-ant-test");
         let home =
@@ -3134,7 +3154,7 @@ mod tests {
 
     #[test]
     fn non_ollama_model_untouched() {
-        let _env = env_lock();
+        let (_env, _guards) = hermetic_env();
         let _ollama_env = clear_ollama_env();
         let mut cli = base_cli();
         cli.model = Some("gpt-4o".into());
