@@ -82,6 +82,8 @@ jobs:
       # The zen-cli suite used to pass only because a clean runner exports no
       # ZEN_* vars. Run it again with the environment deliberately polluted so
       # a regression to ambient reads fails here instead of on a dev machine.
+      # 32 threads: the env race only shows at high parallelism (issue #749);
+      # the default thread count hid it.
       - name: zen-cli tests stay green with a polluted environment
         run: |
           ZEN_MODEL=gpt-5 \
@@ -90,7 +92,7 @@ jobs:
           ZEN_API_KEY=sk-polluted \
           ZEN_TRUST_FOLDER=/tmp/polluted \
           OPENAI_API_KEY=sk-polluted \
-          cargo test -p zen-cli --lib
+          cargo test -p zen-cli --lib -- --test-threads=32
   install-hash:
     # Provenance gate for install.ps1 (bug hunt P1-2): the SHA-256 pinned
     # in install.ps1 must match the zen.exe inside the live release asset.
