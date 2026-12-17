@@ -2744,6 +2744,7 @@ mod descendants_tests {
     #[test]
     #[cfg(unix)]
     fn descendants_of_finds_a_direct_child() {
+        let _env = crate::settings::env_lock();
         let mut child = std::process::Command::new("sleep")
             .arg("30")
             .spawn()
