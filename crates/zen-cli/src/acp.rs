@@ -3887,6 +3887,13 @@ mod tests {
         let Ok(json) = std::env::var("ACP_PROBE_MSG") else {
             return;
         };
+        // Concurrent cancel paths SIGTERM every descendant of the test
+        // binary; ignore it in the probe child so it cannot be killed
+        // mid-write.
+        #[cfg(unix)]
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
         let Ok(message) = serde_json::from_str::<ChatMessage>(&json) else {
             return;
         };
@@ -3905,6 +3912,7 @@ mod tests {
     }
 
     fn probe_emit_assistant(message_json: &str) -> Vec<serde_json::Value> {
+        let _env = crate::settings::env_lock();
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
             .args([

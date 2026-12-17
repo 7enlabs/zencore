@@ -1283,7 +1283,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_mock_held_out_exits_zero() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let cli = eval_cli(&["--mock", "--held-out", "--task", "held-config-port"]);
         let code = run_with_home(cli, &home, Some(&home)).await.unwrap();
@@ -1292,7 +1294,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_loop_mock_exits_zero() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let cli = eval_cli(&[
             "--mock",
@@ -1308,7 +1312,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_loop_rejects_zero_max_rounds_only_in_loop_mode() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let cli = eval_cli(&["--mock", "--loop", "--max-rounds", "0"]);
         assert!(run_with_home(cli, &home, Some(&home)).await.is_err());
@@ -1319,7 +1325,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_ledger_path_alone_writes_the_ledger() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let ledger = home.join("ledger.jsonl");
         let cli = eval_cli(&[
@@ -1338,7 +1346,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_trend_missing_ledger_errors_and_present_ledger_exits_zero() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let ledger = home.join("ledger.jsonl");
         let cli = eval_cli(&["--trend", "--ledger-path", ledger.to_str().unwrap()]);
@@ -1358,7 +1368,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, CONFIG_ENV must not change mid-test
     async fn eval_subcommand_unknown_task_filter_errors() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         let home = temp_home();
         let cli = eval_cli(&["--mock", "--task", "no-such-task-xyz"]);
         assert!(run_with_home(cli, &home, Some(&home)).await.is_err());
@@ -2051,7 +2063,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, child must not see mid-mutation CONFIG_ENV
     async fn run_init_only_prints_nonempty_session_start_feedback() {
+        let (_env, _guards) = crate::settings::hermetic_env();
         // Pins the `!s.trim().is_empty()` filter in run_init_only:
         // deleting the `!` keeps only empty feedback, so a
         // SessionStart hook that prints text would print nothing.
@@ -2091,20 +2105,26 @@ mod tests {
             ),
         )
         .unwrap();
-        let output = tokio::time::timeout(
-            Duration::from_secs(60),
-            tokio::process::Command::new(&bin)
-                .arg("--init-only")
-                .arg("--setting-sources")
-                .arg("project")
-                .current_dir(&cwd)
-                .env("HOME", &home)
-                .env("ZEN_TRUST_FOLDER", "1")
-                .output(),
-        )
-        .await
-        .expect("zen --init-only must not hang")
-        .expect("spawn zen binary");
+        let mut cmd = tokio::process::Command::new(&bin);
+        cmd.arg("--init-only")
+            .arg("--setting-sources")
+            .arg("project")
+            .current_dir(&cwd)
+            .env("HOME", &home)
+            .env("ZEN_TRUST_FOLDER", "1");
+        // A concurrent cancel test SIGTERMs descendants of this test
+        // process; ignore it in the child so the gate cannot kill it.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_IGN);
+                Ok(())
+            });
+        }
+        let output = tokio::time::timeout(Duration::from_secs(60), cmd.output())
+            .await
+            .expect("zen --init-only must not hang")
+            .expect("spawn zen binary");
         assert_eq!(
             output.status.code(),
             Some(0),

@@ -195,6 +195,7 @@ mod tests {
 
     #[test]
     fn r7_project_snapshot_included_unless_bare() {
+        let _env = crate::settings::env_lock();
         let dir = temp_project("snap");
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "[package]").unwrap();
@@ -334,6 +335,7 @@ mod tests {
 
     #[test]
     fn build_matches_shared_assembly_of_collected_inputs() {
+        let _env = crate::settings::env_lock();
         // A3 byte equivalence at the host boundary: the CLI path must
         // produce exactly what the shared zen-agent assembly produces
         // from the inputs the host collected.
