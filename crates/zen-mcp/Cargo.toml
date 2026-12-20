@@ -23,4 +23,4 @@ http = "1"
 libc.workspace = true
 bytes = "1"
 tokio-util = { version = "0.7", features = ["codec"] }
-rmcp = { version = "=3.12.1", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "=3.15.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest"] }
