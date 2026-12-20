@@ -2742,6 +2742,41 @@ mod tests {
         handle.abort();
     }
 
+    /// Guards the tungstenite 0.30 bump on the real client path: three
+    /// request/response frames over the in-tree `CdpClient`, then a clean
+    /// Close frame. If 0.30 changed `Message` framing or the close
+    /// handshake, this fails where a plain `cargo build` would not.
+    #[tokio::test]
+    async fn three_frames_round_trip_and_close_on_tungstenite_030() {
+        let (ws_url, seen, handle) = spawn_fake_server().await;
+        let mut client = CdpClient::connect(&ws_url, None).await.expect("connect");
+        for i in 0..3 {
+            let got = client
+                .call("Runtime.evaluate", json!({"n": i}), Duration::from_secs(3))
+                .await
+                .expect("frame round trip");
+            assert!(got.is_object(), "frame {i} must decode to a JSON object");
+        }
+        let requests = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.get("method").and_then(Value::as_str) == Some("Runtime.evaluate"))
+            .count();
+        assert_eq!(requests, 3, "server must see exactly 3 request frames");
+        client.close().await;
+        let mut saw_close = false;
+        for _ in 0..10 {
+            if has_close_frame(&seen) {
+                saw_close = true;
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(saw_close, "close() must send a WebSocket Close frame");
+        handle.abort();
+    }
+
     #[tokio::test]
     async fn session_close_sends_websocket_close_frame() {
         // Kills browser.rs:1128 BrowserSession::close -> (): same as above

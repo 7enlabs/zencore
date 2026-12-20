@@ -25,8 +25,8 @@ fs2 = "0.4"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 futures = "0.3"
 base64 = { version = "0.23", default-features = false, features = ["std"] }
-tokio-tungstenite = "0.26"
-tungstenite = "0.26"
+tokio-tungstenite = "0.30"
+tungstenite = "0.30"
 globset = "0.4"
 libc = "0.2"
 ratatui = "=0.30.2"
