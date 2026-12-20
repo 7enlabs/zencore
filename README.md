@@ -77,7 +77,7 @@ with a raw `HTTP 401`. Ollama needs no key at all.
 ```bash
 cargo build -p zen-cli           # build the CLI crate
 cargo build --release          # binary: ./target/release/zen
-cargo test --workspace         # unit + end-to-end tests (no network needed)
+cargo test --workspace         # unit + end-to-end tests (no network needed; CI floor is 3421 in ci/floor-baseline.json)
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
