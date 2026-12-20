@@ -4948,8 +4948,10 @@ mod model_picker_tests {
         // from a custom base URL instead.
         use clap::Parser;
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Full config env: ZEN_MANAGED_SETTINGS in the ambient env
+        // overrides the persisted base URL this test pins.
+        let _env_guards_removed = EnvGuard::remove_many(crate::settings::CONFIG_ENV);
         let _env_guard_set = EnvGuard::set("OPENROUTER_API_KEY", "or-key");
-        let _env_guards_removed = EnvGuard::remove_many(&["ZEN_MODEL", "ZEN_BASE_URL"]);
         let dir = std::env::temp_dir().join(format!("zen_model_baseurl_{}", uuid::Uuid::new_v4()));
         let home =
             std::env::temp_dir().join(format!("zen_model_baseurl_home_{}", uuid::Uuid::new_v4()));

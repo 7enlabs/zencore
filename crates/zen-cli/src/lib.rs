@@ -1654,7 +1654,11 @@ mod tests {
         // holds the lock and observes a half-restored env. The guards
         // restore the old values on drop even if a row panics.
         let _env_lock = crate::settings::env_lock();
-        let _env_guards = crate::settings::EnvGuard::remove_many(&["ZEN_API_KEY", "ZEN_BASE_URL"]);
+        // Clear the full config env, not just ZEN_API_KEY/ZEN_BASE_URL:
+        // ZEN_MANAGED_SETTINGS (or a provider key, ZEN_MODEL, ...)
+        // pointing at a configured route made the fall-through rows
+        // return Ok(0) on a configured box instead of failing fast.
+        let _env_guards = crate::settings::EnvGuard::remove_many(crate::settings::CONFIG_ENV);
         // (init, maintenance, print, expect_validation)
         let cases = [
             (true, false, false, true),

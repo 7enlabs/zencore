@@ -1277,6 +1277,7 @@ pub(crate) const CONFIG_ENV: &[&str] = &[
     "ZEN_REQUEST_TIMEOUT",
     "ZEN_IDLE_TIMEOUT",
     "ZEN_SETTINGS",
+    "ZEN_MANAGED_SETTINGS",
     "OLLAMA_HOST",
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
@@ -1285,6 +1286,13 @@ pub(crate) const CONFIG_ENV: &[&str] = &[
     "ZAI_API_KEY",
     "MOONSHOT_API_KEY",
     "DEEPSEEK_API_KEY",
+    "GROQ_API_KEY",
+    "CEREBRAS_API_KEY",
+    "FIREWORKS_API_KEY",
+    "MISTRAL_API_KEY",
+    "TOGETHER_API_KEY",
+    "CLOUDFLARE_API_TOKEN",
+    "CLOUDFLARE_ACCOUNT_ID",
 ];
 
 /// Take the process-wide env lock and clear every config env var.
@@ -2053,7 +2061,12 @@ mod tests {
             "--allowedTools",
             "Bash,Write",
         ]);
-        let cfg = resolve_config(&cli, std::env::temp_dir().as_path()).unwrap();
+        // Temp home too: resolve_config merges the real home's
+        // permissions.allow, so this failed on a configured box.
+        let home = std::env::temp_dir().join(format!("zen_cfg_tools_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let cfg = resolve_config_with_home(&cli, &home, Some(&home)).unwrap();
         assert_eq!(
             cfg.permissions.allow,
             vec!["Read".to_string(), "Bash".to_string(), "Write".to_string()]
@@ -2081,7 +2094,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zen_cfg_empty_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let cfg = resolve_config(&cli, &dir).unwrap();
+        // The temp dir is home as well as cwd: resolve_config reads
+        // the real home, so a developer's ~/.zen/settings.json was
+        // loaded and this "no settings file" case failed on any
+        // configured box while passing on clean CI.
+        let cfg = resolve_config_with_home(&cli, &dir, Some(&dir)).unwrap();
         assert!(cfg.warnings.is_empty());
         assert!(cfg.loaded_sources.is_empty());
     }
