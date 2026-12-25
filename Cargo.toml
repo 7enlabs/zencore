@@ -3,18 +3,18 @@ resolver = "2"
 members = ["crates/zen-core", "crates/zen-agent", "crates/zen-tools", "crates/zen-cli", "crates/zen-ext", "crates/zen-mcp", "crates/zen-flightdeck"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["7EN Labs <7enlab@gmail.com>"]
 
 [workspace.dependencies]
-zen-core = { path = "crates/zen-core", version = "0.1.0" }
-zen-agent = { path = "crates/zen-agent", version = "0.1.0" }
-zen-tools = { path = "crates/zen-tools", version = "0.1.0" }
-zen-ext = { path = "crates/zen-ext", version = "0.1.0" }
-zen-mcp = { path = "crates/zen-mcp", version = "0.1.0" }
-zen-flightdeck = { path = "crates/zen-flightdeck", version = "0.1.0" }
+zen-core = { path = "crates/zen-core", version = "0.2.0" }
+zen-agent = { path = "crates/zen-agent", version = "0.2.0" }
+zen-tools = { path = "crates/zen-tools", version = "0.2.0" }
+zen-ext = { path = "crates/zen-ext", version = "0.2.0" }
+zen-mcp = { path = "crates/zen-mcp", version = "0.2.0" }
+zen-flightdeck = { path = "crates/zen-flightdeck", version = "0.2.0" }
 anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
