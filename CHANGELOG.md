@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [0.2.0] - 2026-12-25
+
+Release published by decision of the project owner on 2026-12-25.
+Known limitations recorded at publish time: the five release gates
+(context7, ocr, e2e, rea, bughunter) were not all closed with evidence
+on this commit, and secret-scanning alert #1 remained open. macOS
+builds are not notarized and Windows builds are not code-signed.
+
 ### Changed
 - Brand: the former name is now Zen (the CLI is Zen CLI, the site is
   runzen.dev). Historical entries below keep the former name where they
