@@ -57,6 +57,7 @@ x11rb = "0.14"
 
 [profile.release]
 strip = true
+codegen-units = 1
 
 [profile.dev]
 debug = 0
