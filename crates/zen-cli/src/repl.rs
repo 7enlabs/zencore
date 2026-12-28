@@ -7597,6 +7597,7 @@ esac
     /// offer, so the probe can tell whether a fix turn ran.
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: ENV_LOCK held across await on purpose, PATH must not change mid-test
     async fn __pr595_probe_pr_comments() {
         let Ok(json) = std::env::var("PR595_PR_COMMENTS_JSON") else {
             return;
@@ -7629,12 +7630,18 @@ esac
             serde_json::to_string(&issues).unwrap(),
         )
         .unwrap();
-        unsafe {
-            std::env::set_var("PR595_GH_DIR", fixture.as_os_str());
-            let old_path = std::env::var("PATH").unwrap_or_default();
-            std::env::set_var("PATH", format!("{}:{}", bindir.display(), old_path));
-        }
+        // Take the process-wide env lock BEFORE touching PATH: another test in
+        // this binary may be reading or restoring PATH at the same moment (#749).
         let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _path_restore = EnvGuard::set(
+            "PATH",
+            format!(
+                "{}:{}",
+                bindir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        );
+        let _gh_dir = EnvGuard::set("PR595_GH_DIR", fixture.as_os_str());
         let prompts = std::sync::Arc::new(PromptRecordingBackend {
             prompts: std::sync::Mutex::new(vec![]),
         });
@@ -7646,7 +7653,6 @@ esac
         let mut writer =
             crate::session::TranscriptWriter::new(cwd.join("session.jsonl"), &session_id, &cwd);
         let mut repl = make_repl(&mut session_id, &mut writer, &cwd);
-        drop(_env);
         let action = handle_slash(
             "/pr_comments 42",
             &cli,
