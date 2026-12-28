@@ -2282,7 +2282,7 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // #749: env_lock held across await on purpose, run_verify_command reads VERIFY_TIMEOUT_SECS from the process env
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_captures_exit_and_streams() {
         let _env_lock = crate::settings::env_lock();
         let env = std::collections::HashMap::new();
@@ -2306,7 +2306,7 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // #749: env_lock held across await on purpose, run_verify_command reads VERIFY_TIMEOUT_SECS from the process env
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_runs_in_cwd() {
         let _env_lock = crate::settings::env_lock();
         let env = std::collections::HashMap::new();
@@ -2352,7 +2352,7 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[allow(clippy::await_holding_lock)] // #749: env_lock held across await on purpose, run_verify_command reads VERIFY_TIMEOUT_SECS from the process env
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_strips_provider_keys() {
         let _env_lock = crate::settings::env_lock();
         // Issue #694: a verify command is project code the model may
