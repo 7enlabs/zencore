@@ -2282,7 +2282,9 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_captures_exit_and_streams() {
+        let _env_lock = crate::settings::env_lock();
         let env = std::collections::HashMap::new();
         let dir = std::env::temp_dir();
         let ok = run_verify_command("exit 0", &dir, &env, None, &off_sandbox(&dir)).await;
@@ -2304,7 +2306,9 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_runs_in_cwd() {
+        let _env_lock = crate::settings::env_lock();
         let env = std::collections::HashMap::new();
         let dir = std::env::temp_dir().join("zen-verify-cwd-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -2348,7 +2352,9 @@ mod verify_tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // floor-guard: env_lock held across await on purpose, run_verify_command reads PATH and VERIFY_TIMEOUT_SECS from the process env
     async fn run_verify_command_strips_provider_keys() {
+        let _env_lock = crate::settings::env_lock();
         // Issue #694: a verify command is project code the model may
         // have edited; provider keys in the agent env must not reach
         // it, while ordinary variables still pass.
