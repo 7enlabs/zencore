@@ -7258,9 +7258,12 @@ mod tests {
 
     /// Serialises the tests that mutate process env (DISPLAY,
     /// PATH) so parallel test threads do not race each other.
+    /// Crate-wide lock from lib.rs: browser.rs tests in this same binary
+    /// also write PATH (#749).
     #[cfg(target_os = "linux")]
-    static ENV_TEST_LOCK: std::sync::LazyLock<StdMutex<()>> =
-        std::sync::LazyLock::new(|| StdMutex::new(()));
+    fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::test_env_lock::env_lock()
+    }
 
     #[cfg(target_os = "linux")]
     struct EnvRestore {
@@ -7295,7 +7298,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn default_window_backend_is_the_x11_backend() {
-        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = env_test_lock();
         let _display = EnvRestore::remove("DISPLAY");
         let _session = EnvRestore::set("XDG_SESSION_TYPE", "x11");
         let backend = default_window_backend();
@@ -7350,7 +7353,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn x11_launch_url_runs_xdg_open() {
-        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = env_test_lock();
         let dir = tmpdir("xdg-open");
         let marker = dir.join("opened.txt");
         let script = dir.join("xdg-open");
@@ -7477,7 +7480,7 @@ mod tests {
         };
         use x11rb::wrapper::ConnectionExt as _;
 
-        let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = env_test_lock();
         // start_xvfb returns its probe connection as the
         // listener, so the server never drops to zero clients
         // between readiness and the creator connect. The

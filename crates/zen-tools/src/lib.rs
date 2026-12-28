@@ -11,6 +11,20 @@ pub use zen_core::sandbox;
 pub mod syntax_guard;
 pub mod tool_docs;
 
+/// Serialises every zen-tools unit test that mutates process-global env
+/// (PATH, CHROMIUM_BIN, DISPLAY). All unit tests of this crate share one
+/// test binary, so a per-file lock is not enough: browser.rs and
+/// computer.rs both write PATH, and a test reading PATH while another
+/// restores it fails at random (#749).
+#[cfg(test)]
+pub(crate) mod test_env_lock {
+    pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+        ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests_atomic;
 #[cfg(test)]

@@ -3192,6 +3192,10 @@ mod tests {
 
     #[test]
     fn find_chromium_env_bin_and_path_lookup() {
+        // Holds the crate-wide env lock: this test reads and writes PATH and
+        // CHROMIUM_BIN, and sibling tests in the same binary (computer.rs)
+        // write PATH too.
+        let _env_lock = crate::test_env_lock::env_lock();
         // (1) CHROMIUM_BIN wins outright.
         {
             let _guard = EnvGuard::set("CHROMIUM_BIN", "/usr/bin/chromium-test");
