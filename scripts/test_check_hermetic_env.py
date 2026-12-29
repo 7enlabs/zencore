@@ -50,6 +50,45 @@ mod tests {
 }
 """
 
+PATH_UNLOCKED = """
+mod tests {
+    #[test]
+    fn e() {
+        unsafe { std::env::set_var("PATH", "/tmp/fakebin") };
+        assert!(ok());
+    }
+}
+"""
+
+PATH_LOCKED = """
+mod tests {
+    #[test]
+    fn f() {
+        let _env = env_lock();
+        unsafe { std::env::set_var("PATH", "/tmp/fakebin") };
+        assert!(ok());
+    }
+}
+"""
+
+PATH_REMOVED_UNLOCKED = """
+mod tests {
+    #[tokio::test]
+    async fn g() {
+        unsafe { std::env::remove_var("PATH") };
+    }
+}
+"""
+
+OTHER_VAR_WRITE = """
+mod tests {
+    #[test]
+    fn h() {
+        unsafe { std::env::set_var("VERIFY_TIMEOUT_SECS", "1") };
+    }
+}
+"""
+
 
 class ScanTextTest(unittest.TestCase):
     def test_helper_present_passes(self) -> None:
@@ -69,10 +108,39 @@ class ScanTextTest(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0].name, "d")
 
+    def test_path_write_without_lock_is_flagged(self) -> None:
+        found = scan_text("f.rs", PATH_UNLOCKED)
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0].rule, "path")
+        self.assertEqual(found[0].name, "e")
+
+    def test_path_write_under_lock_passes(self) -> None:
+        self.assertEqual(scan_text("f.rs", PATH_LOCKED), [])
+
+    def test_path_removal_without_lock_is_flagged(self) -> None:
+        found = scan_text("f.rs", PATH_REMOVED_UNLOCKED)
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0].rule, "path")
+        self.assertEqual(found[0].name, "g")
+
+    def test_other_env_var_write_is_not_flagged(self) -> None:
+        self.assertEqual(scan_text("f.rs", OTHER_VAR_WRITE), [])
+
 
 class MainTest(unittest.TestCase):
     def test_missing_file_exits_nonzero(self) -> None:
         self.assertEqual(main(["does-not-exist.rs"]), 1)
+
+    def test_unlocked_path_write_exits_nonzero(self) -> None:
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".rs", delete=False) as fh:
+            fh.write(PATH_UNLOCKED)
+            name = fh.name
+        try:
+            self.assertEqual(main([name]), 1)
+        finally:
+            Path(name).unlink()
 
     def test_clean_file_exits_zero(self) -> None:
         import tempfile

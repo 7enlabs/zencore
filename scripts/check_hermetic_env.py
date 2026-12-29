@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Fail when a settings test can read the ambient environment.
+"""Fail when a test can touch the ambient process environment unsafely.
 
-`resolve_config*` reads ZEN_* and the provider key vars straight from the
-process environment. A test that calls it without clearing those vars passes
-on a clean CI runner and fails on a machine that exports ZEN_MODEL, which is
-how the settings suite stayed green while being non-hermetic.
+Two rules, both about tests that share one binary and therefore one process
+environment:
 
-The rule: every `#[test]` / `#[tokio::test]` function whose body mentions
-`resolve_config` must call `hermetic_env()`.
+1. `resolve_config*` reads ZEN_* and the provider key vars straight from the
+   process environment. A test that calls it without clearing those vars
+   passes on a clean CI runner and fails on a machine that exports ZEN_MODEL.
+   Every `#[test]` / `#[tokio::test]` whose body mentions `resolve_config`
+   must call `hermetic_env()`.
+
+2. A test that writes `PATH` must hold the crate-wide env lock (#749). Sibling
+   tests in the same binary mutate `PATH` and `VERIFY_TIMEOUT_SECS`; a reader
+   that runs in between sees a half-mutated env and fails at random under
+   `--test-threads=32`. The lock is recognised by one of the markers in
+   `LOCK_MARKERS` (`env_lock()`, `ENV_LOCK`, `PATH_LOCK`, `test_env_lock`).
 
 Standard library only, so CI needs no install step. Run from the repo root:
-  python3 scripts/check_hermetic_env.py            # scan the default file
+  python3 scripts/check_hermetic_env.py            # scan crates/*/src
   python3 scripts/check_hermetic_env.py FILE...    # scan the given files
 """
 
@@ -23,10 +30,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_TARGETS = ("crates/zen-cli/src/settings.rs",)
+CRATE_ROOT = Path("crates")
 TEST_ATTR = re.compile(r"^\s*#\[(?:tokio::)?test\]")
 FN_NAME = re.compile(r"\bfn\s+([A-Za-z0-9_]+)")
 REQUIRES = "resolve_config"
 HELPER = "hermetic_env()"
+# Any of these keep a test off the ambient environment: the helper itself, a
+# process-wide env lock plus EnvGuard-style restore, or the explicit-home
+# variant that never reads the process home.
+HERMETIC_MARKERS = (HELPER, "ENV_LOCK", "EnvGuard", "resolve_config_with_home(")
+PATH_WRITE = re.compile(r'(?:set_var|remove_var)\s*\(\s*"PATH"')
+LOCK_MARKERS = ("env_lock(", "ENV_LOCK", "PATH_LOCK", "env_test_lock", "test_env_lock")
+LOCK_HINT = "crate::settings::env_lock()"
 
 
 @dataclass(frozen=True)
@@ -34,9 +49,21 @@ class Finding:
     path: str
     line: int
     name: str
+    rule: str = "hermetic"
 
     def render(self) -> str:
+        if self.rule == "path":
+            return (
+                f"{self.path}:{self.line}: {self.name} writes PATH without "
+                f"holding the shared env lock ({LOCK_HINT})"
+            )
         return f"{self.path}:{self.line}: {self.name} calls {REQUIRES}* without {HELPER}"
+
+
+def default_targets() -> list[str]:
+    """All crate sources when run from the repo root, else the settings file."""
+    files = sorted(CRATE_ROOT.glob("*/src/**/*.rs"))
+    return [str(p) for p in files] if files else list(DEFAULT_TARGETS)
 
 
 def _strip_noise(line: str) -> str:
@@ -96,8 +123,10 @@ def scan_text(path: str, text: str) -> list[Finding]:
             break
         name = FN_NAME.search(lines[j]).group(1)
         body, last = _body(lines, j)
-        if REQUIRES in body and HELPER not in body:
+        if REQUIRES in body and not any(m in body for m in HERMETIC_MARKERS):
             findings.append(Finding(path, j + 1, name))
+        if PATH_WRITE.search(body) and not any(m in body for m in LOCK_MARKERS):
+            findings.append(Finding(path, j + 1, name, rule="path"))
         i = last + 1
     return findings
 
@@ -116,21 +145,24 @@ def scan(paths: list[str]) -> tuple[list[Finding], list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("files", nargs="*", default=list(DEFAULT_TARGETS))
+    ap.add_argument("files", nargs="*")
     args = ap.parse_args(argv)
-    findings, missing = scan(args.files)
+    files = args.files or default_targets()
+    findings, missing = scan(files)
     for m in missing:
         print(f"error: {m}: no such file", file=sys.stderr)
     for f in findings:
         print(f.render())
     if findings or missing:
+        hermetic = sum(1 for f in findings if f.rule == "hermetic")
+        unlocked = sum(1 for f in findings if f.rule == "path")
         print(
-            f"\n{len(findings)} test(s) read the ambient environment. "
-            f"Start each one with `let (_env, _guards) = {HELPER};`.",
+            f"\n{hermetic} test(s) read the ambient environment without {HELPER}; "
+            f"{unlocked} test(s) write PATH without the shared env lock.",
             file=sys.stderr,
         )
         return 1
-    print(f"ok: every {REQUIRES}* test in {len(args.files)} file(s) is hermetic")
+    print(f"ok: {len(files)} file(s) clean")
     return 0
 
 
