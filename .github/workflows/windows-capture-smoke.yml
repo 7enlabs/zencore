@@ -1,0 +1,13 @@
+name: windows-capture-smoke
+on:
+  pull_request:
+jobs:
+  capture:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Live screenshot test
+        env:
+          DISPLAY: windows-live
+        run: cargo test -p zen-tools live_screenshot_is_valid_png_of_reported_size -- --ignored --nocapture
